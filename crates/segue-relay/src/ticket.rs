@@ -208,6 +208,7 @@ pub fn class_bit(c: ExitClass) -> u32 {
 pub fn grant_of(c: &Claims) -> Grant {
     Grant {
         device: c.device_id,
+        account: c.account_id,
         exit_classes: c.exit_classes.iter().fold(0, |m, &x| m | class_bit(x)),
         ai_anchor_node_id: c.ai_anchor_node_id,
     }

@@ -90,6 +90,8 @@ pub struct SyncOutcome {
     pub revocation_written: bool,
     pub policy_version: Option<u64>,
     pub policy_written: bool,
+    pub home_assignments: Option<Vec<(u64, String)>>,
+    pub home_assignments_written: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +111,8 @@ struct SyncPayload {
     revocations_text: String,
     #[serde(default)]
     policy_envelope: Option<serde_json::Value>,
+    #[serde(default)]
+    home_assignments: Option<BTreeMap<String, String>>,
 }
 
 fn validate_token(raw: &str) -> Result<String, String> {
@@ -425,13 +429,15 @@ fn existing_matches(path: &Path, bytes: &[u8]) -> bool {
     std::fs::read(path).is_ok_and(|cur| cur == bytes)
 }
 
-/// Fetches `/api/v1/relay/sync`, verifies revocations + optional policy bundle
-/// before touching disk, and writes updated files atomically.
+/// Fetches `/api/v1/relay/sync`, verifies revocations, optional policy bundle,
+/// and optional home assignments before touching disk, then writes updated files
+/// atomically.
 pub async fn sync_once(
     sync_cfg: &CloudSyncConfig,
     revocation_file: Option<&Path>,
     policy_bundle: &Path,
     policy_keys: &BTreeMap<u32, Vec<u8>>,
+    home_assignments_file: Option<&Path>,
 ) -> Result<SyncOutcome, String> {
     let body = fetch_sync_json(sync_cfg).await?;
     let payload: SyncPayload =
@@ -459,6 +465,29 @@ pub async fn sync_once(
         None
     };
 
+    let verified_home = if let Some(map) = &payload.home_assignments {
+        let mut parsed = Vec::with_capacity(map.len());
+        let mut canonical = BTreeMap::new();
+        for (raw_account, line_id) in map {
+            let account = crate::home::HomePool::validate_assignment_entry(raw_account, line_id)?;
+            if canonical
+                .insert(account.to_string(), line_id.clone())
+                .is_some()
+            {
+                return Err(format!(
+                    "cloud_sync duplicate home_assignments account {account}"
+                ));
+            }
+            parsed.push((account, line_id.clone()));
+        }
+        parsed.sort_by_key(|(account, _)| *account);
+        let bytes = serde_json::to_vec(&canonical)
+            .map_err(|e| format!("cloud_sync home_assignments json: {e}"))?;
+        Some((parsed, bytes))
+    } else {
+        None
+    };
+
     let mut revocation_written = false;
     if let Some(rev_path) = revocation_file {
         let rev_bytes = payload.revocations_text.as_bytes();
@@ -480,12 +509,27 @@ pub async fn sync_once(
         }
     }
 
+    let mut home_assignments = None;
+    let mut home_assignments_written = false;
+    if let Some((parsed, bytes)) = verified_home {
+        if let Some(home_path) = home_assignments_file {
+            if !existing_matches(home_path, &bytes) {
+                crate::write_atomic(home_path, &bytes)
+                    .map_err(|e| format!("cloud_sync write {}: {e}", home_path.display()))?;
+                home_assignments_written = true;
+            }
+        }
+        home_assignments = Some(parsed);
+    }
+
     Ok(SyncOutcome {
         seq: payload.seq,
         synced_at: payload.synced_at,
         revocation_written,
         policy_version,
         policy_written,
+        home_assignments,
+        home_assignments_written,
     })
 }
 
@@ -641,6 +685,7 @@ mod tests {
             "revocations_text": "seq 2\nsynced_at 120\n1\nend 1\n",
             "policy_version": 2,
             "policy_envelope": serde_json::from_str::<serde_json::Value>(&good_v2_str).unwrap(),
+            "home_assignments": {"77": "line-a"},
             "ticket_public_keys": [{"key_id": 1, "public_key": pub_b64}]
         })
         .to_string();
@@ -677,25 +722,45 @@ mod tests {
         )
         .unwrap();
 
+        let home_path = dir.0.join("home_assignments.json");
+
         // 1. Truncated revocations_text refused, disk untouched.
-        let err1 = sync_once(&cfg, Some(&rev_path), &pol_path, &policy_keys)
-            .await
-            .unwrap_err();
+        let err1 = sync_once(
+            &cfg,
+            Some(&rev_path),
+            &pol_path,
+            &policy_keys,
+            Some(&home_path),
+        )
+        .await
+        .unwrap_err();
         assert!(!err1.contains(token));
         assert_eq!(std::fs::read_to_string(&rev_path).unwrap(), initial_rev);
 
         // 2. Bad policy signature refused, neither revocation nor policy overwritten.
-        let err2 = sync_once(&cfg, Some(&rev_path), &pol_path, &policy_keys)
-            .await
-            .unwrap_err();
+        let err2 = sync_once(
+            &cfg,
+            Some(&rev_path),
+            &pol_path,
+            &policy_keys,
+            Some(&home_path),
+        )
+        .await
+        .unwrap_err();
         assert!(!err2.contains(token));
         assert_eq!(std::fs::read_to_string(&rev_path).unwrap(), initial_rev);
         assert_eq!(std::fs::read_to_string(&pol_path).unwrap(), good_env_str);
 
-        // 3. Valid payload writes both atomically.
-        let outcome = sync_once(&cfg, Some(&rev_path), &pol_path, &policy_keys)
-            .await
-            .unwrap();
+        // 3. Valid payload writes all files atomically.
+        let outcome = sync_once(
+            &cfg,
+            Some(&rev_path),
+            &pol_path,
+            &policy_keys,
+            Some(&home_path),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             outcome,
             SyncOutcome {
@@ -704,7 +769,13 @@ mod tests {
                 revocation_written: true,
                 policy_version: Some(2),
                 policy_written: true,
+                home_assignments: Some(vec![(77, "line-a".to_string())]),
+                home_assignments_written: true,
             }
+        );
+        assert_eq!(
+            std::fs::read_to_string(&home_path).unwrap(),
+            r#"{"77":"line-a"}"#
         );
         assert_eq!(
             std::fs::read_to_string(&rev_path).unwrap(),

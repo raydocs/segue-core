@@ -455,7 +455,7 @@ impl Dialer {
             Route::Overseas(_) => unreachable!("overseas attempts return above"),
             Route::Home(a) => match self
                 .home
-                .dial(r.grant.device, a, self.connect_timeout)
+                .dial(r.grant.home_unit(), a, self.connect_timeout)
                 .await
             {
                 Ok((s, line, lease)) => {
@@ -477,6 +477,7 @@ impl Dialer {
                     crate::log!(
                         "warn",
                         "home unavailable",
+                        "account" = r.grant.home_unit(),
                         "device" = r.grant.device,
                         "reason" = format!("{e:?}")
                     );

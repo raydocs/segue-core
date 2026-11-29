@@ -195,6 +195,28 @@ impl Relay {
             cfg.home_auto_failover,
             metrics.clone(),
         )?);
+        if let Some(path) = &cfg.home_assignments_file {
+            if path.exists() {
+                match HomePool::load_assignments_file(path) {
+                    Ok(pins) => {
+                        let applied = home.apply_assignments(&pins);
+                        crate::log!(
+                            "info",
+                            "loaded synced home assignments",
+                            "entries" = pins.len(),
+                            "applied" = applied
+                        );
+                    }
+                    Err(e) => {
+                        crate::log!(
+                            "error",
+                            "synced home assignments unreadable; continuing with configured assignments",
+                            "error" = e
+                        );
+                    }
+                }
+            }
+        }
         let resolver = match resolver {
             Some(r) => r,
             None => {
@@ -436,6 +458,7 @@ pub async fn serve_with_dgram(
                             relay.cfg.revocation_file.as_deref(),
                             &relay.cfg.policy_bundle,
                             &relay.cfg.policy_keys,
+                            relay.cfg.home_assignments_file.as_deref(),
                         )
                         .await
                         {
@@ -452,6 +475,19 @@ pub async fn serve_with_dgram(
                                         "info",
                                         "cloud sync updated policy bundle",
                                         "version" = outcome.policy_version
+                                    );
+                                }
+                                let applied_home = outcome
+                                    .home_assignments
+                                    .as_deref()
+                                    .map_or(0, |pins| relay.home.apply_assignments(pins));
+                                if outcome.home_assignments_written || applied_home > 0 {
+                                    crate::log!(
+                                        "info",
+                                        "cloud sync updated home assignments",
+                                        "entries" =
+                                            outcome.home_assignments.as_ref().map_or(0, Vec::len),
+                                        "applied" = applied_home
                                     );
                                 }
                                 relay.reload_revocations(&ctrl).await;

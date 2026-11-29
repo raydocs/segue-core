@@ -32,9 +32,12 @@ struct Raw {
     home_lines: Vec<RawLine>,
     #[serde(default)]
     home_auto_failover: bool,
-    /// Device id → line id, pinned assignments (until the control plane).
+    /// Account id → line id, pinned assignments synced from control plane or static config.
     #[serde(default)]
     home_assignments: BTreeMap<String, String>,
+    /// Optional path to synced account id → line id JSON assignments file.
+    #[serde(default)]
+    home_assignments_file: Option<PathBuf>,
     /// The node's own public addresses, inter-node subnets.
     #[serde(default)]
     blocked_cidrs: Vec<String>,
@@ -272,8 +275,8 @@ impl Default for Limits {
             dns_cache_stale: Duration::from_millis(60_000),
             dns_cache_max_entries: 4096,
             happy_eyeballs_delay: Duration::from_millis(200),
-            line_units: 5,
-            line_units_failover: 7,
+            line_units: 10,
+            line_units_failover: 14,
             line_fail_threshold: 3,
             probe_interval: Duration::from_secs(60),
             drain: Duration::from_secs(30),
@@ -310,6 +313,7 @@ pub struct Config {
     pub home_lines: Vec<LineConfig>,
     pub home_auto_failover: bool,
     pub home_assignments: Vec<(u64, String)>,
+    pub home_assignments_file: Option<PathBuf>,
     pub blocked_cidrs: Vec<Cidr>,
     pub dev_allow_cidrs: Vec<Cidr>,
     pub limits: Limits,
@@ -443,14 +447,16 @@ impl Config {
             });
         }
         let mut home_assignments = Vec::new();
-        for (d, line) in &raw.home_assignments {
-            let d: u64 = d
+        for (a, line) in &raw.home_assignments {
+            let a: u64 = a
                 .parse()
-                .map_err(|_| format!("home_assignments: bad device id {d:?}"))?;
+                .ok()
+                .filter(|&id| id > 0)
+                .ok_or_else(|| format!("home_assignments: bad account id {a:?}"))?;
             if !home_lines.iter().any(|l| &l.id == line) {
                 return Err(format!("home_assignments: unknown line {line:?}"));
             }
-            home_assignments.push((d, line.clone()));
+            home_assignments.push((a, line.clone()));
         }
         let blocked_cidrs = raw
             .blocked_cidrs
@@ -498,14 +504,15 @@ impl Config {
         if limits.max_carriers == 0 || limits.max_sessions_per_device == 0 {
             return Err("limits: max_carriers and max_sessions_per_device must be > 0".into());
         }
-        // D2: 5 per line is a hard cap, 7 only while failed over.
+        // D2: default 10 accounts per residential line (14 temporary while failed over),
+        // configurable up to 50 / 64 for high-density pools or lower (e.g. 5 / 7) for VIP lines.
         if limits.line_units == 0
-            || limits.line_units > 5
+            || limits.line_units > 50
             || limits.line_units_failover < limits.line_units
-            || limits.line_units_failover > 7
+            || limits.line_units_failover > 64
         {
             return Err(
-                "limits: 0 < line_units <= 5, line_units <= line_units_failover <= 7".into(),
+                "limits: 0 < line_units <= 50, line_units <= line_units_failover <= 64".into(),
             );
         }
         if limits.first_frame_timeout.is_zero()
@@ -603,6 +610,7 @@ impl Config {
             home_lines,
             home_auto_failover: raw.home_auto_failover,
             home_assignments,
+            home_assignments_file: raw.home_assignments_file.map(|p| base.join(p)),
             blocked_cidrs,
             dev_allow_cidrs,
             limits,
@@ -745,6 +753,45 @@ mod tests {
             &dir,
         )
         .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn line_units_defaults_and_home_assignments_file() {
+        let dir = std::env::temp_dir().join(format!("segue-cfg-home-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let def = parse_with_extra("").unwrap();
+        assert_eq!(def.limits.line_units, 10);
+        assert_eq!(def.limits.line_units_failover, 14);
+        assert_eq!(def.home_assignments_file, None);
+
+        let custom = parse_with_extra(
+            r#", "limits": {"line_units": 5, "line_units_failover": 7}, "home_assignments_file": "home.json""#,
+        )
+        .unwrap();
+        assert_eq!(custom.limits.line_units, 5);
+        assert_eq!(custom.limits.line_units_failover, 7);
+        assert_eq!(
+            custom.home_assignments_file,
+            Some(PathBuf::from("./home.json"))
+        );
+
+        let larger =
+            parse_with_extra(r#", "limits": {"line_units": 20, "line_units_failover": 25}"#)
+                .unwrap();
+        assert_eq!(larger.limits.line_units, 20);
+        assert_eq!(larger.limits.line_units_failover, 25);
+
+        assert!(parse_with_extra(r#", "limits": {"line_units": 0}"#).is_err());
+        assert!(parse_with_extra(r#", "limits": {"line_units": 51}"#).is_err());
+        assert!(
+            parse_with_extra(r#", "limits": {"line_units": 10, "line_units_failover": 9}"#)
+                .is_err()
+        );
+        assert!(
+            parse_with_extra(r#", "limits": {"line_units": 10, "line_units_failover": 65}"#)
+                .is_err()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

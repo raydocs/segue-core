@@ -19,7 +19,7 @@ use segue_relay::ticket::{generate_pkcs8, read_signer, Claims, ExitClass};
 use segue_relay::{log, system_clock};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: segue-relay run <relay.json> | sync <relay.json> [--once] | keygen <key-file> | issue-ticket --key F --key-id N --device D [--plan P] [--classes overseas,ai] [--ttl SECS] [--anchor NODE]");
+    eprintln!("usage: segue-relay run <relay.json> | sync <relay.json> [--once] | keygen <key-file> | issue-ticket --key F --key-id N --device D [--account A] [--plan P] [--classes overseas,ai] [--ttl SECS] [--anchor NODE]");
     ExitCode::from(2)
 }
 
@@ -59,6 +59,7 @@ fn sync_cmd(path: &Path, once: bool) -> ExitCode {
                 cfg.revocation_file.as_deref(),
                 &cfg.policy_bundle,
                 &cfg.policy_keys,
+                cfg.home_assignments_file.as_deref(),
             )
             .await
             {
@@ -69,7 +70,8 @@ fn sync_cmd(path: &Path, once: bool) -> ExitCode {
                         "seq" = out.seq,
                         "revocation_written" = out.revocation_written,
                         "policy_version" = out.policy_version,
-                        "policy_written" = out.policy_written
+                        "policy_written" = out.policy_written,
+                        "home_assignments_written" = out.home_assignments_written
                     );
                     return ExitCode::SUCCESS;
                 }
@@ -89,16 +91,18 @@ fn sync_cmd(path: &Path, once: bool) -> ExitCode {
                         cfg.revocation_file.as_deref(),
                         &cfg.policy_bundle,
                         &cfg.policy_keys,
+                        cfg.home_assignments_file.as_deref(),
                     ).await {
                         Ok(out) => {
-                            if out.revocation_written || out.policy_written {
+                            if out.revocation_written || out.policy_written || out.home_assignments_written {
                                 log!(
                                     "info",
                                     "cloud sync updated",
                                     "seq" = out.seq,
                                     "revocation_written" = out.revocation_written,
                                     "policy_version" = out.policy_version,
-                                    "policy_written" = out.policy_written
+                                    "policy_written" = out.policy_written,
+                                    "home_assignments_written" = out.home_assignments_written
                                 );
                             }
                         }
@@ -153,6 +157,7 @@ fn issue(args: &[String]) -> ExitCode {
     let mut key = None;
     let mut key_id = None;
     let mut device = None;
+    let mut account = 0u64;
     let mut plan = String::from("dev");
     let mut classes = vec![ExitClass::Overseas];
     let mut ttl: u64 = 24 * 3600;
@@ -164,6 +169,10 @@ fn issue(args: &[String]) -> ExitCode {
             "--key" => key = Some(v.clone()),
             "--key-id" => key_id = v.parse::<u32>().ok(),
             "--device" => device = v.parse::<u64>().ok(),
+            "--account" => match v.parse() {
+                Ok(a) => account = a,
+                Err(_) => return usage(),
+            },
             "--plan" => plan = v.clone(),
             "--ttl" => match v.parse() {
                 Ok(t) => ttl = t,
@@ -208,7 +217,7 @@ fn issue(args: &[String]) -> ExitCode {
         v: 1,
         key_id,
         device_id: device,
-        account_id: 0,
+        account_id: account,
         plan,
         exit_classes: classes,
         ai_anchor_node_id: anchor,

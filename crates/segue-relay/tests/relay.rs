@@ -1503,3 +1503,230 @@ async fn cloud_sync_pulls_revocation_and_resets_live_session() {
         .unwrap();
     sync_srv.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_devices_same_account_share_one_home_line_and_seat() {
+    let dir = tempdir("same-account-home");
+    let (socks1, seen1) = socks_server().await;
+    let (socks2, seen2) = socks_server().await;
+    let (echo_addr, _) = echo().await;
+    let signer = Signer::from_pkcs8(3, &generate_pkcs8()).unwrap();
+    let pk = base64::engine::general_purpose::STANDARD.encode(signer.public_key());
+    let (policy_key, policy_pub) = segue_policy::generate_key();
+    std::fs::write(dir.0.join("line.cred"), format!("{USER}:{PASS}\n")).unwrap();
+    std::fs::write(dir.0.join("revoked.txt"), revocation_text(1, now(), &[])).unwrap();
+    std::fs::write(
+        dir.0.join("policy.bundle"),
+        bundle(&policy_key, 1, &["ai.test"], &[]),
+    )
+    .unwrap();
+
+    let json = format!(
+        r#"{{
+            "listen": "127.0.0.1:0",
+            "node_id": 1,
+            "ticket_keys": [{{"key_id": 3, "public_key": "{pk}"}}],
+            "revocation_file": "revoked.txt",
+            "policy": {{"public_keys": [{{"key_id": 1, "public_key": "{policy_pub}"}}], "bundle": "policy.bundle"}},
+            "home_lines": [
+                {{"id": "L1", "server": "{socks1}", "isp": "att", "credentials_file": "line.cred"}},
+                {{"id": "L2", "server": "{socks2}", "isp": "comcast", "credentials_file": "line.cred"}}
+            ],
+            "limits": {{"line_fail_threshold": 1, "connect_timeout_ms": 2000, "first_frame_timeout_ms": 2000}}
+        }}"#
+    );
+    let cfg = Config::parse_in(&json, &dir.0).unwrap();
+    let guard = Guard {
+        extra_blocked: vec![],
+        exceptions: vec![Cidr::parse("127.0.0.1/32").unwrap()],
+    };
+    let relay = Arc::new(Relay::new(cfg, system_clock(), Some(resolver()), Some(guard)).unwrap());
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ra = l.local_addr().unwrap();
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let h = tokio::spawn(serve(relay.clone(), l, rx));
+
+    let make_acct_claims = |device_id: u64| {
+        let mut c = claims(device_id, vec![ExitClass::Overseas, ExitClass::Ai]);
+        c.account_id = 77;
+        c
+    };
+    let t1 = signer.sign(&make_acct_claims(101));
+    let t2 = signer.sign(&make_acct_claims(102));
+
+    let (d1, r1) = client(
+        ra,
+        t1,
+        Target::Domain("ai.test".into(), echo_addr.port()),
+        1,
+        b"hello-dev-101",
+    )
+    .await;
+    assert_eq!(r1, CloseReason::Clean);
+    assert_eq!(d1, b"hello-dev-101");
+
+    let (d2, r2) = client(
+        ra,
+        t2,
+        Target::Domain("ai.test".into(), echo_addr.port()),
+        1,
+        b"hello-dev-102",
+    )
+    .await;
+    assert_eq!(r2, CloseReason::Clean);
+    assert_eq!(d2, b"hello-dev-102");
+
+    let c1 = seen1.lock().unwrap().len();
+    let c2 = seen2.lock().unwrap().len();
+    assert!(
+        (c1 == 2 && c2 == 0) || (c1 == 0 && c2 == 2),
+        "c1={c1} c2={c2}"
+    );
+    assert_eq!(relay.home.units("L1") + relay.home.units("L2"), 1);
+
+    let _ = stop.send(true);
+    tokio::time::timeout(Duration::from_secs(10), h)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_sync_applies_per_account_home_assignments() {
+    let dir = tempdir("cloud-sync-home");
+    let (socks1, seen1) = socks_server().await;
+    let (socks2, seen2) = socks_server().await;
+    let (echo_addr, _) = echo().await;
+    let signer = Signer::from_pkcs8(3, &generate_pkcs8()).unwrap();
+    let pk = base64::engine::general_purpose::STANDARD.encode(signer.public_key());
+    let (policy_key, policy_pub) = segue_policy::generate_key();
+    std::fs::write(dir.0.join("line.cred"), format!("{USER}:{PASS}\n")).unwrap();
+    std::fs::write(dir.0.join("revoked.txt"), revocation_text(1, now(), &[])).unwrap();
+    let bundle_str = bundle(&policy_key, 1, &["ai.test"], &[]);
+    std::fs::write(dir.0.join("policy.bundle"), &bundle_str).unwrap();
+    std::fs::write(dir.0.join("sync.token"), "home-sync-token\n").unwrap();
+
+    let sync_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sync_addr = sync_listener.local_addr().unwrap();
+    let sync_srv = tokio::spawn(async move {
+        while let Ok((mut conn, _)) = sync_listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let Ok(n) = conn.read(&mut buf).await else {
+                continue;
+            };
+            let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
+            if !req.contains("Authorization: Bearer home-sync-token") {
+                let _ = conn
+                    .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                continue;
+            }
+            let t = now();
+            let text = revocation_text(1, t, &[]);
+            let env_val: serde_json::Value = serde_json::from_str(&bundle_str).unwrap();
+            let body = serde_json::json!({
+                "seq": 1,
+                "synced_at": t,
+                "revoked_device_ids": [],
+                "revocations_text": text,
+                "policy_envelope": env_val,
+                "home_assignments": {
+                    "77": "L2"
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = conn.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let cfg_json = format!(
+        r#"{{
+            "listen": "127.0.0.1:0",
+            "node_id": 1,
+            "ticket_keys": [{{"key_id": 3, "public_key": "{pk}"}}],
+            "revocation_file": "revoked.txt",
+            "policy": {{"public_keys": [{{"key_id": 1, "public_key": "{policy_pub}"}}], "bundle": "policy.bundle"}},
+            "home_lines": [
+                {{"id": "L1", "server": "{socks1}", "isp": "att", "credentials_file": "line.cred"}},
+                {{"id": "L2", "server": "{socks2}", "isp": "comcast", "credentials_file": "line.cred"}}
+            ],
+            "home_assignments_file": "home_assignments.json",
+            "limits": {{"line_fail_threshold": 1, "connect_timeout_ms": 2000, "first_frame_timeout_ms": 2000}},
+            "cloud_sync": {{
+                "url": "http://{sync_addr}/api/v1/relay/sync",
+                "token_file": "sync.token",
+                "interval_secs": 5,
+                "timeout_secs": 2
+            }}
+        }}"#
+    );
+    let cfg = Config::parse_in(&cfg_json, &dir.0).unwrap();
+    let guard = Guard {
+        extra_blocked: vec![],
+        exceptions: vec![Cidr::parse("127.0.0.1/32").unwrap()],
+    };
+    let relay = Arc::new(Relay::new(cfg, system_clock(), Some(resolver()), Some(guard)).unwrap());
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ra = l.local_addr().unwrap();
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let h = tokio::spawn(serve(relay.clone(), l, rx));
+
+    let home_file = dir.0.join("home_assignments.json");
+    for _ in 0..100 {
+        if home_file.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        home_file.exists(),
+        "home_assignments.json was synced to disk"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&home_file).unwrap(),
+        r#"{"77":"L2"}"#
+    );
+
+    let mut c101 = claims(101, vec![ExitClass::Overseas, ExitClass::Ai]);
+    c101.account_id = 77;
+    let mut c102 = claims(102, vec![ExitClass::Overseas, ExitClass::Ai]);
+    c102.account_id = 77;
+
+    let (d1, r1) = client(
+        ra,
+        signer.sign(&c101),
+        Target::Domain("ai.test".into(), echo_addr.port()),
+        1,
+        b"ping-101",
+    )
+    .await;
+    assert_eq!(r1, CloseReason::Clean);
+    assert_eq!(d1, b"ping-101");
+
+    let (d2, r2) = client(
+        ra,
+        signer.sign(&c102),
+        Target::Domain("ai.test".into(), echo_addr.port()),
+        1,
+        b"ping-102",
+    )
+    .await;
+    assert_eq!(r2, CloseReason::Clean);
+    assert_eq!(d2, b"ping-102");
+
+    assert_eq!(seen1.lock().unwrap().len(), 0);
+    assert_eq!(seen2.lock().unwrap().len(), 2);
+    assert_eq!((relay.home.units("L1"), relay.home.units("L2")), (0, 1));
+
+    let _ = stop.send(true);
+    tokio::time::timeout(Duration::from_secs(10), h)
+        .await
+        .unwrap()
+        .unwrap();
+    sync_srv.abort();
+}
