@@ -423,6 +423,47 @@ pub async fn serve_with_dgram(
                     }
                 })
             };
+            let _syncer = relay.cfg.cloud_sync.clone().map(|sync_cfg| {
+                let relay = relay.clone();
+                let ctrl = ctrl.clone();
+                own(async move {
+                    let mut tick = tokio::time::interval(sync_cfg.interval);
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        tick.tick().await;
+                        match crate::sync::sync_once(
+                            &sync_cfg,
+                            relay.cfg.revocation_file.as_deref(),
+                            &relay.cfg.policy_bundle,
+                            &relay.cfg.policy_keys,
+                        )
+                        .await
+                        {
+                            Ok(outcome) => {
+                                if outcome.revocation_written {
+                                    crate::log!(
+                                        "info",
+                                        "cloud sync updated revocations",
+                                        "seq" = outcome.seq
+                                    );
+                                }
+                                if outcome.policy_written {
+                                    crate::log!(
+                                        "info",
+                                        "cloud sync updated policy bundle",
+                                        "version" = outcome.policy_version
+                                    );
+                                }
+                                relay.reload_revocations(&ctrl).await;
+                                relay.reload_policy();
+                            }
+                            Err(e) => {
+                                crate::log!("error", "cloud sync failed", "error" = e);
+                            }
+                        }
+                    }
+                })
+            });
             let mut rev = tokio::time::interval(REVOCATION_POLL);
             loop {
                 rev.tick().await;

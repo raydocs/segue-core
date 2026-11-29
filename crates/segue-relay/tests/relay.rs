@@ -1361,3 +1361,145 @@ async fn happy_eyeballs_connects_second_addr_when_first_stalls() {
     assert_eq!(&buf, b"ping");
     assert_eq!(echo_n.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_sync_pulls_revocation_and_resets_live_session() {
+    let dir = tempdir("cloud-sync");
+    let signer = Signer::from_pkcs8(3, &generate_pkcs8()).unwrap();
+    let pk = base64::engine::general_purpose::STANDARD.encode(signer.public_key());
+    let (policy_key, policy_pub) = segue_policy::generate_key();
+    std::fs::write(dir.0.join("revoked.txt"), revocation_text(1, now(), &[])).unwrap();
+    let initial_bundle = bundle(&policy_key, 1, &["ai.test"], &[]);
+    std::fs::write(dir.0.join("policy.bundle"), &initial_bundle).unwrap();
+    std::fs::write(dir.0.join("sync.token"), "test-sync-bearer-token\n").unwrap();
+
+    // Mock control-plane `/api/v1/relay/sync` server.
+    let sync_state = Arc::new(Mutex::new((
+        1u64,
+        Vec::<u64>::new(),
+        initial_bundle.clone(),
+    )));
+    let sync_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sync_addr = sync_listener.local_addr().unwrap();
+    let sync_state_srv = sync_state.clone();
+    let sync_srv = tokio::spawn(async move {
+        while let Ok((mut conn, _)) = sync_listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let Ok(n) = conn.read(&mut buf).await else {
+                continue;
+            };
+            let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
+            if !req.contains("Authorization: Bearer test-sync-bearer-token") {
+                let _ = conn
+                    .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                continue;
+            }
+            let (seq, revoked, env_str) = sync_state_srv.lock().unwrap().clone();
+            let t = now();
+            let text = revocation_text(seq, t, &revoked);
+            let env_val: serde_json::Value = serde_json::from_str(&env_str).unwrap();
+            let body = serde_json::json!({
+                "seq": seq,
+                "synced_at": t,
+                "revoked_device_ids": revoked,
+                "revocations_text": text,
+                "policy_envelope": env_val,
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = conn.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let cfg_json = format!(
+        r#"{{
+            "listen": "127.0.0.1:0",
+            "node_id": 1,
+            "ticket_keys": [{{"key_id": 3, "public_key": "{pk}"}}],
+            "revocation_file": "revoked.txt",
+            "policy": {{"public_keys": [{{"key_id": 1, "public_key": "{policy_pub}"}}], "bundle": "policy.bundle"}},
+            "limits": {{"connect_timeout_ms": 2000, "first_frame_timeout_ms": 2000}},
+            "cloud_sync": {{
+                "url": "http://{sync_addr}/api/v1/relay/sync",
+                "token_file": "sync.token",
+                "interval_secs": 5,
+                "timeout_secs": 2
+            }}
+        }}"#
+    );
+    let cfg = Config::parse_in(&cfg_json, &dir.0).unwrap();
+    let guard = Guard {
+        extra_blocked: vec![],
+        exceptions: vec![Cidr::parse("127.0.0.1/32").unwrap()],
+    };
+    let relay = Arc::new(Relay::new(cfg, system_clock(), Some(resolver()), Some(guard)).unwrap());
+
+    // Target that never answers so the active session stays open until reset.
+    let target_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_port = target_l.local_addr().unwrap().port();
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let held2 = held.clone();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = target_l.accept().await {
+            held2.lock().unwrap().push(s);
+        }
+    });
+
+    let rl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ra = rl.local_addr().unwrap();
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let h = tokio::spawn(serve(relay.clone(), rl, rx));
+
+    let ticket = signer.sign(&claims(8, vec![ExitClass::Overseas]));
+    let params = OpenParams {
+        ticket,
+        kind: Kind::Tcp,
+        target: Target::Domain("echo.test".into(), target_port),
+        exit_class: 0,
+        anchor_node_id: 1,
+        instance_hint: 0,
+    };
+    let pool = Pool::new(8 << 20);
+    let s = ClientSession::new(Default::default(), &pool, params, Instant::now()).unwrap();
+    let connector: Connector = Arc::new(move || {
+        Box::pin(async move { Ok(Box::new(TcpStream::connect(ra).await?) as BoxCarrier) })
+    });
+    let (_app, far) = tokio::io::duplex(64 << 10);
+    let client_handle = tokio::spawn(run_client(s, far, connector));
+
+    for _ in 0..100 {
+        if !held.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(held.lock().unwrap().len(), 1, "site connected");
+
+    // Flip mock control-plane state to revoke device 8 + publish policy v2.
+    {
+        let mut st = sync_state.lock().unwrap();
+        st.0 = 2;
+        st.1 = vec![8];
+        st.2 = bundle(&policy_key, 2, &["ai.test", "extra-ai.test"], &[]);
+    }
+
+    let reason = tokio::time::timeout(Duration::from_secs(12), client_handle)
+        .await
+        .expect("cloud sync revoked live session in time")
+        .unwrap();
+    assert_eq!(reason, CloseReason::Reset(code::REVOKED));
+    assert_eq!(relay.ai.version(), Some(2));
+    assert!(relay.revoked.contains(8));
+
+    let _ = stop.send(true);
+    tokio::time::timeout(Duration::from_secs(10), h)
+        .await
+        .unwrap()
+        .unwrap();
+    sync_srv.abort();
+}

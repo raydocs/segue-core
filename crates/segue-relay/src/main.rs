@@ -19,7 +19,7 @@ use segue_relay::ticket::{generate_pkcs8, read_signer, Claims, ExitClass};
 use segue_relay::{log, system_clock};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: segue-relay run <relay.json> | keygen <key-file> | issue-ticket --key F --key-id N --device D [--plan P] [--classes overseas,ai] [--ttl SECS] [--anchor NODE]");
+    eprintln!("usage: segue-relay run <relay.json> | sync <relay.json> [--once] | keygen <key-file> | issue-ticket --key F --key-id N --device D [--plan P] [--classes overseas,ai] [--ttl SECS] [--anchor NODE]");
     ExitCode::from(2)
 }
 
@@ -27,10 +27,90 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("run") if args.len() == 2 => run(Path::new(&args[1])),
+        Some("sync") if args.len() == 2 || (args.len() == 3 && args[2] == "--once") => {
+            sync_cmd(Path::new(&args[1]), args.len() == 3)
+        }
         Some("keygen") if args.len() == 2 => keygen(Path::new(&args[1])),
         Some("issue-ticket") => issue(&args[1..]),
         _ => usage(),
     }
+}
+
+fn sync_cmd(path: &Path, once: bool) -> ExitCode {
+    let cfg = match Config::load(path) {
+        Ok(c) => c,
+        Err(e) => {
+            log!("error", "config", "error" = e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(sync_cfg) = cfg.cloud_sync.clone() else {
+        log!("error", "sync", "error" = "cloud_sync is not configured");
+        return ExitCode::FAILURE;
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async move {
+        if once {
+            match segue_relay::sync::sync_once(
+                &sync_cfg,
+                cfg.revocation_file.as_deref(),
+                &cfg.policy_bundle,
+                &cfg.policy_keys,
+            )
+            .await
+            {
+                Ok(out) => {
+                    log!(
+                        "info",
+                        "cloud sync ok",
+                        "seq" = out.seq,
+                        "revocation_written" = out.revocation_written,
+                        "policy_version" = out.policy_version,
+                        "policy_written" = out.policy_written
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                Err(e) => {
+                    log!("error", "cloud sync failed", "error" = e);
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        let mut tick = tokio::time::interval(sync_cfg.interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    match segue_relay::sync::sync_once(
+                        &sync_cfg,
+                        cfg.revocation_file.as_deref(),
+                        &cfg.policy_bundle,
+                        &cfg.policy_keys,
+                    ).await {
+                        Ok(out) => {
+                            if out.revocation_written || out.policy_written {
+                                log!(
+                                    "info",
+                                    "cloud sync updated",
+                                    "seq" = out.seq,
+                                    "revocation_written" = out.revocation_written,
+                                    "policy_version" = out.policy_version,
+                                    "policy_written" = out.policy_written
+                                );
+                            }
+                        }
+                        Err(e) => log!("error", "cloud sync failed", "error" = e),
+                    }
+                }
+                _ = wait_signal() => {
+                    return ExitCode::SUCCESS;
+                }
+            }
+        }
+    })
 }
 
 fn keygen(path: &Path) -> ExitCode {

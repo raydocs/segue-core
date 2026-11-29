@@ -2213,11 +2213,14 @@ dependencies = [
  "libc",
  "rand 0.8.8",
  "ring",
+ "rustls",
  "segue-policy",
  "segue-session",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
+ "webpki-roots",
 ]
 
 [[package]]

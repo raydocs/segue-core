@@ -49,6 +49,30 @@ struct Raw {
     redundancy: RawRedundancy,
     #[serde(default)]
     dgram: RawDgram,
+    #[serde(default)]
+    cloud_sync: Option<RawCloudSync>,
+}
+
+fn default_sync_interval_secs() -> u64 {
+    crate::sync::DEFAULT_INTERVAL_SECS
+}
+
+fn default_sync_timeout_secs() -> u64 {
+    crate::sync::DEFAULT_TIMEOUT_SECS
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCloudSync {
+    url: String,
+    #[serde(default)]
+    token_file: Option<PathBuf>,
+    #[serde(default)]
+    token_env: Option<String>,
+    #[serde(default = "default_sync_interval_secs")]
+    interval_secs: u64,
+    #[serde(default = "default_sync_timeout_secs")]
+    timeout_secs: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -291,6 +315,23 @@ pub struct Config {
     pub limits: Limits,
     pub redundancy: segue_session::RedundancyConfig,
     pub dgram: segue_session::DgramConfig,
+    pub cloud_sync: Option<crate::sync::CloudSyncConfig>,
+}
+
+fn read_sync_token(file: Option<&Path>, env: Option<&str>, base: &Path) -> Result<String, String> {
+    match (file, env) {
+        (Some(_), Some(_)) | (None, None) => {
+            Err("cloud_sync: set exactly one of token_file or token_env".into())
+        }
+        (Some(f), None) => {
+            let p = base.join(f);
+            std::fs::read_to_string(&p)
+                .map_err(|e| format!("cloud_sync: cannot read token_file: {e}"))
+        }
+        (None, Some(v)) => {
+            std::env::var(v).map_err(|_| format!("cloud_sync: token_env {v:?} is not set"))
+        }
+    }
 }
 
 fn read_credentials(
@@ -521,6 +562,22 @@ impl Config {
             max_packets_per_sec: raw.dgram.max_packets_per_sec.max(1),
             ..dgram_defaults
         };
+        let cloud_sync = match &raw.cloud_sync {
+            Some(cs) => {
+                if raw.revocation_file.is_none() {
+                    return Err("cloud_sync requires revocation_file to be set".into());
+                }
+                let token =
+                    read_sync_token(cs.token_file.as_deref(), cs.token_env.as_deref(), base)?;
+                Some(crate::sync::CloudSyncConfig::new(
+                    &cs.url,
+                    token,
+                    Duration::from_secs(cs.interval_secs),
+                    Duration::from_secs(cs.timeout_secs),
+                )?)
+            }
+            None => None,
+        };
         Ok(Self {
             listen: raw.listen,
             dgram_listen: raw.dgram_listen,
@@ -551,6 +608,7 @@ impl Config {
             limits,
             redundancy,
             dgram,
+            cloud_sync,
         })
     }
 }
@@ -643,5 +701,50 @@ mod tests {
             r#", "limits": {"dns_cache_ttl_ms": 5000, "dns_cache_max_entries": 0}"#,
         )
         .is_err());
+    }
+
+    #[test]
+    fn cloud_sync_validation_and_token_sources() {
+        let dir = std::env::temp_dir().join(format!("segue-cfg-sync-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_file = dir.join("sync.token");
+        std::fs::write(&tok_file, "sync-tok-123\n").unwrap();
+        let pk = base64::engine::general_purpose::STANDARD.encode([0u8; 32]);
+        let make = |extra: &str| {
+            format!(
+                r#"{{
+                    "listen": "127.0.0.1:8443",
+                    "node_id": 1,
+                    "ticket_keys": [{{"key_id": 1, "public_key": "{pk}"}}],
+                    "policy": {{"public_keys": [{{"key_id": 1, "public_key": "{pk}"}}], "bundle": "bundle.bin"}}
+                    {extra}
+                }}"#
+            )
+        };
+        // Requires revocation_file when cloud_sync is set.
+        assert!(Config::parse_in(
+            &make(
+                r#", "cloud_sync": {"url": "https://cloud.example", "token_file": "sync.token"}"#
+            ),
+            &dir,
+        )
+        .is_err());
+        // Valid with revocation_file and token_file.
+        let cfg = Config::parse_in(
+            &make(r#", "revocation_file": "rev.txt", "cloud_sync": {"url": "https://cloud.example", "token_file": "sync.token"}"#),
+            &dir,
+        )
+        .unwrap();
+        let cs = cfg.cloud_sync.unwrap();
+        assert_eq!(cs.url, "https://cloud.example/api/v1/relay/sync");
+        assert_eq!(cs.token(), "sync-tok-123");
+        assert_eq!(cs.interval, Duration::from_secs(30));
+        // Non-loopback http rejected.
+        assert!(Config::parse_in(
+            &make(r#", "revocation_file": "rev.txt", "cloud_sync": {"url": "http://cloud.example", "token_file": "sync.token"}"#),
+            &dir,
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
