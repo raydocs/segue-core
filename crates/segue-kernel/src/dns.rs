@@ -46,6 +46,7 @@ use std::time::{Duration, Instant};
 use segue_routing::TargetAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::fakeip::FakeIpPool;
@@ -73,6 +74,11 @@ pub const RCODE_REFUSED: u8 = 5;
 
 /// Negative answers (NXDOMAIN / NODATA) are cached this long.
 const NEGATIVE_TTL: u32 = 30;
+
+/// Initial UDP reply buffer. EDNS 0's largest advertised size is 4096;
+/// bigger answers are truncated by the server (`FLAG_TC`) and retried over
+/// TCP, so `recv_buf` grows only for a server that ignores that.
+const UDP_REPLY_FLOOR: usize = 4096;
 /// A cache entry this far past its expiry is no longer served stale.
 const MAX_STALE: Duration = Duration::from_secs(3600);
 const TCP_IDLE: Duration = Duration::from_secs(10);
@@ -107,6 +113,42 @@ struct CacheEntry {
     expires: Instant,
 }
 
+/// What a cold-miss leader publishes: `None` while in flight, `Some(Some(ans))`
+/// on success, or `Some(None)` when the query failed or the leader was cancelled.
+type InFlightResult = Option<Option<(Raw, u32)>>;
+
+/// Owns one cold-miss leader slot. Publishing the result and clearing the
+/// slot happens exactly once; a drop (cancellation, panic) still clears the
+/// slot and wakes the waiters with a failure, so none can hang.
+struct UpstreamGuard {
+    dns: Arc<SmartDns>,
+    key: (String, u16),
+    tx: Option<watch::Sender<InFlightResult>>,
+}
+
+impl UpstreamGuard {
+    fn finish(mut self, result: Option<(Raw, u32)>) {
+        self.publish(Some(result));
+    }
+
+    fn publish(&mut self, message: InFlightResult) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(message);
+        }
+        self.dns
+            .inflight
+            .lock()
+            .expect("dns inflight")
+            .remove(&self.key);
+    }
+}
+
+impl Drop for UpstreamGuard {
+    fn drop(&mut self) {
+        self.publish(Some(None));
+    }
+}
+
 pub struct SmartDns {
     /// Rules, chnroute and the foreign route come from the policy in force.
     policy: Arc<PolicyStore>,
@@ -114,6 +156,12 @@ pub struct SmartDns {
     s: DnsSettings,
     cache: Mutex<HashMap<(String, u16), CacheEntry>>,
     refreshing: Mutex<HashSet<(String, u16)>>,
+    /// One upstream query per `(name, qtype)` cold miss. A leader resolves
+    /// and publishes `Some(result)` on the watch channel; followers wait on
+    /// their receiver instead of querying again. The leader's guard removes
+    /// the entry and reports a failure if it is dropped mid-flight, so a
+    /// cancelled leader cannot leave a waiter hanging.
+    inflight: Mutex<HashMap<(String, u16), watch::Receiver<InFlightResult>>>,
     upstream_limit: tokio::sync::Semaphore,
     /// Upstream exchanges started (tests use it to check cache hits).
     pub upstream_queries: std::sync::atomic::AtomicUsize,
@@ -175,6 +223,7 @@ impl SmartDns {
             s,
             cache: Mutex::new(HashMap::new()),
             refreshing: Mutex::new(HashSet::new()),
+            inflight: Mutex::new(HashMap::new()),
             upstream_limit: tokio::sync::Semaphore::new(MAX_UPSTREAM_IN_FLIGHT),
             upstream_queries: Default::default(),
             bind_if: AtomicU32::new(0),
@@ -291,12 +340,49 @@ impl SmartDns {
             }
             return self.render(q, value, ttl).await;
         }
-        match self.resolve(&q.name, q.qtype).await {
+        match self.upstream_once(key.clone()).await {
             Some((value, ttl)) => {
                 self.store(key, value.clone(), ttl);
                 self.render(q, value, ttl.max(1)).await
             }
             None => self.after_wait(q, || respond(q, RCODE_SERVFAIL, &[], 0)),
+        }
+    }
+
+    /// One upstream `resolve` per `(name, qtype)` while a cold miss is in
+    /// flight. The first caller resolves and publishes the result; the rest
+    /// wait on the watch channel and share it. A bare `None` on the channel
+    /// means the leader went away (cancelled): every waiter then fails the
+    /// same way a failed lookup does, and one of them may retry.
+    async fn upstream_once(self: &Arc<Self>, key: (String, u16)) -> Option<(Raw, u32)> {
+        let (rx, leader) = {
+            let mut inflight = self.inflight.lock().expect("dns inflight");
+            if let Some(rx) = inflight.get(&key) {
+                (rx.clone(), None)
+            } else {
+                let (tx, rx) = watch::channel(None);
+                inflight.insert(key.clone(), rx.clone());
+                (rx, Some(tx))
+            }
+        };
+        if let Some(tx) = leader {
+            let guard = UpstreamGuard {
+                dns: self.clone(),
+                key,
+                tx: Some(tx),
+            };
+            let result = self.resolve(&guard.key.0, guard.key.1).await;
+            guard.finish(result.clone());
+            return result;
+        }
+        let mut rx = rx;
+        loop {
+            if let Some(result) = rx.borrow_and_update().clone() {
+                return result;
+            }
+            if rx.changed().await.is_err() {
+                return None;
+            }
         }
     }
 
@@ -509,7 +595,10 @@ async fn exchange(server: SocketAddr, packet: &[u8], bind_if: u32) -> std::io::R
     sock.connect(server).await?;
     sock.send(packet).await?;
     question_bytes(packet).ok_or(std::io::ErrorKind::InvalidInput)?;
-    let mut buf = Vec::with_capacity(65535);
+    // A DNS/EDNS UDP answer fits in 4 KiB (larger replies carry TC and are
+    // refetched over TCP), so this is the whole reply without the 64 KiB
+    // reservation per in-flight query.
+    let mut buf = Vec::with_capacity(UDP_REPLY_FLOOR);
     loop {
         buf.clear();
         sock.recv_buf(&mut buf).await?;
@@ -2238,5 +2327,28 @@ mod tests {
         assert!(parse_answers(&r, TYPE_A).is_some());
         r[2] |= FLAG_TC;
         assert!(parse_answers(&r, TYPE_A).is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_cold_misses_share_one_upstream_query() {
+        let (addr, _closed) = resolver(Duration::from_millis(80), None).await;
+        let dns = dns_multi(vec![addr], Duration::from_secs(2));
+        let mut tasks = Vec::new();
+        for i in 0..8u16 {
+            let dns = dns.clone();
+            tasks.push(tokio::spawn(async move {
+                let q = query_for_test(0x100 + i, "singleflight.x.test", TYPE_A);
+                dns.handle(&q, Transport::Udp(65535)).await.unwrap()
+            }));
+        }
+        for t in tasks {
+            let r = t.await.unwrap();
+            assert_eq!(r[3] & 0x0f, RCODE_OK);
+        }
+        assert_eq!(
+            dns.upstream_queries
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
     }
 }

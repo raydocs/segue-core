@@ -289,6 +289,14 @@ pub fn parse_xray_json(raw: &str) -> Result<ParsedConfig, ConfigParseError> {
     parse_xray_json_with_loader(raw, GeodataLoader::default())
 }
 
+pub fn parse_xray_value(value: &Value) -> Result<ParsedConfig, ConfigParseError> {
+    parse_xray_value_with_loader_and_limits(
+        value,
+        GeodataLoader::default(),
+        DEFAULT_MATCHER_BUDGET_LIMITS,
+    )
+}
+
 pub fn parse_xray_json_with_geodata_dir<P: AsRef<Path>>(
     raw: &str,
     dir: P,
@@ -344,9 +352,16 @@ fn parse_xray_json_with_loader_and_limits(
     let value = serde_json::from_str::<Value>(raw).map_err(|err| ConfigParseError {
         diagnostics: vec![Diagnostic::error("$", err.to_string())],
     })?;
+    parse_xray_value_with_loader_and_limits(&value, geodata_loader, matcher_budget_limits)
+}
 
+fn parse_xray_value_with_loader_and_limits(
+    value: &Value,
+    geodata_loader: GeodataLoader,
+    matcher_budget_limits: MatcherBudgetLimits,
+) -> Result<ParsedConfig, ConfigParseError> {
     let mut parser = Parser {
-        root: &value,
+        root: value,
         diagnostics: Vec::new(),
         geodata_loader,
         matcher_budget: MatcherBudget::new(matcher_budget_limits),

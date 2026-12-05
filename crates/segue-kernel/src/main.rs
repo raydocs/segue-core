@@ -140,11 +140,27 @@ fn run_loaded(args: &RunArgs, log: &Log) -> Result<Code, RunFailure> {
     for line in &config.policy_log {
         log.line(line);
     }
-    // One worker thread: the target is a phone VPN extension.
+    // A phone VPN extension is one flow at a time, so one worker stays
+    // cheapest there. A desktop kernel serves many concurrent flows, and a
+    // current-thread runtime turns every blocking-free await into a
+    // cooperative hand-off on that single thread. Two to four workers match
+    // the small core counts the kernel targets without oversubscribing.
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| RunFailure::runtime(format!("runtime: {e}")))?;
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let runtime = {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(2);
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .enable_all()
+            .build()
+            .map_err(|e| RunFailure::runtime(format!("runtime: {e}")))?
+    };
     runtime.block_on(run_session(&config, log))
 }
 

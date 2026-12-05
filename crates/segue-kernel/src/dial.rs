@@ -8,7 +8,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use segue_config::parse_xray_json;
+use segue_config::{parse_xray_value, ConfigParseError, CoreConfig};
 use segue_engine::{
     open_tcp_stream_with_resolver_and_dialer, OutboundRouter, OutboundUdpSession, TcpOutbound,
 };
@@ -127,14 +127,9 @@ impl EngineDialer {
         let mut outbounds = BTreeMap::new();
         let mut routers = BTreeMap::new();
         for (tag, spec) in specs {
-            let mut spec = spec.clone();
-            if let Value::Object(map) = &mut spec {
-                map.insert("tag".into(), Value::String(tag.clone()));
-            }
-            let doc = json!({ "outbounds": [spec] }).to_string();
-            let parsed =
-                parse_xray_json(&doc).map_err(|e| DialError(format!("outbound {tag:?}: {e}")))?;
-            let router = OutboundRouter::new(Arc::new(parsed.config));
+            let config = outbound_config(tag, spec)
+                .map_err(|e| DialError(format!("outbound {tag:?}: {e}")))?;
+            let router = OutboundRouter::new(Arc::new(config));
             let outbound = router
                 .select_tcp_outbound()
                 .map_err(|e| DialError(format!("outbound {tag:?}: {e}")))?;
@@ -147,6 +142,15 @@ impl EngineDialer {
             transport,
         })
     }
+}
+
+fn outbound_config(tag: &str, spec: &Value) -> Result<CoreConfig, ConfigParseError> {
+    let mut spec = spec.clone();
+    if let Value::Object(map) = &mut spec {
+        map.insert("tag".into(), Value::String(tag.to_owned()));
+    }
+    let doc = json!({ "outbounds": [spec] });
+    Ok(parse_xray_value(&doc)?.config)
 }
 
 #[async_trait]

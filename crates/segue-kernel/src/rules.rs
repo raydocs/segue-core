@@ -13,6 +13,7 @@
 //! it is consulted only when the destination tier missed and the tier lists
 //! a `name` or `path`.
 
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 
 use segue_routing::TargetAddr;
@@ -95,7 +96,8 @@ pub struct FlowQuery<'a> {
 /// `ai_processes`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AiTier {
-    suffixes: Vec<String>,
+    /// Canonical suffixes, indexed so a query tests one label per candidate.
+    suffixes: HashSet<String>,
     cidrs: CidrTable,
     processes: AiProcessSet,
     action: Action,
@@ -106,14 +108,19 @@ pub struct RuleSet {
     rules: Vec<Rule>,
     default: Action,
     ai: Option<AiTier>,
+    /// First-rule lookup tables built once from `rules`. Query results are
+    /// identical to a linear scan of `rules`; see [`Self::user_index`].
+    index: RuleIndex,
 }
 
 impl RuleSet {
     pub fn new(rules: Vec<Rule>, default: Action) -> Self {
+        let index = RuleIndex::build(&rules);
         Self {
             rules,
             default,
             ai: None,
+            index,
         }
     }
 
@@ -122,7 +129,7 @@ impl RuleSet {
     /// ranges (see `data/ai-lock.txt`).
     pub fn with_ai(mut self, suffixes: Vec<String>, cidrs: &[Cidr], action: Action) -> Self {
         self.ai = Some(AiTier {
-            suffixes,
+            suffixes: suffixes.into_iter().collect(),
             cidrs: CidrTable::new(cidrs),
             processes: AiProcessSet::default(),
             action,
@@ -144,7 +151,8 @@ impl RuleSet {
     /// win in [`Self::lookup`]). Process matches are not a property of the
     /// destination; see [`Self::explain`].
     pub fn is_ai(&self, target: &TargetAddr) -> bool {
-        self.destination_reason(target).is_some()
+        let domain = domain_of(target);
+        self.destination_reason(target, domain.as_deref()).is_some()
     }
 
     /// The action the AI tier routes to, when one is installed.
@@ -178,8 +186,12 @@ impl RuleSet {
     /// [`Action::Reject`] still wins over a process match; a user Direct
     /// or Proxy does not.
     pub fn explain(&self, target: &TargetAddr, flow: Option<FlowQuery<'_>>) -> Decision<'_> {
-        if let Some(reason) = self.destination_reason(target) {
-            if let Some(i) = self.reject_index(target) {
+        // Normalize once per flow: every rule kind and the AI tier read the
+        // same lowercase, dot-trimmed name.
+        let domain = domain_of(target);
+        let domain = domain.as_deref();
+        if let Some(reason) = self.destination_reason(target, domain) {
+            if let Some(i) = self.reject_index(target, domain) {
                 return Decision {
                     action: &self.rules[i].action,
                     matched: Some(i),
@@ -197,7 +209,7 @@ impl RuleSet {
             };
         }
         if let Some(reason) = self.process_reason(flow) {
-            if let Some(i) = self.reject_index(target) {
+            if let Some(i) = self.reject_index(target, domain) {
                 return Decision {
                     action: &self.rules[i].action,
                     matched: Some(i),
@@ -214,7 +226,7 @@ impl RuleSet {
                 ai_reason: Some(reason),
             };
         }
-        if let Some(i) = self.user_index(target) {
+        if let Some(i) = self.user_index(target, domain) {
             return Decision {
                 action: &self.rules[i].action,
                 matched: Some(i),
@@ -228,16 +240,11 @@ impl RuleSet {
         }
     }
 
-    fn destination_reason(&self, target: &TargetAddr) -> Option<AiReason> {
+    fn destination_reason(&self, target: &TargetAddr, domain: Option<&str>) -> Option<AiReason> {
         let ai = self.ai.as_ref()?;
         match target {
-            TargetAddr::Domain(name) => {
-                let n = normalize(name);
-                if ai
-                    .suffixes
-                    .iter()
-                    .any(|s| segue_policy::suffix_match(&n, s))
-                {
+            TargetAddr::Domain(_) => {
+                if ai.matches_domain(domain?) {
                     Some(AiReason::Domain)
                 } else {
                     None
@@ -265,23 +272,15 @@ impl RuleSet {
         ai.processes.matched_label(&info).map(AiReason::Process)
     }
 
-    fn user_index(&self, target: &TargetAddr) -> Option<usize> {
-        let domain = domain_of(target);
-        self.rules.iter().enumerate().find_map(|(i, rule)| {
-            rule_matches(&rule.matcher, target, domain.as_deref()).then_some(i)
-        })
+    fn user_index(&self, target: &TargetAddr, domain: Option<&str>) -> Option<usize> {
+        self.index.match_index(target, domain)
     }
 
     /// First user rule that both matches and rejects. Used only after the
     /// AI tier has matched, so a block listed after a broader Direct still
     /// blocks an AI destination.
-    fn reject_index(&self, target: &TargetAddr) -> Option<usize> {
-        let domain = domain_of(target);
-        self.rules.iter().enumerate().find_map(|(i, rule)| {
-            (matches!(rule.action, Action::Reject)
-                && rule_matches(&rule.matcher, target, domain.as_deref()))
-            .then_some(i)
-        })
+    fn reject_index(&self, target: &TargetAddr, domain: Option<&str>) -> Option<usize> {
+        self.index.reject_index(target, domain)
     }
 
     pub fn default_action(&self) -> &Action {
@@ -310,15 +309,178 @@ fn domain_of(target: &TargetAddr) -> Option<String> {
     }
 }
 
-fn rule_matches(matcher: &Matcher, target: &TargetAddr, domain: Option<&str>) -> bool {
-    match (matcher, target, domain) {
-        // Same suffix rule as the relay's AI set (segue-policy).
-        (Matcher::DomainSuffix(s), _, Some(d)) => segue_policy::suffix_match(d, s),
-        (Matcher::DomainExact(s), _, Some(d)) => d == s,
-        (Matcher::DomainKeyword(s), _, Some(d)) => d.contains(s.as_str()),
-        (Matcher::Cidr(c), TargetAddr::Ip(ip), _) => c.contains(*ip),
-        _ => false,
+impl AiTier {
+    /// `true` when some listed suffix equals `domain` or a label-boundary
+    /// suffix of it. Rule strings are canonical (lowercase, no trailing
+    /// dot), and `domain` arrives normalized, so a plain set hit per label
+    /// boundary is the same test as [`segue_policy::suffix_match`].
+    fn matches_domain(&self, domain: &str) -> bool {
+        if self.suffixes.is_empty() {
+            return false;
+        }
+        let mut rest = domain;
+        loop {
+            if self.suffixes.contains(rest) {
+                return true;
+            }
+            match rest.find('.') {
+                Some(at) => rest = &rest[at + 1..],
+                None => return false,
+            }
+        }
     }
+}
+
+/// Pre-built first-match lookup over the user rules.
+///
+/// Each table keeps the smallest rule index for its key, so a query returns
+/// exactly what a linear scan of `rules` would: the earliest rule of any
+/// kind that matches. Domain patterns are stored as written (the kernel's
+/// [`Matcher`] is case-sensitive on the pattern side, unlike
+/// [`segue_policy::suffix_match`]'s caller contract for canonical AI
+/// suffixes); only the queried name is normalized.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RuleIndex {
+    suffix: HashMap<String, usize>,
+    suffix_reject: HashMap<String, usize>,
+    exact: HashMap<String, usize>,
+    exact_reject: HashMap<String, usize>,
+    /// Keyword rules in rule order: a substring test has no O(1) key, so a
+    /// scan over only the keyword rules replaces one over every rule.
+    keyword: Vec<(String, usize)>,
+    keyword_reject: Vec<(String, usize)>,
+    /// CIDR rules in rule order, split by action: an IP target can only be
+    /// matched by these, so the scan skips all domain rules.
+    cidr: Vec<(Cidr, usize)>,
+    cidr_reject: Vec<(Cidr, usize)>,
+    has_domain_rules: bool,
+    has_cidr_rules: bool,
+}
+
+impl RuleIndex {
+    fn build(rules: &[Rule]) -> Self {
+        let mut index = Self::default();
+        for (i, rule) in rules.iter().enumerate() {
+            let reject = matches!(rule.action, Action::Reject);
+            match &rule.matcher {
+                Matcher::DomainSuffix(suffix) => {
+                    index.has_domain_rules = true;
+                    insert_min(&mut index.suffix, suffix, i);
+                    if reject {
+                        insert_min(&mut index.suffix_reject, suffix, i);
+                    }
+                }
+                Matcher::DomainExact(exact) => {
+                    index.has_domain_rules = true;
+                    insert_min(&mut index.exact, exact, i);
+                    if reject {
+                        insert_min(&mut index.exact_reject, exact, i);
+                    }
+                }
+                Matcher::DomainKeyword(keyword) => {
+                    index.has_domain_rules = true;
+                    index.keyword.push((keyword.clone(), i));
+                    if reject {
+                        index.keyword_reject.push((keyword.clone(), i));
+                    }
+                }
+                Matcher::Cidr(cidr) => {
+                    index.has_cidr_rules = true;
+                    index.cidr.push((*cidr, i));
+                    if reject {
+                        index.cidr_reject.push((*cidr, i));
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    fn match_index(&self, target: &TargetAddr, domain: Option<&str>) -> Option<usize> {
+        match (target, domain) {
+            (TargetAddr::Domain(_), Some(domain)) => {
+                if !self.has_domain_rules {
+                    return None;
+                }
+                domain_match(domain, &self.suffix, &self.exact, &self.keyword)
+            }
+            (TargetAddr::Ip(ip), _) => {
+                if !self.has_cidr_rules {
+                    return None;
+                }
+                self.cidr
+                    .iter()
+                    .find(|(cidr, _)| cidr.contains(*ip))
+                    .map(|&(_, index)| index)
+            }
+            _ => None,
+        }
+    }
+
+    fn reject_index(&self, target: &TargetAddr, domain: Option<&str>) -> Option<usize> {
+        match (target, domain) {
+            (TargetAddr::Domain(_), Some(domain)) => {
+                if self.suffix_reject.is_empty()
+                    && self.exact_reject.is_empty()
+                    && self.keyword_reject.is_empty()
+                {
+                    return None;
+                }
+                domain_match(
+                    domain,
+                    &self.suffix_reject,
+                    &self.exact_reject,
+                    &self.keyword_reject,
+                )
+            }
+            (TargetAddr::Ip(ip), _) => self
+                .cidr_reject
+                .iter()
+                .find(|(cidr, _)| cidr.contains(*ip))
+                .map(|&(_, index)| index),
+            _ => None,
+        }
+    }
+}
+
+fn insert_min(table: &mut HashMap<String, usize>, key: &str, index: usize) {
+    table
+        .entry(key.to_owned())
+        .and_modify(|existing| *existing = (*existing).min(index))
+        .or_insert(index);
+}
+
+/// Earliest index among exact, label-suffix and keyword matches. `domain`
+/// is already normalized.
+fn domain_match(
+    domain: &str,
+    suffix: &HashMap<String, usize>,
+    exact: &HashMap<String, usize>,
+    keyword: &[(String, usize)],
+) -> Option<usize> {
+    let mut best = exact.get(domain).copied();
+    if !suffix.is_empty() {
+        let mut rest = domain;
+        loop {
+            if let Some(&index) = suffix.get(rest) {
+                best = Some(best.map_or(index, |b| b.min(index)));
+            }
+            match rest.find('.') {
+                Some(at) => rest = &rest[at + 1..],
+                None => break,
+            }
+        }
+    }
+    for (needle, index) in keyword {
+        if best.is_some_and(|b| *index > b) {
+            // Rules are stored in index order, so no later keyword can win.
+            break;
+        }
+        if domain.contains(needle.as_str()) {
+            best = Some(best.map_or(*index, |b| b.min(*index)));
+        }
+    }
+    best
 }
 
 /// The built-in AI list (`data/ai-lock.txt`): canonical suffixes and any
@@ -994,5 +1156,64 @@ mod tests {
         let curl = rules.explain(&d("www.example.com"), Some(flow(&other)));
         assert_eq!(curl.action, &Action::Direct);
         assert!(curl.ai_reason.is_none());
+    }
+
+    #[test]
+    fn rule_index_preserves_earliest_match_and_reject_precedence() {
+        let rules = RuleSet::new(
+            vec![
+                Rule {
+                    matcher: Matcher::DomainKeyword("mid".into()),
+                    action: Action::Direct,
+                },
+                Rule {
+                    matcher: Matcher::DomainSuffix("sub.example.com".into()),
+                    action: Action::Proxy("p1".into()),
+                },
+                Rule {
+                    matcher: Matcher::DomainExact("a.mid.sub.example.com".into()),
+                    action: Action::Reject,
+                },
+                Rule {
+                    matcher: Matcher::DomainSuffix("example.com".into()),
+                    action: Action::Reject,
+                },
+                Rule {
+                    matcher: Matcher::Cidr(Cidr::parse("203.0.113.0/24").unwrap()),
+                    action: Action::Direct,
+                },
+                Rule {
+                    matcher: Matcher::Cidr(Cidr::parse("203.0.113.128/25").unwrap()),
+                    action: Action::Reject,
+                },
+            ],
+            Action::Proxy("default".into()),
+        )
+        .with_ai(
+            vec!["ai.example.com".into()],
+            &[Cidr::parse("203.0.113.192/26").unwrap()],
+            Action::Proxy("ai".into()),
+        );
+
+        // Rule 0 (keyword "mid") beats rule 1 (suffix) and rule 2 (exact).
+        let d0 = rules.explain(&d("A.Mid.Sub.Example.Com."), None);
+        assert_eq!(d0.matched, Some(0));
+        assert_eq!(d0.action, &Action::Direct);
+
+        // Rule 1 (suffix) beats rule 3 (broader suffix).
+        let d1 = rules.explain(&d("host.sub.example.com"), None);
+        assert_eq!(d1.matched, Some(1));
+        assert_eq!(d1.action, &Action::Proxy("p1".into()));
+
+        // AI domain match overridden by user Reject rule 3.
+        let ai_rejected = rules.explain(&d("chat.ai.example.com"), None);
+        assert_eq!(ai_rejected.matched, Some(3));
+        assert_eq!(ai_rejected.action, &Action::Reject);
+        assert!(ai_rejected.ai_reason.is_none());
+
+        // AI CIDR match overridden by user Reject rule 5 (even though rule 4 Direct appeared earlier).
+        let ip_rejected = rules.explain(&ip("203.0.113.200"), None);
+        assert_eq!(ip_rejected.matched, Some(5));
+        assert_eq!(ip_rejected.action, &Action::Reject);
     }
 }
