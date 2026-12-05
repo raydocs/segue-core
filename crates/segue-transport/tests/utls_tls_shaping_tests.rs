@@ -1836,6 +1836,11 @@ mod utls_tls_shaping_tests {
         (addr, served)
     }
 
+    /// Writes the certificate as a zstd frame of raw blocks (RFC 8878 section
+    /// 3.1.1.2): a single-segment header carrying the four-byte content size,
+    /// then the bytes verbatim in 128 KiB raw blocks. `ruzstd` only decodes,
+    /// so the test builds the frame itself rather than pulling in libzstd;
+    /// the client still runs its real zstd decompressor over it.
     #[derive(Debug)]
     struct ZstdCertificateCompressor;
 
@@ -1843,13 +1848,37 @@ mod utls_tls_shaping_tests {
         fn compress(
             &self,
             input: Vec<u8>,
-            level: rustls::compress::CompressionLevel,
+            _level: rustls::compress::CompressionLevel,
         ) -> Result<Vec<u8>, rustls::compress::CompressionFailed> {
-            let level = match level {
-                rustls::compress::CompressionLevel::Interactive => 1,
-                rustls::compress::CompressionLevel::Amortized => 3,
-            };
-            zstd::bulk::compress(&input, level).map_err(|_| rustls::compress::CompressionFailed)
+            const MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+            /// Bits 7-6 Frame_Content_Size_flag = 0b10 (a four-byte size),
+            /// bit 5 Single_Segment_flag = 1, the rest zero (no checksum, no
+            /// dictionary, reserved clear).
+            const HEADER_DESCRIPTOR: u8 = 0b1010_0000;
+            /// A raw block's size field is 21 bits, so 128 KiB is the most a
+            /// single block may carry.
+            const MAX_RAW_BLOCK: usize = 1 << 17;
+
+            let length =
+                u32::try_from(input.len()).map_err(|_| rustls::compress::CompressionFailed)?;
+            let mut frame = Vec::with_capacity(input.len() + 16);
+            frame.extend_from_slice(&MAGIC);
+            frame.push(HEADER_DESCRIPTOR);
+            frame.extend_from_slice(&length.to_le_bytes());
+
+            let mut chunks = input.chunks(MAX_RAW_BLOCK).peekable();
+            while let Some(chunk) = chunks.next() {
+                let last = chunks.peek().is_none();
+                // Last_Block, Block_Type = Raw_Block (0), Block_Size.
+                let header = (chunk.len() as u32) << 3 | u32::from(last);
+                frame.extend_from_slice(&header.to_le_bytes()[..3]);
+                frame.extend_from_slice(chunk);
+            }
+            if input.is_empty() {
+                // An empty payload still needs one final (empty raw) block.
+                frame.extend_from_slice(&[1, 0, 0]);
+            }
+            Ok(frame)
         }
 
         fn algorithm(&self) -> rustls::CertificateCompressionAlgorithm {
@@ -2280,5 +2309,35 @@ mod utls_tls_shaping_tests {
             .collect::<BTreeSet<_>>();
 
         assert_eq!(listed, reality_incapable);
+    }
+
+    /// The raw-block frame above is what proves the client's zstd path in
+    /// `firefox_accepts_a_zstd_compressed_certificate`; this keeps the frame
+    /// itself honest by decoding it with the same `ruzstd` the library uses.
+    #[test]
+    fn the_zstd_test_compressor_round_trips_through_ruzstd() {
+        use std::io::Read as _;
+
+        use rustls::compress::CertCompressor as _;
+
+        let compressor = ZstdCertificateCompressor;
+        for payload in [
+            Vec::new(),
+            b"a".to_vec(),
+            (0..40_000u32).map(|n| n as u8).collect::<Vec<_>>(),
+        ] {
+            let frame = compressor
+                .compress(
+                    payload.clone(),
+                    rustls::compress::CompressionLevel::Amortized,
+                )
+                .expect("the raw-block frame must build");
+            let mut decoded = Vec::new();
+            ruzstd::decoding::StreamingDecoder::new(frame.as_slice())
+                .expect("the frame must parse")
+                .read_to_end(&mut decoded)
+                .expect("the frame must decode");
+            assert_eq!(decoded, payload);
+        }
     }
 }

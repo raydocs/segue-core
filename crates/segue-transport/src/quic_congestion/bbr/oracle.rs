@@ -8,7 +8,9 @@
 //! the committed fixture byte for byte, and replays the same.
 
 use std::collections::VecDeque;
+use std::io::Read as _;
 
+use ruzstd::decoding::StreamingDecoder;
 use serde_json::Value;
 
 use super::*;
@@ -19,7 +21,14 @@ const CLOCK_START: Time = 3_600 * SECOND;
 const FIXTURE: &[u8] = include_bytes!("../../../../../tests/fixtures/bbr/xray-bbr-trace.json.zst");
 
 fn fixture() -> Vec<u8> {
-    zstd::decode_all(FIXTURE).expect("the fixture is zstd")
+    // `ruzstd` has no `zstd::decode_all` equivalent; its streaming decoder is
+    // the whole-file reader.
+    let mut decoder = StreamingDecoder::new(FIXTURE).expect("the fixture is zstd");
+    let mut trace = Vec::new();
+    decoder
+        .read_to_end(&mut trace)
+        .expect("the fixture inflates");
+    trace
 }
 
 /// The values the Go oracle digests, in its `stateFields` order.
