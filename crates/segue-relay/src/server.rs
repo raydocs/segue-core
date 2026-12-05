@@ -490,8 +490,12 @@ pub async fn serve_with_dgram(
                                         "applied" = applied_home
                                     );
                                 }
-                                relay.reload_revocations(&ctrl).await;
-                                relay.reload_policy();
+                                if outcome.revocation_written {
+                                    relay.reload_revocations(&ctrl).await;
+                                }
+                                if outcome.policy_written {
+                                    relay.reload_policy();
+                                }
                             }
                             Err(e) => {
                                 crate::log!("error", "cloud sync failed", "error" = e);
