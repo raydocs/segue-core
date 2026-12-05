@@ -40,6 +40,8 @@ pub type CarrierId = u64;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Grant {
     pub device: u64,
+    /// Account id carried by the device ticket (`0` for legacy dev tickets).
+    pub account: u64,
     /// Exit classes, as bits defined by the [`Authorizer`].
     pub exit_classes: u32,
     /// Node the device's AI traffic must anchor on (0: any).
@@ -51,8 +53,21 @@ impl Grant {
     pub fn all(device: u64) -> Self {
         Self {
             device,
+            account: 0,
             exit_classes: u32::MAX,
             ai_anchor_node_id: 0,
+        }
+    }
+
+    /// Billing/isolation unit for Home (AI) residential line pinning:
+    /// uses `account` when non-zero so all devices of one user share one
+    /// residential IP and count as one unit; falls back to `device` for
+    /// legacy tickets/tests with `account == 0`.
+    pub fn home_unit(&self) -> u64 {
+        if self.account != 0 {
+            self.account
+        } else {
+            self.device
         }
     }
 }
@@ -2204,6 +2219,7 @@ mod tests {
         fn open(&self, _ticket: &[u8], _target: &Target, _kind: Kind) -> Result<Grant, u8> {
             Ok(Grant {
                 device: self.0,
+                account: 0,
                 exit_classes: 1,
                 ai_anchor_node_id: 0,
             })
@@ -2346,5 +2362,19 @@ mod tests {
         table.handle_timeout(t0 + Duration::from_secs(5));
         assert!(table.tombs.is_empty());
         assert!(table.tombs_exp.is_empty());
+    }
+
+    #[test]
+    fn grant_home_unit_prefers_nonzero_account_else_device() {
+        let legacy = Grant::all(42);
+        assert_eq!(legacy.home_unit(), 42);
+
+        let per_account = Grant {
+            device: 42,
+            account: 777,
+            exit_classes: 3,
+            ai_anchor_node_id: 0,
+        };
+        assert_eq!(per_account.home_unit(), 777);
     }
 }

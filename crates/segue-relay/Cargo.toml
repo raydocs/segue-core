@@ -17,11 +17,14 @@ path = "src/main.rs"
 base64.workspace = true
 rand.workspace = true
 ring = "0.17.14"
+rustls.workspace = true
 segue-policy = { path = "../segue-policy" }
 segue-session = { path = "../segue-session" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
