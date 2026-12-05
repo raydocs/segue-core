@@ -16,6 +16,8 @@
 //! list also moves the padding, so an ALPN override is an argument of
 //! `apply_utls_profile` rather than a bare `.with_alpn_protocols(...)`.
 
+use std::io::Read as _;
+
 use rand::{rngs::OsRng, RngCore};
 use rustls::{
     client::{
@@ -31,6 +33,7 @@ use rustls::{
     CertificateCompressionAlgorithm, CipherSuite, Error as RustlsError, NamedGroup,
     ProtocolVersion,
 };
+use ruzstd::decoding::StreamingDecoder;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::Zeroize;
 
@@ -652,14 +655,31 @@ pub(crate) fn retain_profile_certificate_decompressors(
 #[derive(Debug)]
 struct ZstdCertificateDecompressor;
 
+/// Largest zstd window accepted for a compressed certificate. rustls refuses
+/// an uncompressed certificate over 64 KiB, so the output is tiny; the window
+/// only caps the decoder's own ring buffer, which a hostile frame picks.
+const MAX_CERTIFICATE_DECOMPRESSION_WINDOW: u64 = 1024 * 1024;
+
 impl rustls::compress::CertDecompressor for ZstdCertificateDecompressor {
     fn decompress(
         &self,
         input: &[u8],
         output: &mut [u8],
     ) -> Result<(), rustls::compress::DecompressionFailed> {
-        match zstd::bulk::decompress_to_buffer(input, output) {
-            Ok(written) if written == output.len() => Ok(()),
+        // rustls sizes `output` to the declared uncompressed length, so the
+        // frame must yield exactly that many bytes: `read_exact` proves it did
+        // not yield fewer, and the one-byte probe proves it did not yield more.
+        // The window is capped because the frame is attacker-chosen and
+        // decompressed before the certificate is authenticated.
+        let mut decoder =
+            StreamingDecoder::new_with_max_window_size(input, MAX_CERTIFICATE_DECOMPRESSION_WINDOW)
+                .map_err(|_| rustls::compress::DecompressionFailed)?;
+        decoder
+            .read_exact(output)
+            .map_err(|_| rustls::compress::DecompressionFailed)?;
+        let mut trailing = [0u8; 1];
+        match decoder.read(&mut trailing) {
+            Ok(0) => Ok(()),
             _ => Err(rustls::compress::DecompressionFailed),
         }
     }

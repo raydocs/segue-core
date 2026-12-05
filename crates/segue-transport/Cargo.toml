@@ -37,6 +37,7 @@ regex.workspace = true
 quinn.workspace = true
 quinn-proto.workspace = true
 rustls.workspace = true
+ruzstd.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
@@ -51,7 +52,6 @@ segue-routing = { path = "../segue-routing" }
 segue-proxy = { path = "../segue-proxy" }
 segue-utls = { path = "../segue-utls" }
 zeroize.workspace = true
-zstd.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
