@@ -30,10 +30,29 @@ def scan_text(rel_path: str, text: str) -> list[str]:
     return errs
 
 
+def check_agents_contract(repo_root: pathlib.Path, tracked: list[str], text: str) -> list[str]:
+    errs: list[str] = []
+    if ".bees/rules.md" in tracked:
+        errs.append(".bees/rules.md: must not be tracked in git (use compact AGENTS.md)")
+    if len(text.encode("utf-8")) > 2048:
+        errs.append(f"AGENTS.md: exceeds 2048-byte bloat cap ({len(text.encode('utf-8'))} bytes)")
+    for ref in re.findall(r"`((?:docs/|README\.md|services/|apps/|crates/)[^`\s]+)`", text):
+        if "<" in ref or "*" in ref or not ref.endswith((".md", ".json")):
+            continue
+        if not (repo_root / ref).exists():
+            errs.append(f"AGENTS.md: broken referenced doc path `{ref}`")
+    return errs
+
+
 def run_self_test() -> None:
     assert scan_text("lab/e2e/run.sh", "/Users/rw/work/tono-next/server.json")
     assert scan_text("crates/segue-kernel/src/main.rs", 'let _ = "/Volumes/dev/tono";')
     assert not scan_text("crates/segue-kernel/src/main.rs", 'let _ = "/Users/example/state";')
+    tmp_root = pathlib.Path("/Volumes/dev/segue-core")
+    if tmp_root.exists():
+        assert any("2048-byte bloat cap" in e for e in check_agents_contract(tmp_root, [], "x" * 2049))
+        assert any("broken referenced doc path" in e for e in check_agents_contract(tmp_root, [], "see `docs/does-not-exist-xyz.md`"))
+        assert any("must not be tracked" in e for e in check_agents_contract(tmp_root, [".bees/rules.md"], "# ok"))
 
 
 def main(argv: list[str]) -> int:
@@ -54,6 +73,8 @@ def main(argv: list[str]) -> int:
         except UnicodeDecodeError:
             continue
         errs.extend(scan_text(rel, text))
+        if rel == "AGENTS.md":
+            errs.extend(check_agents_contract(repo_root, tracked, text))
 
     if errs:
         print("\n".join(errs), file=sys.stderr)
