@@ -1,24 +1,34 @@
 //! Shared bounded datagram relay for connection-oriented UDP outbounds.
 use super::*;
-use segue_transport::hysteria::{HysteriaError, HysteriaUdpSession};
+#[cfg(feature = "full-protocols")]
+use segue_transport::hysteria::HysteriaError;
+use segue_transport::hysteria::HysteriaUdpSession;
 
 pub(crate) enum Session {
     /// Only a pooled XUDP child: VLESS native UDP keeps its own relay.
     VlessMux(super::mux::UdpSession),
+    #[cfg(feature = "full-protocols")]
     Trojan(trojan::UdpSession),
+    #[cfg(feature = "full-protocols")]
     Socks(socks::UdpSession),
+    #[cfg(feature = "full-protocols")]
     Vmess(vmess::UdpSession),
+    #[cfg(feature = "full-protocols")]
     Shadowsocks2022(Box<shadowsocks::UdpSession>),
     Hysteria(HysteriaUdpSession),
+    #[cfg(feature = "full-protocols")]
     Tuic(super::tuic::UdpAssociation),
+    #[cfg(feature = "full-protocols")]
     Wireguard {
         session: segue_wireguard::UdpSession,
         requested: Target,
     },
+    #[cfg(feature = "full-protocols")]
     Masque {
         session: super::masque::MasqueUdpSession,
         requested: Target,
     },
+    #[cfg(feature = "full-protocols")]
     AnyTls(anytls::UdpSession),
 }
 pub(crate) struct Datagram {
@@ -28,7 +38,7 @@ pub(crate) struct Datagram {
 pub(crate) async fn open(
     outbound: &UdpOutbound,
     target: &Target,
-    destination: &dyn DnsResolver,
+    _destination: &dyn DnsResolver,
     bootstrap: &dyn DnsResolver,
     dialer: &TransportDialer,
     global_id: [u8; 8],
@@ -39,19 +49,23 @@ pub(crate) async fn open(
                 .open_mux_udp(target, bootstrap, dialer, global_id)
                 .await?,
         )),
+        #[cfg(feature = "full-protocols")]
         UdpOutbound::Trojan(outbound) => Ok(Session::Trojan(
             outbound
                 .open_udp(target, bootstrap, dialer, global_id)
                 .await?,
         )),
+        #[cfg(feature = "full-protocols")]
         UdpOutbound::Socks(outbound) => Ok(Session::Socks(
             outbound.open_udp(target, bootstrap, dialer).await?,
         )),
+        #[cfg(feature = "full-protocols")]
         UdpOutbound::Vmess(outbound) => Ok(Session::Vmess(
             outbound
                 .open_udp(target, bootstrap, dialer, global_id)
                 .await?,
         )),
+        #[cfg(feature = "full-protocols")]
         UdpOutbound::Shadowsocks2022(outbound) => Ok(Session::Shadowsocks2022(Box::new(
             outbound
                 .open_udp(target, bootstrap, dialer, global_id)
@@ -60,19 +74,23 @@ pub(crate) async fn open(
         UdpOutbound::Hysteria(outbound) => Ok(Session::Hysteria(
             outbound.open_udp(bootstrap, dialer).await?,
         )),
+        #[cfg(feature = "full-protocols")]
         UdpOutbound::Tuic(outbound) => {
             Ok(Session::Tuic(outbound.open_udp(bootstrap, dialer).await?))
         }
+        #[cfg(feature = "full-protocols")]
         UdpOutbound::Wireguard(outbound) => Ok(Session::Wireguard {
             session: outbound
-                .open_udp(target, destination, bootstrap, dialer)
+                .open_udp(target, _destination, bootstrap, dialer)
                 .await?,
             requested: target.clone(),
         }),
+        #[cfg(feature = "full-protocols")]
         UdpOutbound::Masque(outbound) => Ok(Session::Masque {
             session: outbound.open_udp(target, bootstrap, dialer).await?,
             requested: target.clone(),
         }),
+        #[cfg(feature = "full-protocols")]
         UdpOutbound::AnyTls(outbound) => Ok(Session::AnyTls(
             outbound.open_udp(target, bootstrap, dialer).await?,
         )),
@@ -83,6 +101,7 @@ pub(crate) async fn open(
 /// the TCP opens get. Xray-core sets it on its SOCKS client handshake, UDP
 /// ASSOCIATE included (`proxy/socks/client.go`). DNS exchanges call [`open`]
 /// under their own attempt deadlines instead.
+#[cfg(feature = "full-protocols")]
 pub(crate) async fn open_within_handshake(
     config: &CoreConfig,
     outbound: &UdpOutbound,
@@ -118,6 +137,7 @@ pub(crate) async fn open_within_handshake(
 /// Runs a UDP open under `handshake`. Zero means no bound, as for Xray-core's
 /// WireGuard client (`proxy/wireguard/client.go`); a zero deadline would fail
 /// every open on its first poll.
+#[cfg(feature = "full-protocols")]
 pub(crate) async fn within_handshake<T>(
     handshake: std::time::Duration,
     open: impl std::future::Future<Output = Result<T, CoreError>>,
@@ -129,6 +149,7 @@ pub(crate) async fn within_handshake<T>(
         .await
         .map_err(|_| open_timed_out())?
 }
+#[cfg(feature = "full-protocols")]
 pub(crate) fn open_timed_out() -> CoreError {
     io::Error::new(io::ErrorKind::TimedOut, "outbound udp open timed out").into()
 }
@@ -136,20 +157,28 @@ impl Session {
     /// The largest datagram this session's path carries to `target`. A TUN
     /// with a jumbo MTU admits datagrams beyond it, and they must not end
     /// the flow.
-    pub(crate) fn max_payload(&self, target: &Target) -> usize {
+    pub(crate) fn max_payload(&self, _target: &Target) -> usize {
         match self {
             Self::VlessMux(_) => segue_proxy::mux::MAX_PAYLOAD,
+            #[cfg(feature = "full-protocols")]
             Self::Trojan(_) => segue_proxy::trojan::MAX_UDP_PAYLOAD_LENGTH,
+            #[cfg(feature = "full-protocols")]
             Self::AnyTls(_) => segue_proxy::anytls::MAX_UDP_PAYLOAD_LENGTH,
+            #[cfg(feature = "full-protocols")]
             Self::Vmess(session) => session.max_payload(),
+            #[cfg(feature = "full-protocols")]
             Self::Wireguard { session, .. } => session.max_payload(),
+            #[cfg(feature = "full-protocols")]
             Self::Masque { session, .. } => session.max_payload(),
             // Shadowsocks of either family: what fits Xray's 8192-byte UDP
             // buffer after this method's framing for `target`, or one Mux frame.
-            Self::Shadowsocks2022(session) => session.max_payload(target),
+            #[cfg(feature = "full-protocols")]
+            Self::Shadowsocks2022(session) => session.max_payload(_target),
             // SOCKS carries what fits one IP datagram, and Hysteria fragments
             // a datagram across QUIC datagrams.
-            Self::Socks(_) | Self::Hysteria(_) | Self::Tuic(_) => usize::MAX,
+            #[cfg(feature = "full-protocols")]
+            Self::Socks(_) | Self::Tuic(_) => usize::MAX,
+            Self::Hysteria(_) => usize::MAX,
         }
     }
     /// Whether a datagram of this session can be lost on its way with
@@ -157,24 +186,33 @@ impl Session {
     /// datagrams. The others ride a stream.
     pub(crate) fn loses_datagrams(&self) -> bool {
         match self {
-            Self::VlessMux(_) | Self::Trojan(_) | Self::Vmess(_) | Self::AnyTls(_) => false,
+            Self::VlessMux(_) => false,
+            #[cfg(feature = "full-protocols")]
+            Self::Trojan(_) | Self::Vmess(_) | Self::AnyTls(_) => false,
+            #[cfg(feature = "full-protocols")]
             Self::Shadowsocks2022(session) => session.loses_datagrams(),
-            Self::Socks(_) | Self::Hysteria(_) | Self::Wireguard { .. } | Self::Masque { .. } => {
-                true
-            }
-            Self::Tuic(_) => true,
+            #[cfg(feature = "full-protocols")]
+            Self::Socks(_) | Self::Wireguard { .. } | Self::Masque { .. } | Self::Tuic(_) => true,
+            Self::Hysteria(_) => true,
         }
     }
     pub(crate) async fn send(&self, target: &Target, payload: &[u8]) -> Result<(), CoreError> {
         match self {
             Self::VlessMux(session) => session.send(target, payload).await,
+            #[cfg(feature = "full-protocols")]
             Self::Trojan(session) => session.send(target, payload).await,
+            #[cfg(feature = "full-protocols")]
             Self::AnyTls(session) => session.send(target, payload).await,
+            #[cfg(feature = "full-protocols")]
             Self::Socks(session) => session.send(target, payload).await,
+            #[cfg(feature = "full-protocols")]
             Self::Vmess(session) => session.send(target, payload).await,
+            #[cfg(feature = "full-protocols")]
             Self::Shadowsocks2022(session) => session.send(target, payload).await,
             Self::Hysteria(session) => Ok(session.send(target, payload).await?),
+            #[cfg(feature = "full-protocols")]
             Self::Tuic(session) => Ok(session.send(target, payload).await?),
+            #[cfg(feature = "full-protocols")]
             Self::Wireguard { session, requested } => {
                 if target != requested {
                     return Err(segue_wireguard::Error::NoRoute.into());
@@ -182,6 +220,7 @@ impl Session {
                 Ok(session.send(payload).await?)
             }
             // A connected socket in the stack, as Xray's `tnet.Dial("udp")`.
+            #[cfg(feature = "full-protocols")]
             Self::Masque { session, requested } => {
                 if target != requested {
                     return Err(segue_wireguard::Error::NoRoute.into());
@@ -193,10 +232,15 @@ impl Session {
     pub(crate) async fn recv(&self) -> Result<Datagram, CoreError> {
         match self {
             Self::VlessMux(session) => session.recv().await,
+            #[cfg(feature = "full-protocols")]
             Self::Trojan(session) => session.recv().await,
+            #[cfg(feature = "full-protocols")]
             Self::AnyTls(session) => session.recv().await,
+            #[cfg(feature = "full-protocols")]
             Self::Socks(session) => session.recv().await,
+            #[cfg(feature = "full-protocols")]
             Self::Vmess(session) => session.recv().await,
+            #[cfg(feature = "full-protocols")]
             Self::Shadowsocks2022(session) => session.recv().await,
             Self::Hysteria(session) => {
                 let packet = session.recv().await?;
@@ -205,10 +249,12 @@ impl Session {
                     payload: packet.payload,
                 })
             }
+            #[cfg(feature = "full-protocols")]
             Self::Tuic(session) => {
                 let (source, payload) = session.recv().await?;
                 Ok(Datagram { source, payload })
             }
+            #[cfg(feature = "full-protocols")]
             Self::Wireguard { session, .. } => {
                 let peer = session.peer_addr();
                 Ok(Datagram {
@@ -220,6 +266,7 @@ impl Session {
                     payload: session.recv().await?.to_vec(),
                 })
             }
+            #[cfg(feature = "full-protocols")]
             Self::Masque { session, .. } => {
                 let peer = session.peer_addr();
                 Ok(Datagram {
@@ -236,6 +283,7 @@ impl Session {
 }
 
 /// Logs a datagram dropped because its outbound path cannot carry it.
+#[cfg(feature = "full-protocols")]
 pub(crate) fn log_oversize_udp_datagram(
     logger: &crate::RuntimeLogger,
     inbound: &str,
@@ -250,6 +298,7 @@ pub(crate) fn log_oversize_udp_datagram(
 /// Shared flow loop; the inbound adapter owns shutdown/host-close cancellation.
 /// A datagram larger than the session's path is dropped on its own, as a
 /// router would, and handed to the adapter's `oversize` handler.
+#[cfg(feature = "full-protocols")]
 #[expect(
     clippy::too_many_arguments,
     reason = "shared relay carries optional TUN telemetry and inbound delivery"

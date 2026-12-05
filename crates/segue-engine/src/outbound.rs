@@ -1,34 +1,57 @@
+#[cfg(feature = "full-protocols")]
 mod vmess;
+#[cfg(feature = "full-protocols")]
 pub use vmess::VmessOutbound;
 mod first_payload;
 mod protocol_stream;
 use first_payload::{
-    flush_header_alone, FirstPayloadDeadline, HeldHeader, SHADOWSOCKS_2022_FIRST_PAYLOAD_WAIT,
-    SHADOWSOCKS_FIRST_PAYLOAD_WAIT, TROJAN_FIRST_PAYLOAD_WAIT, VLESS_REVERSE_FIRST_PAYLOAD_WAIT,
+    flush_header_alone, FirstPayloadDeadline, HeldHeader, VLESS_REVERSE_FIRST_PAYLOAD_WAIT,
+};
+#[cfg(feature = "full-protocols")]
+use first_payload::{
+    SHADOWSOCKS_2022_FIRST_PAYLOAD_WAIT, SHADOWSOCKS_FIRST_PAYLOAD_WAIT, TROJAN_FIRST_PAYLOAD_WAIT,
     VMESS_FIRST_PAYLOAD_WAIT,
 };
+#[cfg(feature = "full-protocols")]
 mod shadowsocks;
+#[cfg(feature = "full-protocols")]
 pub use shadowsocks::Shadowsocks2022Outbound;
+#[cfg(feature = "full-protocols")]
 mod blackhole;
+#[cfg(feature = "full-protocols")]
 pub(crate) use blackhole::{
     absorb_udp_datagrams, absorb_udp_datagrams_until, BlackholeOutbound, BLACKHOLE_RESPONSE_GRACE,
 };
 mod encryption;
+#[cfg(feature = "full-protocols")]
 mod trojan;
+#[cfg(feature = "full-protocols")]
 pub use trojan::TrojanOutbound;
+#[cfg(feature = "full-protocols")]
 mod anytls;
+#[cfg(feature = "full-protocols")]
 pub use anytls::AnyTlsOutbound;
+#[cfg(feature = "full-protocols")]
 mod socks;
+#[cfg(feature = "full-protocols")]
 pub use socks::SocksOutbound;
+#[cfg(feature = "full-protocols")]
 mod http;
+#[cfg(feature = "full-protocols")]
 pub use http::HttpOutbound;
 pub(crate) mod hysteria;
 pub use hysteria::HysteriaOutbound;
+#[cfg(feature = "full-protocols")]
 mod tuic;
+#[cfg(feature = "full-protocols")]
 pub(crate) use tuic::{TuicError, TuicOutbound};
+#[cfg(feature = "full-protocols")]
 pub(crate) mod wireguard;
+#[cfg(feature = "full-protocols")]
 pub use wireguard::WireguardOutbound;
+#[cfg(feature = "full-protocols")]
 pub(crate) mod masque;
+#[cfg(feature = "full-protocols")]
 pub use masque::MasqueOutbound;
 mod address_port;
 mod carrier;
@@ -42,9 +65,11 @@ mod mux;
 mod preconnect;
 mod routing;
 pub(crate) mod socket_options;
+#[cfg(feature = "full-protocols")]
 pub(crate) mod xdrive;
 mod xhttp;
 mod xudp;
+#[cfg(feature = "full-protocols")]
 pub(crate) use carrier::direct_udp_masks;
 use carrier::StreamCarrier;
 mod freedom_udp;
@@ -411,15 +436,24 @@ pub struct FreedomOutbound {
 pub enum TcpOutbound {
     Freedom(FreedomOutbound),
     Vless(Box<VlessTcpOutbound>),
+    #[cfg(feature = "full-protocols")]
     Trojan(TrojanOutbound),
+    #[cfg(feature = "full-protocols")]
     Socks(SocksOutbound),
+    #[cfg(feature = "full-protocols")]
     Http(HttpOutbound),
+    #[cfg(feature = "full-protocols")]
     Vmess(VmessOutbound),
+    #[cfg(feature = "full-protocols")]
     Shadowsocks2022(Shadowsocks2022Outbound),
     Hysteria(HysteriaOutbound),
+    #[cfg(feature = "full-protocols")]
     Wireguard(WireguardOutbound),
+    #[cfg(feature = "full-protocols")]
     Masque(MasqueOutbound),
+    #[cfg(feature = "full-protocols")]
     AnyTls(AnyTlsOutbound),
+    #[cfg(feature = "full-protocols")]
     Tuic(TuicOutbound),
     Chained {
         outbound: Box<TcpOutbound>,
@@ -437,14 +471,22 @@ pub(crate) struct SelectedTcpOutbound {
 pub enum UdpOutbound {
     Freedom(FreedomOutbound),
     Vless(Box<VlessTcpOutbound>),
+    #[cfg(feature = "full-protocols")]
     Trojan(TrojanOutbound),
+    #[cfg(feature = "full-protocols")]
     Socks(SocksOutbound),
+    #[cfg(feature = "full-protocols")]
     Vmess(VmessOutbound),
+    #[cfg(feature = "full-protocols")]
     Shadowsocks2022(Shadowsocks2022Outbound),
     Hysteria(HysteriaOutbound),
+    #[cfg(feature = "full-protocols")]
     Wireguard(WireguardOutbound),
+    #[cfg(feature = "full-protocols")]
     Masque(MasqueOutbound),
+    #[cfg(feature = "full-protocols")]
     AnyTls(AnyTlsOutbound),
+    #[cfg(feature = "full-protocols")]
     Tuic(TuicOutbound),
 }
 
@@ -462,17 +504,22 @@ impl UdpOutbound {
     ) -> Result<bool, CoreError> {
         let (carrier, network) = match self {
             Self::Vless(vless) if !vless.udp_uses_mux(target) => (vless.carrier(), Network::Tcp),
+            #[cfg(feature = "full-protocols")]
             Self::Trojan(trojan) if !trojan.udp_uses_mux(target) => {
                 (trojan.carrier(), Network::Tcp)
             }
             // AnyTLS carries UDP over a stream to the server.
+            #[cfg(feature = "full-protocols")]
             Self::AnyTls(anytls) => (anytls.carrier(), Network::Tcp),
+            #[cfg(feature = "full-protocols")]
             Self::Vmess(vmess) if !vmess.udp_uses_mux(target) => (vmess.carrier(), Network::Tcp),
             // Shadowsocks sends its datagrams to the server over UDP.
+            #[cfg(feature = "full-protocols")]
             Self::Shadowsocks2022(shadowsocks) if !shadowsocks.udp_uses_mux(target) => {
                 (shadowsocks.carrier(), Network::Udp)
             }
             // SOCKS dials its control connection.
+            #[cfg(feature = "full-protocols")]
             Self::Socks(socks) => (socks.carrier(), Network::Tcp),
             _ => return Ok(false),
         };
@@ -487,6 +534,7 @@ impl UdpOutbound {
 /// One configured handler selected for a TCP session. DNS remains a message
 /// handler rather than pretending to be a byte-stream transport, and a
 /// blackhole answers the session itself without dialing.
+#[cfg(feature = "full-protocols")]
 #[derive(Debug, Clone)]
 pub(crate) enum TcpSessionOutbound {
     Transport(TcpOutbound),
@@ -494,6 +542,7 @@ pub(crate) enum TcpSessionOutbound {
     Blackhole(BlackholeOutbound),
 }
 
+#[cfg(feature = "full-protocols")]
 #[derive(Debug, Clone)]
 pub(crate) struct SelectedTcpSessionOutbound {
     pub(crate) outbound: TcpSessionOutbound,
@@ -502,6 +551,7 @@ pub(crate) struct SelectedTcpSessionOutbound {
 
 /// One configured handler selected for a UDP session. Keeping this combined
 /// result avoids performing routing (and an IPIfNonMatch lookup) twice.
+#[cfg(feature = "full-protocols")]
 #[derive(Debug, Clone)]
 pub(crate) enum UdpSessionOutbound {
     Transport(UdpOutbound),
@@ -511,6 +561,7 @@ pub(crate) enum UdpSessionOutbound {
     Blackhole(BlackholeOutbound),
 }
 
+#[cfg(feature = "full-protocols")]
 #[derive(Debug, Clone)]
 pub(crate) struct SelectedUdpSessionOutbound {
     pub(crate) outbound: UdpSessionOutbound,
@@ -1183,8 +1234,11 @@ impl TcpOutbound {
     fn pools_tcp_flows(&self) -> bool {
         match self.primary() {
             Self::Vless(vless) => vless.pools_tcp_flows(),
+            #[cfg(feature = "full-protocols")]
             Self::Trojan(trojan) => trojan.pools_tcp_flows(),
+            #[cfg(feature = "full-protocols")]
             Self::Vmess(vmess) => vmess.pools_tcp_flows(),
+            #[cfg(feature = "full-protocols")]
             Self::Shadowsocks2022(shadowsocks) => shadowsocks.pools_tcp_flows(),
             _ => false,
         }
@@ -1196,11 +1250,17 @@ impl TcpOutbound {
     fn stream_carrier(&self) -> Option<&StreamCarrier> {
         match self.primary() {
             Self::Vless(vless) => Some(vless.carrier()),
+            #[cfg(feature = "full-protocols")]
             Self::Trojan(trojan) => Some(trojan.carrier()),
+            #[cfg(feature = "full-protocols")]
             Self::Vmess(vmess) => Some(vmess.carrier()),
+            #[cfg(feature = "full-protocols")]
             Self::Shadowsocks2022(shadowsocks) => Some(shadowsocks.carrier()),
+            #[cfg(feature = "full-protocols")]
             Self::Socks(socks) => Some(socks.carrier()),
+            #[cfg(feature = "full-protocols")]
             Self::Http(http) => Some(http.carrier()),
+            #[cfg(feature = "full-protocols")]
             Self::AnyTls(anytls) => Some(anytls.carrier()),
             _ => None,
         }
@@ -1253,6 +1313,7 @@ impl TcpOutbound {
     /// outbound's shared HTTP/2 connection.
     pub(crate) fn close_shared_connections(&self) {
         match self {
+            #[cfg(feature = "full-protocols")]
             Self::Http(http) => http.close(),
             Self::Chained { outbound, proxy } => {
                 outbound.close_shared_connections();
@@ -1268,6 +1329,7 @@ impl TcpOutbound {
     pub(crate) fn names_the_client(&self) -> bool {
         match self {
             Self::Freedom(freedom) => freedom.proxy_protocol.is_some(),
+            #[cfg(feature = "full-protocols")]
             Self::Http(http) => http.names_the_client(),
             Self::Chained { outbound, proxy } => {
                 outbound.names_the_client() || proxy.names_the_client()
@@ -1279,13 +1341,13 @@ impl TcpOutbound {
     pub(crate) fn freedom_happy_eyeballs(&self) -> Option<&HappyEyeballsConfig> {
         match self.primary() {
             Self::Freedom(freedom) => freedom.happy_eyeballs.as_ref(),
-            Self::Vless(_)
-            | Self::Vmess(_)
+            Self::Vless(_) | Self::Hysteria(_) => None,
+            #[cfg(feature = "full-protocols")]
+            Self::Vmess(_)
             | Self::Trojan(_)
             | Self::Socks(_)
             | Self::Http(_)
             | Self::Shadowsocks2022(_)
-            | Self::Hysteria(_)
             | Self::Tuic(_)
             | Self::Wireguard(_)
             | Self::Masque(_)
@@ -1346,18 +1408,22 @@ impl ResolvedTcpConnector for OutboundProxyTcpConnector {
                     )
                     .await
             }
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::Wireguard(_) => Err(TransportError::ChainedOutbound(
                 "WireGuard chaining is unsupported".into(),
             )),
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::Masque(_) => Err(TransportError::ChainedOutbound(
                 "MASQUE chaining is unsupported".into(),
             )),
             TcpOutbound::Hysteria(_) => Err(TransportError::ChainedOutbound(
                 "Hysteria chaining is unsupported".into(),
             )),
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::Tuic(_) => Err(TransportError::ChainedOutbound(
                 "TUIC chaining is unsupported".into(),
             )),
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::Trojan(outbound) => outbound
                 .open_resolved(
                     original_target,
@@ -1367,6 +1433,7 @@ impl ResolvedTcpConnector for OutboundProxyTcpConnector {
                 )
                 .await
                 .map_err(|error| TransportError::ChainedOutbound(error.to_string())),
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::AnyTls(outbound) => outbound
                 .open_resolved(
                     original_target,
@@ -1376,6 +1443,7 @@ impl ResolvedTcpConnector for OutboundProxyTcpConnector {
                 )
                 .await
                 .map_err(|error| TransportError::ChainedOutbound(error.to_string())),
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::Socks(outbound) => outbound
                 .open_resolved(
                     original_target,
@@ -1385,6 +1453,7 @@ impl ResolvedTcpConnector for OutboundProxyTcpConnector {
                 )
                 .await
                 .map_err(|error| TransportError::ChainedOutbound(error.to_string())),
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::Http(outbound) => outbound
                 .open_resolved(
                     original_target,
@@ -1395,6 +1464,7 @@ impl ResolvedTcpConnector for OutboundProxyTcpConnector {
                 )
                 .await
                 .map_err(|error| TransportError::ChainedOutbound(error.to_string())),
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::Vmess(outbound) => outbound
                 .open_resolved(
                     original_target,
@@ -1404,6 +1474,7 @@ impl ResolvedTcpConnector for OutboundProxyTcpConnector {
                 )
                 .await
                 .map_err(|error| TransportError::ChainedOutbound(error.to_string())),
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::Shadowsocks2022(outbound) => outbound
                 .open_resolved(
                     original_target,
@@ -1456,51 +1527,66 @@ fn prepare_outbound_proxy_dialer<'a>(
                 .await?
                 .into_boxed_slice(),
             TcpOutbound::Vless(_) => Box::default(),
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::Trojan(outbound) if requires_local_resolution => outbound
                 .carrier()
                 .resolve_server(dns_resolver, &transport_dialer)
                 .await?
                 .into_boxed_slice(),
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::AnyTls(outbound) if requires_local_resolution => outbound
                 .carrier()
                 .resolve_server(dns_resolver, &transport_dialer)
                 .await?
                 .into_boxed_slice(),
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::Socks(outbound) if requires_local_resolution => outbound
                 .carrier()
                 .resolve_server(dns_resolver, &transport_dialer)
                 .await?
                 .into_boxed_slice(),
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::Http(outbound) if requires_local_resolution => outbound
                 .carrier()
                 .resolve_server(dns_resolver, &transport_dialer)
                 .await?
                 .into_boxed_slice(),
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::Vmess(outbound) if requires_local_resolution => outbound
                 .carrier()
                 .resolve_server(dns_resolver, &transport_dialer)
                 .await?
                 .into_boxed_slice(),
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::Shadowsocks2022(outbound) if requires_local_resolution => outbound
                 .carrier()
                 .resolve_server(dns_resolver, &transport_dialer)
                 .await?
                 .into_boxed_slice(),
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::Trojan(_) => Box::default(),
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::AnyTls(_) => Box::default(),
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::Socks(_) => Box::default(),
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::Http(_) => Box::default(),
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::Vmess(_) => Box::default(),
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::Shadowsocks2022(_) => Box::default(),
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::Wireguard(_) => {
                 return Err(CoreError::UnsupportedOutboundProxyNetwork("WireGuard"));
             }
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::Masque(_) => {
                 return Err(CoreError::UnsupportedOutboundProxyNetwork("MASQUE"));
             }
             TcpOutbound::Hysteria(_) => {
                 return Err(CoreError::UnsupportedOutboundProxyNetwork("Hysteria"))
             }
+            #[cfg(feature = "full-protocols")]
             TcpOutbound::Tuic(_) => {
                 return Err(CoreError::UnsupportedOutboundProxyNetwork("TUIC"));
             }
@@ -1534,14 +1620,14 @@ fn prepare_outbound_proxy_dialer<'a>(
 
 fn proxy_chain_requires_local_resolution(proxy: &TcpOutbound) -> bool {
     match proxy.primary() {
-        TcpOutbound::Vless(_)
-        | TcpOutbound::Trojan(_)
+        TcpOutbound::Vless(_) | TcpOutbound::Hysteria(_) => false,
+        #[cfg(feature = "full-protocols")]
+        TcpOutbound::Trojan(_)
         | TcpOutbound::AnyTls(_)
         | TcpOutbound::Socks(_)
         | TcpOutbound::Http(_)
         | TcpOutbound::Vmess(_)
         | TcpOutbound::Shadowsocks2022(_)
-        | TcpOutbound::Hysteria(_)
         | TcpOutbound::Tuic(_)
         | TcpOutbound::Wireguard(_)
         | TcpOutbound::Masque(_) => false,
@@ -1563,8 +1649,11 @@ fn proxy_chain_requires_local_resolution(proxy: &TcpOutbound) -> bool {
 /// crash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CachedOutboundError {
+    #[cfg(feature = "full-protocols")]
     Trojan(segue_proxy::trojan::WireError),
+    #[cfg(feature = "full-protocols")]
     AnyTls(segue_proxy::anytls::WireError),
+    #[cfg(feature = "full-protocols")]
     Tuic(TuicError),
     NoSupportedOutbound,
     UnsupportedOutboundNetwork,
@@ -1572,7 +1661,10 @@ enum CachedOutboundError {
     UnsupportedOutboundServerAddress,
     UnsupportedOutboundFlow,
     InvalidGrpcAuthority(String),
-    UnrepresentableGrpcAuthority { key: &'static str, value: String },
+    UnrepresentableGrpcAuthority {
+        key: &'static str,
+        value: String,
+    },
     InvalidGrpcUserAgent(String),
     InvalidXhttpConfiguration(String),
     UnsupportedOutboundProxyNetwork(&'static str),
@@ -1583,8 +1675,11 @@ enum CachedOutboundError {
 impl CachedOutboundError {
     fn from_core_error(error: CoreError) -> Self {
         match error {
+            #[cfg(feature = "full-protocols")]
             CoreError::Trojan(error) => Self::Trojan(error),
+            #[cfg(feature = "full-protocols")]
             CoreError::AnyTls(error) => Self::AnyTls(error),
+            #[cfg(feature = "full-protocols")]
             CoreError::Tuic(error) => Self::Tuic(error),
             CoreError::NoSupportedOutbound => Self::NoSupportedOutbound,
             CoreError::UnsupportedOutboundNetwork => Self::UnsupportedOutboundNetwork,
@@ -1610,8 +1705,11 @@ impl CachedOutboundError {
 
     fn into_core_error(self) -> CoreError {
         match self {
+            #[cfg(feature = "full-protocols")]
             Self::Trojan(error) => CoreError::Trojan(error),
+            #[cfg(feature = "full-protocols")]
             Self::AnyTls(error) => CoreError::AnyTls(error),
+            #[cfg(feature = "full-protocols")]
             Self::Tuic(error) => CoreError::Tuic(error),
             Self::NoSupportedOutbound => CoreError::NoSupportedOutbound,
             Self::UnsupportedOutboundNetwork => CoreError::UnsupportedOutboundNetwork,
@@ -1641,13 +1739,20 @@ struct CachedOutboundEntry {
     udp: OnceLock<Result<UdpOutbound, CachedOutboundError>>,
     dns: OnceLock<Result<DnsOutbound, CachedOutboundError>>,
     vless: OnceLock<Result<VlessTcpOutbound, CachedOutboundError>>,
+    #[cfg(feature = "full-protocols")]
     trojan: OnceLock<Result<TrojanOutbound, CachedOutboundError>>,
+    #[cfg(feature = "full-protocols")]
     anytls: OnceLock<Result<AnyTlsOutbound, CachedOutboundError>>,
+    #[cfg(feature = "full-protocols")]
     vmess: OnceLock<Result<VmessOutbound, CachedOutboundError>>,
+    #[cfg(feature = "full-protocols")]
     shadowsocks: OnceLock<Result<Shadowsocks2022Outbound, CachedOutboundError>>,
     hysteria: OnceLock<Result<HysteriaOutbound, CachedOutboundError>>,
+    #[cfg(feature = "full-protocols")]
     tuic: OnceLock<Result<TuicOutbound, CachedOutboundError>>,
+    #[cfg(feature = "full-protocols")]
     wireguard: OnceLock<Result<WireguardOutbound, CachedOutboundError>>,
+    #[cfg(feature = "full-protocols")]
     masque: OnceLock<Result<MasqueOutbound, CachedOutboundError>>,
 }
 
@@ -2953,9 +3058,11 @@ pub struct OutboundFactory {
     entries: Box<[CachedOutboundEntry]>,
     selection: Arc<OutboundSelectionOverlay>,
     sessions_closed: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "full-protocols")]
     parallel_vmess_relays: Arc<tokio::sync::Semaphore>,
 }
 
+#[cfg(feature = "full-protocols")]
 const PARALLEL_VMESS_CONNECTIONS: usize = 2;
 
 impl OutboundFactory {
@@ -2978,6 +3085,7 @@ impl OutboundFactory {
             entries,
             selection,
             sessions_closed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "full-protocols")]
             parallel_vmess_relays: Arc::new(tokio::sync::Semaphore::new(
                 PARALLEL_VMESS_CONNECTIONS,
             )),
@@ -2986,6 +3094,7 @@ impl OutboundFactory {
 
     /// Shared by every router/inbound using this core. Relay I/O continues
     /// locally while waiting; only active duplex work can occupy admission.
+    #[cfg(feature = "full-protocols")]
     pub(crate) fn parallel_vmess_budget(&self) -> Arc<tokio::sync::Semaphore> {
         self.parallel_vmess_relays.clone()
     }
@@ -3439,6 +3548,7 @@ impl OutboundRouter {
     /// Selects the outbound of a TCP session routed by `target` that goes to
     /// `dial_target`. With `routeOnly` the two differ, and rules see the domain
     /// of the first beside the IP of the second.
+    #[cfg(feature = "full-protocols")]
     pub(crate) async fn select_tcp_session_outbound_with_tag_and_resolver(
         &self,
         route: &RouteContext<'_>,
@@ -3642,6 +3752,7 @@ impl OutboundRouter {
     /// Selects the outbound of a UDP session routed by `target` that goes to
     /// `dial_target`. With `routeOnly` the two differ, and rules see the domain
     /// of the first beside the IP of the second.
+    #[cfg(feature = "full-protocols")]
     pub(crate) async fn select_udp_session_outbound_with_tag_and_resolver(
         &self,
         route: &RouteContext<'_>,
@@ -4001,6 +4112,7 @@ impl OutboundFactory {
         }
     }
 
+    #[cfg(feature = "full-protocols")]
     fn cached_trojan_outbound(
         &self,
         node: OutboundNodeId,
@@ -4028,6 +4140,7 @@ impl OutboundFactory {
         result
     }
 
+    #[cfg(feature = "full-protocols")]
     fn cached_anytls_outbound(
         &self,
         node: OutboundNodeId,
@@ -4055,6 +4168,7 @@ impl OutboundFactory {
         result
     }
 
+    #[cfg(feature = "full-protocols")]
     fn cached_vmess_outbound(
         &self,
         node: OutboundNodeId,
@@ -4082,6 +4196,7 @@ impl OutboundFactory {
         result
     }
 
+    #[cfg(feature = "full-protocols")]
     fn cached_shadowsocks_outbound(
         &self,
         node: OutboundNodeId,
@@ -4138,6 +4253,7 @@ impl OutboundFactory {
         result
     }
 
+    #[cfg(feature = "full-protocols")]
     fn cached_wireguard_outbound(
         &self,
         node: OutboundNodeId,
@@ -4165,6 +4281,7 @@ impl OutboundFactory {
         result
     }
 
+    #[cfg(feature = "full-protocols")]
     fn cached_masque_outbound(
         &self,
         node: OutboundNodeId,
@@ -4192,6 +4309,7 @@ impl OutboundFactory {
         result
     }
 
+    #[cfg(feature = "full-protocols")]
     fn cached_tuic_outbound(
         &self,
         node: OutboundNodeId,
@@ -4220,27 +4338,34 @@ impl OutboundFactory {
             if let Some(Ok(outbound)) = entry.vless.get() {
                 outbound.close();
             }
+            #[cfg(feature = "full-protocols")]
             if let Some(Ok(outbound)) = entry.trojan.get() {
                 outbound.close();
             }
+            #[cfg(feature = "full-protocols")]
             if let Some(Ok(outbound)) = entry.anytls.get() {
                 outbound.close();
             }
+            #[cfg(feature = "full-protocols")]
             if let Some(Ok(outbound)) = entry.shadowsocks.get() {
                 outbound.close();
             }
+            #[cfg(feature = "full-protocols")]
             if let Some(Ok(outbound)) = entry.vmess.get() {
                 outbound.close();
             }
+            #[cfg(feature = "full-protocols")]
             if let Some(Ok(outbound)) = entry.wireguard.get() {
                 outbound.close();
             }
+            #[cfg(feature = "full-protocols")]
             if let Some(Ok(outbound)) = entry.masque.get() {
                 outbound.close();
             }
             if let Some(Ok(outbound)) = entry.hysteria.get() {
                 outbound.close();
             }
+            #[cfg(feature = "full-protocols")]
             if let Some(Ok(outbound)) = entry.tuic.get() {
                 outbound.close();
             }
@@ -4252,21 +4377,26 @@ impl OutboundFactory {
             if let Some(Ok(outbound)) = entry.vless.get() {
                 outbound.join().await;
             }
+            #[cfg(feature = "full-protocols")]
             if let Some(Ok(outbound)) = entry.trojan.get() {
                 outbound.join().await;
             }
+            #[cfg(feature = "full-protocols")]
             if let Some(Ok(outbound)) = entry.anytls.get() {
                 outbound.join().await;
             }
+            #[cfg(feature = "full-protocols")]
             if let Some(Ok(outbound)) = entry.shadowsocks.get() {
                 outbound.join().await;
             }
+            #[cfg(feature = "full-protocols")]
             if let Some(Ok(outbound)) = entry.vmess.get() {
                 outbound.join().await;
             }
         }
         // Inbound owners have stopped admitting work. Their cancelled relay
         // children retain their lease until they stop polling owned I/O.
+        #[cfg(feature = "full-protocols")]
         let _all = self
             .parallel_vmess_relays
             .acquire_many(PARALLEL_VMESS_CONNECTIONS as u32)
@@ -4283,6 +4413,7 @@ impl OutboundFactory {
             .count() as u64
     }
 
+    #[cfg(feature = "full-protocols")]
     pub(crate) fn rebind_wireguard(&self) -> u64 {
         if self.sessions_closed.load(Ordering::Acquire) {
             return 0;
@@ -4328,27 +4459,36 @@ impl OutboundFactory {
             OutboundSettings::Hysteria(_) => self
                 .cached_hysteria_outbound(node)
                 .map(TcpOutbound::Hysteria),
+            #[cfg(feature = "full-protocols")]
             OutboundSettings::Tuic(_) => self.cached_tuic_outbound(node).map(TcpOutbound::Tuic),
+            #[cfg(feature = "full-protocols")]
             OutboundSettings::Wireguard(_) => self
                 .cached_wireguard_outbound(node)
                 .map(TcpOutbound::Wireguard),
+            #[cfg(feature = "full-protocols")]
             OutboundSettings::Masque(_) => {
                 self.cached_masque_outbound(node).map(TcpOutbound::Masque)
             }
+            #[cfg(feature = "full-protocols")]
             OutboundSettings::Trojan(_) => {
                 self.cached_trojan_outbound(node).map(TcpOutbound::Trojan)
             }
+            #[cfg(feature = "full-protocols")]
             OutboundSettings::AnyTls(_) => {
                 self.cached_anytls_outbound(node).map(TcpOutbound::AnyTls)
             }
+            #[cfg(feature = "full-protocols")]
             OutboundSettings::Vmess(_) => self.cached_vmess_outbound(node).map(TcpOutbound::Vmess),
+            #[cfg(feature = "full-protocols")]
             OutboundSettings::Shadowsocks2022(_) => self
                 .cached_shadowsocks_outbound(node)
                 .map(TcpOutbound::Shadowsocks2022),
             OutboundSettings::Dns(_) => Err(CachedOutboundError::NoSupportedOutbound),
+            #[cfg(feature = "full-protocols")]
             OutboundSettings::Socks(_) => SocksOutbound::new(outbound)
                 .map(TcpOutbound::Socks)
                 .map_err(CachedOutboundError::from_core_error),
+            #[cfg(feature = "full-protocols")]
             OutboundSettings::Http(_) => HttpOutbound::new(outbound)
                 .map(TcpOutbound::Http)
                 .map_err(CachedOutboundError::from_core_error),
@@ -4367,6 +4507,8 @@ impl OutboundFactory {
             OutboundSettings::Vless(_) => self
                 .cached_vless_outbound(node)
                 .map(|outbound| TcpOutbound::Vless(Box::new(outbound))),
+            #[cfg(not(feature = "full-protocols"))]
+            _ => Err(CachedOutboundError::UnsupportedOutboundNetwork),
         }?;
 
         match self.graph.proxy_target(node) {
@@ -4423,24 +4565,32 @@ impl OutboundFactory {
             OutboundSettings::Hysteria(_) => self
                 .cached_hysteria_outbound(node)
                 .map(UdpOutbound::Hysteria),
+            #[cfg(feature = "full-protocols")]
             OutboundSettings::Tuic(_) => self.cached_tuic_outbound(node).map(UdpOutbound::Tuic),
+            #[cfg(feature = "full-protocols")]
             OutboundSettings::Wireguard(_) => self
                 .cached_wireguard_outbound(node)
                 .map(UdpOutbound::Wireguard),
+            #[cfg(feature = "full-protocols")]
             OutboundSettings::Masque(_) => {
                 self.cached_masque_outbound(node).map(UdpOutbound::Masque)
             }
+            #[cfg(feature = "full-protocols")]
             OutboundSettings::Trojan(_) => {
                 self.cached_trojan_outbound(node).map(UdpOutbound::Trojan)
             }
+            #[cfg(feature = "full-protocols")]
             OutboundSettings::AnyTls(_) => {
                 self.cached_anytls_outbound(node).map(UdpOutbound::AnyTls)
             }
+            #[cfg(feature = "full-protocols")]
             OutboundSettings::Vmess(_) => self.cached_vmess_outbound(node).map(UdpOutbound::Vmess),
+            #[cfg(feature = "full-protocols")]
             OutboundSettings::Shadowsocks2022(_) => self
                 .cached_shadowsocks_outbound(node)
                 .map(UdpOutbound::Shadowsocks2022),
             OutboundSettings::Dns(_) => Err(CachedOutboundError::NoSupportedOutbound),
+            #[cfg(feature = "full-protocols")]
             OutboundSettings::Socks(_) => SocksOutbound::new(outbound)
                 .map(UdpOutbound::Socks)
                 .map_err(CachedOutboundError::from_core_error),
@@ -4465,6 +4615,8 @@ impl OutboundFactory {
                 self.cached_vless_outbound(node)
                     .map(|outbound| UdpOutbound::Vless(Box::new(outbound)))
             }
+            #[cfg(not(feature = "full-protocols"))]
+            _ => Err(CachedOutboundError::UnsupportedOutboundNetwork),
         }
     }
 
@@ -4923,6 +5075,7 @@ pub(crate) async fn open_tcp_stream_with_resolvers_and_dialer(
             _ => DomainStrategy::AsIs,
         };
         let bootstrap = DomainStrategyResolver::new(bootstrap_resolver, strategy);
+        #[cfg(feature = "full-protocols")]
         if let (Some(source), TcpOutbound::Http(http)) = (source, outbound.primary()) {
             if http.names_the_client() {
                 return Box::pin(open_http_tcp_stream(
@@ -4962,6 +5115,7 @@ pub(crate) async fn open_tcp_stream_with_resolvers_and_dialer(
             ))
             .await;
         }
+        #[cfg(feature = "full-protocols")]
         (Some(source), TcpOutbound::Http(http)) if http.names_the_client() => {
             return Box::pin(open_http_tcp_stream(
                 http,
@@ -4988,6 +5142,7 @@ pub(crate) async fn open_tcp_stream_with_resolvers_and_dialer(
 
 /// Opens an HTTP tunnel whose custom headers name the client, `source`.
 /// Callers box it, as for a freedom naming the client.
+#[cfg(feature = "full-protocols")]
 async fn open_http_tcp_stream(
     http: &HttpOutbound,
     target: &Target,
@@ -5045,6 +5200,7 @@ async fn open_plain_tcp_stream_with_resolvers_and_dialer(
     requires_local_resolution: bool,
 ) -> Result<BoxedTransportStream, CoreError> {
     match outbound {
+        #[cfg(feature = "full-protocols")]
         TcpOutbound::Trojan(outbound) => {
             if requires_local_resolution {
                 Box::pin(outbound.open(target, bootstrap_resolver, transport_dialer)).await
@@ -5052,6 +5208,7 @@ async fn open_plain_tcp_stream_with_resolvers_and_dialer(
                 Box::pin(outbound.open_resolved(target, &[], &[], transport_dialer)).await
             }
         }
+        #[cfg(feature = "full-protocols")]
         TcpOutbound::AnyTls(outbound) => {
             if requires_local_resolution {
                 Box::pin(outbound.open(target, bootstrap_resolver, transport_dialer)).await
@@ -5059,6 +5216,7 @@ async fn open_plain_tcp_stream_with_resolvers_and_dialer(
                 Box::pin(outbound.open_resolved(target, &[], &[], transport_dialer)).await
             }
         }
+        #[cfg(feature = "full-protocols")]
         TcpOutbound::Socks(outbound) => {
             if requires_local_resolution {
                 Box::pin(outbound.open(target, bootstrap_resolver, transport_dialer)).await
@@ -5066,6 +5224,7 @@ async fn open_plain_tcp_stream_with_resolvers_and_dialer(
                 Box::pin(outbound.open_resolved(target, &[], &[], transport_dialer)).await
             }
         }
+        #[cfg(feature = "full-protocols")]
         TcpOutbound::Http(outbound) => {
             if requires_local_resolution {
                 Box::pin(outbound.open(target, bootstrap_resolver, transport_dialer, None)).await
@@ -5073,6 +5232,7 @@ async fn open_plain_tcp_stream_with_resolvers_and_dialer(
                 Box::pin(outbound.open_resolved(target, &[], &[], transport_dialer, None)).await
             }
         }
+        #[cfg(feature = "full-protocols")]
         TcpOutbound::Vmess(outbound) => {
             if requires_local_resolution {
                 Box::pin(outbound.open(target, bootstrap_resolver, transport_dialer)).await
@@ -5080,6 +5240,7 @@ async fn open_plain_tcp_stream_with_resolvers_and_dialer(
                 Box::pin(outbound.open_resolved(target, &[], &[], transport_dialer)).await
             }
         }
+        #[cfg(feature = "full-protocols")]
         TcpOutbound::Shadowsocks2022(outbound) => {
             if requires_local_resolution {
                 Box::pin(outbound.open(target, bootstrap_resolver, transport_dialer)).await
@@ -5087,9 +5248,11 @@ async fn open_plain_tcp_stream_with_resolvers_and_dialer(
                 Box::pin(outbound.open_resolved(target, &[], &[], transport_dialer)).await
             }
         }
+        #[cfg(feature = "full-protocols")]
         TcpOutbound::Tuic(outbound) => {
             Box::pin(outbound.open_tcp(target, bootstrap_resolver, transport_dialer)).await
         }
+        #[cfg(feature = "full-protocols")]
         TcpOutbound::Wireguard(outbound) => {
             // Cold protocol setup contains large async state. Keep it out of
             // every TCP task, including long-lived Freedom/VLESS connections.
@@ -5102,6 +5265,7 @@ async fn open_plain_tcp_stream_with_resolvers_and_dialer(
             .await
         }
         // Destination domains resolve through the tunnel.
+        #[cfg(feature = "full-protocols")]
         TcpOutbound::Masque(outbound) => {
             Box::pin(outbound.open_tcp(target, bootstrap_resolver, transport_dialer)).await
         }
@@ -5725,7 +5889,9 @@ pub(crate) fn validate_udp_noise(stream: &StreamSettings) -> Result<(), CoreErro
         stream.transport,
         StreamTransport::Hysteria(_) | StreamTransport::Kcp(_)
     ) || matches!(stream.transport, StreamTransport::Xhttp(_))
-        && matches!(&stream.security, StreamSecurity::Tls(tls) if tls.alpn == ["h3"])
+        && matches!(&stream.security, StreamSecurity::Tls(tls) if tls.alpn == ["h3"]);
+    #[cfg(feature = "full-protocols")]
+    let udp_carrier = udp_carrier
         || matches!(stream.transport, StreamTransport::Masque(_))
             && matches!(&stream.security, StreamSecurity::Tls(tls) if !masque::uses_http2(&tls.alpn))
         || xdrive::is_xdrive_h3(stream);

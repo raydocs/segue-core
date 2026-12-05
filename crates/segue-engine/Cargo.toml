@@ -9,6 +9,12 @@ publish.workspace = true
 description = "Runtime core coordinating inbounds, routing, transports, and TUN flows"
 
 [features]
+default = ["full-protocols"]
+# Every outbound protocol and inbound runtime segue-engine supports (including
+# WireGuard). Default-on for segue-cli, segue-ffi, segue-bench, and interop tests.
+full-protocols = ["dep:segue-wireguard"]
+# Production carriers only: VLESS + REALITY + Vision, Hysteria 2, and Freedom.
+carrier-minimal = []
 fuzzing = []
 
 [dependencies]
@@ -32,7 +38,7 @@ segue-proxy = { path = "../segue-proxy" }
 segue-routing = { path = "../segue-routing" }
 segue-runtime = { path = "../segue-runtime" }
 segue-transport = { path = "../segue-transport" }
-segue-wireguard = { path = "../segue-wireguard" }
+segue-wireguard = { path = "../segue-wireguard", optional = true }
 segue-tun = { path = "../segue-tun" }
 segue-vless-encryption = { path = "../segue-vless-encryption" }
 zeroize.workspace = true

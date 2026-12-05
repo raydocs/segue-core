@@ -322,9 +322,12 @@ fn build_transport_layer(
         StreamTransport::Hysteria(_) | StreamTransport::Masque(_) => {
             return Err(CoreError::UnsupportedOutboundNetwork)
         }
+        #[cfg(feature = "full-protocols")]
         StreamTransport::Xdrive(xdrive) => {
             TransportLayer::Xdrive(super::xdrive::build_xdrive_transport(xdrive, stream)?)
         }
+        #[cfg(not(feature = "full-protocols"))]
+        StreamTransport::Xdrive(_) => return Err(CoreError::UnsupportedOutboundNetwork),
         StreamTransport::WebSocket(websocket) => TransportLayer::WebSocket(WebSocketConfig {
             path: websocket.path.clone(),
             host: websocket.host.clone().unwrap_or_else(host_fallback),

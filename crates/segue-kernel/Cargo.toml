@@ -21,7 +21,7 @@ libc.workspace = true
 rand.workspace = true
 segue-config = { path = "../segue-config" }
 segue-policy = { path = "../segue-policy" }
-segue-engine = { path = "../segue-engine" }
+segue-engine = { path = "../segue-engine", default-features = false, features = ["carrier-minimal"] }
 segue-routing = { path = "../segue-routing" }
 segue-session = { path = "../segue-session" }
 segue-transport = { path = "../segue-transport" }
