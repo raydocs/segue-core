@@ -60,6 +60,13 @@ jobs:
           base64 -w 3000 out/fmt.patch
           echo '=====FMT-PATCH-END====='
 
+      - name: Check repo hygiene and core invariants
+        run: |
+          python3 scripts/check-repo-hygiene.py --self-test
+          python3 scripts/check-repo-hygiene.py
+          python3 scripts/check-core-invariants.py --self-test
+          python3 scripts/check-core-invariants.py
+
       - name: Lint and build every target
         run: |
           set -o pipefail

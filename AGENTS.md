@@ -2,7 +2,7 @@
 
 Write access is restricted to these repositories:
 
-- `raydocs/segue-core` (`/Users/ruirui/Downloads/segue-core` and its worktrees).
+- `raydocs/segue-core` (the active checkout and its worktrees).
 - `raydocs/xray-rust-mobile` and its worktrees.
 - `raydocs/xray-rust-kmp` and its worktrees.
 
