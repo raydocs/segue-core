@@ -5,11 +5,11 @@
 //! before touching disk, and atomically updates the local files watched by
 //! [`crate::server::Relay`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::IpAddr;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -279,6 +279,30 @@ async fn exchange_http<S: AsyncRead + AsyncWrite + Unpin>(
     parse_http_response(&raw)
 }
 
+/// Returns the process-wide TLS client connector for the sync endpoint.
+///
+/// Building the root store and `rustls::ClientConfig` is relatively expensive
+/// (webpki root parsing, cipher-suite setup), so it is done once on the first
+/// HTTPS sync tick and reused for every later tick.
+fn tls_connector() -> Result<&'static tokio_rustls::TlsConnector, String> {
+    static CONNECTOR: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
+    if let Some(connector) = CONNECTOR.get() {
+        return Ok(connector);
+    }
+    let root_store = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("cloud_sync tls setup failed: {e}"))?
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
+    let built = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    Ok(CONNECTOR.get_or_init(|| built))
+}
+
 /// Fetches the JSON payload from `/api/v1/relay/sync`.
 pub async fn fetch_sync_json(cfg: &CloudSyncConfig) -> Result<Vec<u8>, String> {
     let parsed = parse_sync_url(&cfg.url)?;
@@ -287,20 +311,9 @@ pub async fn fetch_sync_json(cfg: &CloudSyncConfig) -> Result<Vec<u8>, String> {
             .await
             .map_err(|e| format!("cloud_sync connect failed: {e}"))?;
         if parsed.is_https {
-            let root_store = rustls::RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-            };
-            let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| format!("cloud_sync tls setup failed: {e}"))?
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-            let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
             let server_name = rustls::pki_types::ServerName::try_from(parsed.connect_host.clone())
                 .map_err(|_| "cloud_sync invalid TLS server name".to_string())?;
-            let tls = connector
+            let tls = tls_connector()?
                 .connect(server_name, tcp)
                 .await
                 .map_err(|e| format!("cloud_sync tls handshake failed: {e}"))?;
@@ -425,8 +438,69 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-fn existing_matches(path: &Path, bytes: &[u8]) -> bool {
-    std::fs::read(path).is_ok_and(|cur| cur == bytes)
+/// Bytes last written to a synced path, together with the file metadata they
+/// were written with.
+struct SyncedFile {
+    bytes: Vec<u8>,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+/// Last bytes successfully written (or verified) for each synced path.
+///
+/// Sync ticks are frequent (every 30s by default) and the payload usually has
+/// not changed, so comparing against this cache avoids reading the file back
+/// on every tick. A cheap `stat` guards the cache: if the on-disk length or
+/// mtime differs (external edit, first tick), the file is read once and the
+/// result replaces the cache entry. Nothing is ever served from a stale entry.
+fn synced_cache() -> &'static Mutex<HashMap<PathBuf, SyncedFile>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, SyncedFile>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn read_cached(path: &Path) -> Option<Vec<u8>> {
+    let cache = synced_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = cache.get(path)?;
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() != entry.len || meta.modified().ok() != entry.modified {
+        return None;
+    }
+    Some(entry.bytes.clone())
+}
+
+fn cached_matches(path: &Path, bytes: &[u8]) -> bool {
+    if let Some(cached) = read_cached(path) {
+        return cached == bytes;
+    }
+    let matches = std::fs::read(path).is_ok_and(|cur| cur == bytes);
+    if matches {
+        record_synced(path, bytes);
+    }
+    matches
+}
+
+fn record_synced(path: &Path, bytes: &[u8]) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        // Unknown metadata: drop any entry so the next tick re-reads the file.
+        synced_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(path);
+        return;
+    };
+    synced_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            path.to_path_buf(),
+            SyncedFile {
+                bytes: bytes.to_vec(),
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            },
+        );
 }
 
 /// Fetches `/api/v1/relay/sync`, verifies revocations, optional policy bundle,
@@ -491,9 +565,10 @@ pub async fn sync_once(
     let mut revocation_written = false;
     if let Some(rev_path) = revocation_file {
         let rev_bytes = payload.revocations_text.as_bytes();
-        if !existing_matches(rev_path, rev_bytes) {
+        if !cached_matches(rev_path, rev_bytes) {
             crate::write_atomic(rev_path, rev_bytes)
                 .map_err(|e| format!("cloud_sync write {}: {e}", rev_path.display()))?;
+            record_synced(rev_path, rev_bytes);
             revocation_written = true;
         }
     }
@@ -502,9 +577,10 @@ pub async fn sync_once(
     let mut policy_written = false;
     if let Some((version, bytes)) = verified_policy {
         policy_version = Some(version);
-        if !existing_matches(policy_bundle, &bytes) {
+        if !cached_matches(policy_bundle, &bytes) {
             crate::write_atomic(policy_bundle, &bytes)
                 .map_err(|e| format!("cloud_sync write {}: {e}", policy_bundle.display()))?;
+            record_synced(policy_bundle, &bytes);
             policy_written = true;
         }
     }
@@ -513,9 +589,10 @@ pub async fn sync_once(
     let mut home_assignments_written = false;
     if let Some((parsed, bytes)) = verified_home {
         if let Some(home_path) = home_assignments_file {
-            if !existing_matches(home_path, &bytes) {
+            if !cached_matches(home_path, &bytes) {
                 crate::write_atomic(home_path, &bytes)
                     .map_err(|e| format!("cloud_sync write {}: {e}", home_path.display()))?;
+                record_synced(home_path, &bytes);
                 home_assignments_written = true;
             }
         }
@@ -785,6 +862,97 @@ mod tests {
         let view = segue_policy::AiView::parse(&opened).unwrap();
         assert_eq!(view.version, 2);
 
+        srv.await.unwrap();
+    }
+
+    #[test]
+    fn tls_connector_is_built_once() {
+        let first = tls_connector().unwrap();
+        let second = tls_connector().unwrap();
+        assert!(std::ptr::eq(first, second));
+    }
+
+    #[test]
+    fn synced_cache_reuses_cached_bytes() {
+        let dir = tempdir("synced-cache");
+        let path = dir.0.join("revocations.txt");
+        let bytes = b"seq 1\nsynced_at 1\nend 0\n";
+
+        // Not on disk and never synced: no match.
+        assert!(!cached_matches(&path, bytes));
+
+        // First match populates the cache from disk; later checks reuse it.
+        std::fs::write(&path, bytes).unwrap();
+        assert!(cached_matches(&path, bytes));
+        assert!(cached_matches(&path, bytes));
+
+        // A different payload never matches the cached bytes.
+        let next = b"seq 2\nsynced_at 2\nend 1\n";
+        assert!(!cached_matches(&path, next));
+
+        // Recording a successful write replaces the cache entry, so the new
+        // bytes match and the old ones no longer do.
+        std::fs::write(&path, next).unwrap();
+        record_synced(&path, next);
+        assert!(cached_matches(&path, next));
+        assert!(!cached_matches(&path, bytes));
+    }
+
+    #[tokio::test]
+    async fn unchanged_sync_tick_does_not_rewrite_files() {
+        let dir = tempdir("unchanged-tick");
+        let rev_path = dir.0.join("revocations.txt");
+        let pol_path = dir.0.join("policy.bundle");
+        let payload = serde_json::json!({
+            "seq": 3,
+            "synced_at": 300,
+            "revoked_device_ids": [7],
+            "revocations_text": "seq 3\nsynced_at 300\n7\nend 1\n",
+        })
+        .to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 1024];
+                let _ = s.read(&mut req_buf).await.unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = CloudSyncConfig::new(
+            format!("http://{addr}/api/v1/relay/sync"),
+            "tok-unchanged",
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let policy_keys = BTreeMap::new();
+
+        let first = sync_once(&cfg, Some(&rev_path), &pol_path, &policy_keys, None)
+            .await
+            .unwrap();
+        assert!(first.revocation_written);
+        assert!(!first.policy_written);
+        let mtime = std::fs::metadata(&rev_path).unwrap().modified().unwrap();
+
+        let second = sync_once(&cfg, Some(&rev_path), &pol_path, &policy_keys, None)
+            .await
+            .unwrap();
+        assert!(!second.revocation_written);
+        assert!(!second.policy_written);
+        assert_eq!(
+            std::fs::metadata(&rev_path).unwrap().modified().unwrap(),
+            mtime,
+            "unchanged payload must not be rewritten"
+        );
         srv.await.unwrap();
     }
 }
