@@ -179,15 +179,25 @@ async fn run_session(config: &KernelConfig, log: &Log) -> Result<Code, RunFailur
         None => TransportDialer::system(),
     }
     .map_err(|e| RunFailure::runtime(format!("transport: {e}")))?;
-    let dialer = Arc::new(KernelDialer::new(
-        Arc::new(
-            EngineDialer::with_transport_dialer(&config.outbounds, Arc::new(transport))
-                .map_err(|e| RunFailure::runtime(format!("dialer: {e}")))?,
+    let mut session_cfg = segue_session::Config::default();
+    session_cfg.timing.slow_escape_window = std::time::Duration::from_secs(4);
+    let dialer = Arc::new(
+        KernelDialer::new(
+            Arc::new(
+                EngineDialer::with_transport_dialer(&config.outbounds, Arc::new(transport))
+                    .map_err(|e| RunFailure::runtime(format!("dialer: {e}")))?,
+            ),
+            config.exits.clone(),
+            config.segue.clone(),
+            config.home.clone(),
+        )
+        .with_session_config(session_cfg)
+        .map_err(|e| RunFailure::config(e.0))?
+        .with_warm_pool(
+            segue_kernel::session::WARM_POOL_CAP,
+            segue_kernel::session::WARM_POOL_TTL,
         ),
-        config.exits.clone(),
-        config.segue.clone(),
-        config.home.clone(),
-    ));
+    );
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .map_err(|e| RunFailure::runtime(format!("listen {}: {e}", config.listen)))?;

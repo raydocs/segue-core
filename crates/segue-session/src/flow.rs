@@ -18,9 +18,94 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::codec::{max_data_len, Frame};
+use crate::codec::{max_data_len, Frame, MAX_PAYLOAD};
 use crate::pool::{Grant, Pool, Tier, BLOCK};
 use crate::{Limits, ProtoError, Timing};
+
+/// Adaptive per-session `DATA` payload pacer (starts at single-MSS 2 KiB and
+/// doubles toward `MAX_PAYLOAD` on clean ACKs; resets on loss or 1 s idle).
+#[derive(Clone, Debug)]
+pub(crate) struct FramePacer {
+    enabled: bool,
+    cap: usize,
+    acked_since_step: u64,
+    last_active: Option<Instant>,
+}
+
+impl FramePacer {
+    pub const INITIAL_DATA_CHUNK: usize = 2048;
+    pub const RAMP_STEP_BYTES: u64 = 32 * 1024;
+    pub const IDLE_RESET: Duration = Duration::from_secs(1);
+
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            cap: if enabled {
+                Self::INITIAL_DATA_CHUNK
+            } else {
+                MAX_PAYLOAD
+            },
+            acked_since_step: 0,
+            last_active: None,
+        }
+    }
+
+    pub fn peek_cap(&self, now: Instant) -> usize {
+        if !self.enabled {
+            return MAX_PAYLOAD;
+        }
+        if self
+            .last_active
+            .is_some_and(|t| now.saturating_duration_since(t) >= Self::IDLE_RESET)
+        {
+            Self::INITIAL_DATA_CHUNK
+        } else {
+            self.cap
+        }
+    }
+
+    pub fn payload_cap(&mut self, now: Instant) -> usize {
+        if !self.enabled {
+            return MAX_PAYLOAD;
+        }
+        if self
+            .last_active
+            .is_some_and(|t| now.saturating_duration_since(t) >= Self::IDLE_RESET)
+        {
+            self.cap = Self::INITIAL_DATA_CHUNK;
+            self.acked_since_step = 0;
+        }
+        self.last_active = Some(now);
+        self.cap
+    }
+
+    pub fn on_ack(&mut self, newly_acked: u64, now: Instant) {
+        if !self.enabled || newly_acked == 0 {
+            return;
+        }
+        if self
+            .last_active
+            .is_some_and(|t| now.saturating_duration_since(t) >= Self::IDLE_RESET)
+        {
+            self.cap = Self::INITIAL_DATA_CHUNK;
+            self.acked_since_step = 0;
+        }
+        self.last_active = Some(now);
+        self.acked_since_step = self.acked_since_step.saturating_add(newly_acked);
+        while self.acked_since_step >= Self::RAMP_STEP_BYTES && self.cap < MAX_PAYLOAD {
+            self.cap = (self.cap * 2).min(MAX_PAYLOAD);
+            self.acked_since_step -= Self::RAMP_STEP_BYTES;
+        }
+    }
+
+    pub fn on_loss(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.cap = Self::INITIAL_DATA_CHUNK;
+        self.acked_since_step = 0;
+    }
+}
 
 /// Maximum buffered out-of-order bytes parked per receive half for Stage 2
 /// redundant frames arriving ahead of the primary cursor.
@@ -308,7 +393,13 @@ impl SendHalf {
 
     /// Next DATA or FIN plus metadata for Stage 2 standby duplication.
     pub fn poll_frame_meta(&mut self) -> Option<(Frame, SentFrame)> {
-        Some(match self.poll_next(usize::MAX)? {
+        self.poll_frame_meta_capped(usize::MAX)
+    }
+
+    /// Like [`poll_frame_meta`](Self::poll_frame_meta), bounding the emitted
+    /// `DATA` payload length to `max_bytes`.
+    pub fn poll_frame_meta_capped(&mut self, max_bytes: usize) -> Option<(Frame, SentFrame)> {
+        Some(match self.poll_next(max_bytes)? {
             Next::Data { offset, start, n } => (
                 Frame::Data {
                     offset,
@@ -428,6 +519,11 @@ impl SendHalf {
     /// Bytes or FIN sent and not yet acknowledged.
     pub fn unacked(&self) -> bool {
         self.acked < self.sent_hw
+    }
+
+    /// Upload bytes currently sent and not yet acknowledged (`sent_hw - acked`).
+    pub fn in_flight_bytes(&self) -> u64 {
+        self.sent_hw.saturating_sub(self.acked)
     }
 
     /// Anything not yet acknowledged, sent or not.
@@ -1693,5 +1789,41 @@ mod tests {
         assert_eq!(r.read(&mut merged, now), 12 * 1024);
         assert_eq!(&merged[..4 * 1024], &p1[4 * 1024..]);
         assert_eq!(&merged[4 * 1024..], &p2[..]);
+    }
+
+    #[test]
+    fn frame_pacer_ramps_and_resets_on_idle_and_loss() {
+        let t0 = Instant::now();
+        let mut p = FramePacer::new(true);
+        assert_eq!(p.payload_cap(t0), FramePacer::INITIAL_DATA_CHUNK);
+
+        // Ramp: +32 KiB per doubling (2048 -> 4096 -> 8192 -> 16384).
+        p.on_ack(32 * 1024, t0 + Duration::from_millis(20));
+        assert_eq!(p.payload_cap(t0 + Duration::from_millis(20)), 4096);
+        p.on_ack(32 * 1024, t0 + Duration::from_millis(40));
+        assert_eq!(p.payload_cap(t0 + Duration::from_millis(40)), 8192);
+        p.on_ack(32 * 1024, t0 + Duration::from_millis(60));
+        assert_eq!(p.payload_cap(t0 + Duration::from_millis(60)), MAX_PAYLOAD);
+
+        // Loss resets back to single-MSS size.
+        p.on_loss();
+        assert_eq!(
+            p.peek_cap(t0 + Duration::from_millis(60)),
+            FramePacer::INITIAL_DATA_CHUNK
+        );
+
+        // Ramp up again, then idle >= 1 s resets.
+        p.on_ack(64 * 1024, t0 + Duration::from_millis(80));
+        assert_eq!(p.payload_cap(t0 + Duration::from_millis(80)), 8192);
+        assert_eq!(
+            p.payload_cap(t0 + Duration::from_millis(80) + FramePacer::IDLE_RESET),
+            FramePacer::INITIAL_DATA_CHUNK
+        );
+
+        // Disabled pacer always allows full MAX_PAYLOAD.
+        let mut fixed = FramePacer::new(false);
+        assert_eq!(fixed.payload_cap(t0), MAX_PAYLOAD);
+        fixed.on_loss();
+        assert_eq!(fixed.payload_cap(t0 + Duration::from_secs(10)), MAX_PAYLOAD);
     }
 }

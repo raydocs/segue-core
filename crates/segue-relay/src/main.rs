@@ -291,6 +291,7 @@ fn run(path: &Path) -> ExitCode {
             "home_lines" = relay.home.line_count(),
             "home_auto_failover" = relay.cfg.home_auto_failover
         );
+        log_linux_tcp_tuning();
         let (tx, rx) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
             wait_signal().await;
@@ -314,5 +315,52 @@ async fn wait_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Inspect Linux TCP congestion control and default qdisc settings for lossy-link
+/// readiness (Hikyaku / WAN parity requires BBR + fair-queue pacing).
+#[cfg(any(target_os = "linux", test))]
+fn inspect_tcp_tuning(cc: &str, qdisc: &str) -> Vec<&'static str> {
+    let mut warns = Vec::new();
+    if cc.trim() != "bbr" {
+        warns.push("enable tcp_congestion_control=bbr to prevent Cubic collapse on lossy paths");
+    }
+    if !matches!(qdisc.trim(), "fq" | "fq_codel") {
+        warns.push("enable net.core.default_qdisc=fq (or fq_codel) for BBR pacing");
+    }
+    warns
+}
+
+fn log_linux_tcp_tuning() {
+    #[cfg(target_os = "linux")]
+    {
+        let cc = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_congestion_control")
+            .unwrap_or_default();
+        let qdisc = std::fs::read_to_string("/proc/sys/net/core/default_qdisc").unwrap_or_default();
+        if !cc.is_empty() && !qdisc.is_empty() {
+            for rec in inspect_tcp_tuning(&cc, &qdisc) {
+                log!(
+                    "warn",
+                    "suboptimal linux tcp tuning",
+                    "cc" = cc.trim(),
+                    "qdisc" = qdisc.trim(),
+                    "recommendation" = rec
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inspect_tcp_tuning;
+
+    #[test]
+    fn tcp_tuning_check_accepts_bbr_with_fq_and_warns_on_cubic() {
+        assert!(inspect_tcp_tuning("bbr\n", "fq\n").is_empty());
+        assert!(inspect_tcp_tuning("bbr", "fq_codel").is_empty());
+        assert_eq!(inspect_tcp_tuning("cubic\n", "pfifo_fast\n").len(), 2);
+        assert_eq!(inspect_tcp_tuning("bbr", "pfifo_fast").len(), 1);
     }
 }

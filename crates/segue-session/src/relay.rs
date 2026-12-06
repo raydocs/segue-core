@@ -27,7 +27,7 @@ use crate::codec::{
     RedundantAttach, RedundantOk, Reject, Resumed, Secret, SessionId, Target,
 };
 use crate::dgram::{decode_dgram_header, decode_dgram_packet, DgramAccel, DgramBody, DgramStats};
-use crate::flow::{DupQueue, RecvHalf, SendHalf, SentFrame};
+use crate::flow::{DupQueue, FramePacer, RecvHalf, SendHalf, SentFrame};
 use crate::pool::Pool;
 use crate::{ct_eq, Config, MoveStats, ProtoError};
 
@@ -214,6 +214,7 @@ struct Session {
     detached_since: Option<Instant>,
     /// Downlink (relay → client).
     send: SendHalf,
+    pacer: FramePacer,
     /// Uplink (client → relay).
     recv: RecvHalf,
     rst: Option<u8>,
@@ -679,6 +680,7 @@ impl RelayTable {
         let max = s.send.peer_max();
         // Fails only if `acked` is past `sent_hw`, which `on_ack` never allows.
         let _ = s.send.rewind(acked, max);
+        s.pacer.on_loss();
         s.detached_since = None;
         s.last_progress = now;
         s.carrier_rx = now;
@@ -904,6 +906,7 @@ impl RelayTable {
                 let Some(send) = SendHalf::new(&self.pool, &self.cfg.limits) else {
                     return self.reject(cid, code::CAPACITY, o.attach_gen, None);
                 };
+                let pacer = FramePacer::new(self.cfg.adaptive_frame_sizing);
                 if !o.first_data.is_empty() && recv.on_data(0, &o.first_data, now).is_err() {
                     return self.reject(cid, code::PROTOCOL, o.attach_gen, None);
                 }
@@ -920,6 +923,7 @@ impl RelayTable {
                     last_progress: now,
                     detached_since: None,
                     send,
+                    pacer,
                     recv,
                     rst: None,
                     created: now,
@@ -1020,17 +1024,14 @@ impl RelayTable {
         }
         // The client's snapshot is an ACK of what it has, applied without
         // rewinding the current carrier's send cursor.
-        if self
-            .sessions
-            .get_mut(&sid)
-            .unwrap()
-            .send
-            .on_ack(a.recv_offset, a.max_offset)
-            .is_err()
-        {
+        let s = self.sessions.get_mut(&sid).unwrap();
+        let prev_acked = s.send.acked();
+        if s.send.on_ack(a.recv_offset, a.max_offset).is_err() {
             self.close_carrier_now(cid);
             return;
         }
+        s.pacer
+            .on_ack(s.send.acked().saturating_sub(prev_acked), now);
         let old = self
             .sessions
             .get(&sid)
@@ -1123,6 +1124,7 @@ impl RelayTable {
             }
             return Err(e);
         }
+        s.pacer.on_loss();
         let old = s.carrier.replace(cid);
         // A carrier other than the current one, including after the old
         // one already closed (`carrier` is None then): another path.
@@ -1296,9 +1298,11 @@ impl RelayTable {
                 recv_offset,
                 max_offset,
             } => {
+                let prev_acked = s.send.acked();
                 let ack_progressed = s.send.on_ack(recv_offset, max_offset)?;
                 let acked = s.send.acked();
                 if ack_progressed {
+                    s.pacer.on_ack(acked.saturating_sub(prev_acked), now);
                     progressed = true;
                     if let Some(r) = s.redundant.as_mut() {
                         r.dup.prune_acked(acked);
@@ -1585,12 +1589,17 @@ impl RelayTable {
         if s.send.has_sendable() && !s.send.unacked() {
             s.last_progress = now;
         }
+        let cap = if s.send.has_sendable() {
+            s.pacer.payload_cap(now)
+        } else {
+            crate::codec::MAX_PAYLOAD
+        };
         let meta = match sink {
-            TxSink::Owned(out_frame) => s.send.poll_frame_meta().map(|(f, meta)| {
+            TxSink::Owned(out_frame) => s.send.poll_frame_meta_capped(cap).map(|(f, meta)| {
                 *out_frame = Some(f);
                 meta
             }),
-            TxSink::Encoded { out } => s.send.poll_frame_into_meta(out, usize::MAX),
+            TxSink::Encoded { out } => s.send.poll_frame_into_meta(out, cap.saturating_add(18)),
         };
         if let Some(meta) = meta {
             s.last_sent = now;

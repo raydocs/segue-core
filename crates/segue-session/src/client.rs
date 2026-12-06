@@ -21,7 +21,7 @@ use crate::codec::{
     MAX_PAYLOAD, STALL_MS_MAX, VERSION,
 };
 use crate::dgram::{DgramAccel, DgramStats, FLAG_BIND};
-use crate::flow::{DupQueue, RecvHalf, SendHalf, SentFrame};
+use crate::flow::{DupQueue, FramePacer, RecvHalf, SendHalf, SentFrame};
 use crate::park::{ParkDecision, ParkTracker};
 use crate::pool::{Pool, BLOCK, FRAME_MAX};
 use crate::quality::QualityEvent;
@@ -120,6 +120,11 @@ pub const RECONNECT_BACKOFF_MAX: std::time::Duration = std::time::Duration::from
 /// While data keeps moving, [`Health::Up`] is reported again at most
 /// this often: the caller's evidence of recent success (r10 N6).
 pub const HEALTH_REFRESH: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Minimum unacked in-flight upload bytes before a carrier can be judged
+/// QoS-throttled for slow-path escape (prevents false triggers on small
+/// interactive pings or stalled origin reads).
+const SLOW_ESCAPE_MIN_INFLIGHT: u64 = 4096;
 
 /// Session-level health, for the caller's exit health (r9 F5): the
 /// carrier dial succeeding says nothing about whether sessions work over
@@ -313,6 +318,7 @@ pub struct ClientSession {
     last_sent: Instant,
     ka_due: bool,
     send: SendHalf,
+    pacer: FramePacer,
     recv: RecvHalf,
     park: ParkTracker,
     /// Why carriers were given up, and what a move cost (boxed lazily so an
@@ -329,6 +335,9 @@ pub struct ClientSession {
     /// The spare was dropped because the session moved (RESUME), not because
     /// the spare failed. The driver redials it with no backoff.
     spare_dropped_for_move: bool,
+    /// `(window_started, acked_at_start)` while `in_flight_bytes >= SLOW_ESCAPE_MIN_INFLIGHT`.
+    slow_window_start: Option<(Instant, u64)>,
+    last_slow_escape: Option<Instant>,
 }
 
 // Manual so the resume secret and ticket never reach a log.
@@ -371,6 +380,7 @@ impl ClientSession {
         let idle = cfg.timing.idle_after_for(params.exit_class);
         let recv = RecvHalf::new_with_idle(pool, &cfg.limits, &cfg.timing, idle, now)?;
         let send = SendHalf::new(pool, &cfg.limits)?;
+        let pacer = FramePacer::new(cfg.adaptive_frame_sizing);
         Some(Self {
             backoff: std::time::Duration::from_millis(200),
             cfg,
@@ -413,12 +423,15 @@ impl ClientSession {
             last_sent: now,
             ka_due: false,
             send,
+            pacer,
             recv,
             park: ParkTracker::default(),
             moves: None,
             loss_at: None,
             stall_hint: false,
             spare_dropped_for_move: false,
+            slow_window_start: None,
+            last_slow_escape: None,
         })
     }
 
@@ -612,6 +625,7 @@ impl ClientSession {
         self.rx_partial = false;
         self.ka_due = false;
         self.stall_hint = false;
+        self.slow_window_start = None;
         self.last_rx = now;
         self.promoted_in_gen = true;
         // This carrier has not moved data yet. The one that died is not
@@ -620,6 +634,7 @@ impl ClientSession {
         let replayed = self.send.sent_hw().saturating_sub(acked);
         let max = self.send.peer_max();
         let _ = self.send.rewind(acked, max);
+        self.pacer.on_loss();
         self.note_promotion(demote_old, replayed);
         true
     }
@@ -968,6 +983,7 @@ impl ClientSession {
         }
         self.confirmed = false;
         self.need_attach = true;
+        self.slow_window_start = None;
         if self.state == State::Active {
             self.state = State::Attaching;
         }
@@ -1091,6 +1107,7 @@ impl ClientSession {
             MoveReason::Io => &mut m.io,
             MoveReason::Reject => &mut m.reject,
             MoveReason::Attach => &mut m.attach,
+            MoveReason::SlowPath => &mut m.slow_path,
         };
         *slot = slot.saturating_add(1);
     }
@@ -1259,6 +1276,7 @@ impl ClientSession {
         }
         self.confirmed = false;
         self.need_attach = true;
+        self.slow_window_start = None;
         if self.state == State::Active {
             self.state = State::Attaching;
         }
@@ -1274,6 +1292,7 @@ impl ClientSession {
             self.need_attach = false;
             self.hello = None;
             self.want_redundant = false;
+            self.slow_window_start = None;
             if let Some(d) = self.dgram.as_mut() {
                 d.accel.bound = false;
                 d.bind_due = false;
@@ -1350,6 +1369,7 @@ impl ClientSession {
         }
         // After the frame: OPENED / progress report Up instead.
         self.alive(rx_at.min(now), now);
+        self.update_slow_window(now);
         self.check_done();
         Ok(())
     }
@@ -1383,8 +1403,10 @@ impl ClientSession {
                     r.last_activity = now;
                 }
                 // The relay's snapshot. Never fatal: the spare is optional.
+                let prev_acked = self.send.acked();
                 let _ = self.send.on_ack(ok.recv_offset, ok.max_offset);
                 let acked = self.send.acked();
+                self.pacer.on_ack(acked.saturating_sub(prev_acked), now);
                 let cursor = self.send.cursor();
                 let fin_in_flight = self
                     .send
@@ -1443,8 +1465,10 @@ impl ClientSession {
                 recv_offset,
                 max_offset,
             } => {
+                let prev_acked = self.send.acked();
                 if self.send.on_ack(recv_offset, max_offset).ok() == Some(true) {
                     let acked = self.send.acked();
+                    self.pacer.on_ack(acked.saturating_sub(prev_acked), now);
                     if let Some(r) = self.redundant.as_mut() {
                         r.dup.prune_acked(acked);
                         r.progressed_at = Some(now);
@@ -1488,7 +1512,10 @@ impl ClientSession {
                 if self.state != State::Opening || self.confirmed || self.ever_opened {
                     return Err(ProtoError::Violation("unexpected OPENED"));
                 }
+                let prev_acked = self.send.acked();
                 self.send.on_ack(o.recv_offset, o.max_offset)?;
+                self.pacer
+                    .on_ack(self.send.acked().saturating_sub(prev_acked), now);
                 self.instance_id = o.instance_id;
                 self.established(now);
                 // OPENED proves the path (the relay reached the site), so
@@ -1513,6 +1540,7 @@ impl ClientSession {
                 // same as OPENED; replay from the relay's snapshot.
                 let acked = self.send.acked();
                 self.send.rewind(r.recv_offset, r.max_offset)?;
+                self.pacer.on_loss();
                 self.instance_id = r.instance_id;
                 // A bare RESUMED is not progress (r9 F2): a path that
                 // answers RESUME and then stalls keeps counting against
@@ -1602,8 +1630,12 @@ impl ClientSession {
                 recv_offset,
                 max_offset,
             } if self.confirmed => {
+                let prev_acked = self.send.acked();
                 let ack_moved = self.send.on_ack(recv_offset, max_offset)?;
                 let acked = self.send.acked();
+                if ack_moved {
+                    self.pacer.on_ack(acked.saturating_sub(prev_acked), now);
+                }
                 if let Some(r) = self.redundant.as_mut() {
                     r.dup.prune_acked(acked);
                 }
@@ -1682,6 +1714,7 @@ impl ClientSession {
         self.attach_started = None;
         self.detached_since = None;
         self.backoff = std::time::Duration::from_millis(200);
+        self.update_slow_window(now);
         if self.dgram_enabled() {
             let mut nonce = [0u8; 16];
             rand::thread_rng().fill_bytes(&mut nonce);
@@ -1927,7 +1960,33 @@ impl ClientSession {
         {
             return BLOCK;
         }
-        self.send.pending_send_hint()
+        self.send.pending_send_hint().min(
+            self.pacer
+                .peek_cap(now)
+                .saturating_add(18)
+                .clamp(BLOCK, FRAME_MAX),
+        )
+    }
+
+    /// Update the rolling slow-path escape window based on current state and
+    /// unacked in-flight upload bytes.
+    fn update_slow_window(&mut self, now: Instant) {
+        let w = self.cfg.timing.slow_escape_window;
+        if !self.confirmed
+            || self.state != State::Active
+            || w.is_zero()
+            || self.send.in_flight_bytes() < SLOW_ESCAPE_MIN_INFLIGHT
+        {
+            self.slow_window_start = None;
+            return;
+        }
+        if self.slow_window_start.is_none()
+            && self
+                .last_slow_escape
+                .is_none_or(|t| now >= t + self.cfg.timing.slow_escape_cooldown)
+        {
+            self.slow_window_start = Some((now, self.send.acked()));
+        }
     }
 
     /// Next frame for carrier `cid`, if any.
@@ -1936,6 +1995,7 @@ impl ClientSession {
         if f.is_some() {
             if self.carrier == Some(cid) {
                 self.last_sent = now;
+                self.update_slow_window(now);
             } else if let Some(r) = self.redundant.as_mut().filter(|r| r.cid == cid) {
                 r.last_activity = now;
             }
@@ -1971,7 +2031,8 @@ impl ClientSession {
             }
             TxNext::Frame(f) => Some(f),
             TxNext::Send => {
-                let (f, meta) = self.send.poll_frame_meta()?;
+                let cap = self.pacer.payload_cap(now);
+                let (f, meta) = self.send.poll_frame_meta_capped(cap)?;
                 self.mirror_primary_send(meta, now);
                 Some(f)
             }
@@ -1993,6 +2054,7 @@ impl ClientSession {
         if r == Tx::Wrote {
             if self.carrier == Some(cid) {
                 self.last_sent = now;
+                self.update_slow_window(now);
             } else if let Some(red) = self.redundant.as_mut().filter(|red| red.cid == cid) {
                 red.last_activity = now;
             }
@@ -2076,7 +2138,8 @@ impl ClientSession {
                 Tx::Wrote
             }
             Some(TxNext::Send) => {
-                if let Some(meta) = self.send.poll_frame_into_meta(out, room) {
+                let paced_room = room.min(self.pacer.payload_cap(now).saturating_add(18));
+                if let Some(meta) = self.send.poll_frame_into_meta(out, paced_room) {
                     self.mirror_primary_send(meta, now);
                     Tx::Wrote
                 } else {
@@ -2152,6 +2215,11 @@ impl ClientSession {
         if self.confirmed {
             if self.send.unacked() {
                 put(Some(self.last_rx + self.stall_limit()));
+            }
+            if self.state == State::Active {
+                put(self
+                    .slow_window_start
+                    .map(|(start, _)| start + t.slow_escape_window));
             }
             put(self.stall_hint_at());
             if writable {
@@ -2253,6 +2321,33 @@ impl ClientSession {
                 self.carrier_lost(now, true);
                 self.move_carrier(now);
             }
+        }
+        if !t.slow_escape_window.is_zero()
+            && self.confirmed
+            && self.state == State::Active
+            && self.send.in_flight_bytes() >= SLOW_ESCAPE_MIN_INFLIGHT
+        {
+            if let Some((start, acked_at_start)) = self.slow_window_start {
+                if now >= start + t.slow_escape_window {
+                    let acked_delta = self.send.acked().saturating_sub(acked_at_start);
+                    let window_ms =
+                        u64::try_from(t.slow_escape_window.as_millis()).unwrap_or(u64::MAX);
+                    let min_bytes = t.slow_escape_min_bps.saturating_mul(window_ms) / 1000;
+                    if acked_delta < min_bytes {
+                        self.slow_window_start = None;
+                        self.last_slow_escape = Some(now);
+                        self.note_move(MoveReason::SlowPath, now);
+                        if !self.promote_redundant(now, true) {
+                            self.carrier_lost(now, false);
+                            self.move_carrier(now);
+                        }
+                    } else {
+                        self.slow_window_start = Some((now, self.send.acked()));
+                    }
+                }
+            }
+        } else {
+            self.slow_window_start = None;
         }
         if self.confirmed && self.state == State::Active {
             let ka_ai = t.keepalive_ai_for(self.params.exit_class);
@@ -2404,5 +2499,151 @@ impl ClientSession {
 
     pub fn on_park_ack(&mut self, ack: &crate::codec::ParkAckEntry) -> ParkDecision {
         self.park.on_ack(ack, self.gen)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::codec::{Opened, VERSION};
+
+    fn established_client(now: Instant) -> ClientSession {
+        let pool = Pool::new(8 << 20);
+        let mut cfg = Config::default();
+        cfg.timing.slow_escape_window = Duration::from_secs(2);
+        cfg.timing.slow_escape_min_bps = 16 * 1024;
+        cfg.timing.slow_escape_cooldown = Duration::from_secs(10);
+        cfg.limits.window_cap = 256 * 1024;
+        let params = OpenParams {
+            ticket: vec![1, 2, 3],
+            kind: Kind::Tcp,
+            target: Target::Domain("example.com".into(), 443),
+            exit_class: 0,
+            anchor_node_id: 1,
+            instance_hint: 0,
+        };
+        let mut c = ClientSession::new(cfg, &pool, params, now).unwrap();
+        c.attach(1, now);
+        assert!(matches!(c.poll_transmit(1, now), Some(Frame::Open(_))));
+        c.on_frame(
+            1,
+            Frame::Opened(Opened {
+                instance_id: 9,
+                attach_gen: 0,
+                recv_offset: 0,
+                max_offset: 256 * 1024,
+                window_cap: 256 * 1024,
+                ack_bytes: 0,
+            }),
+            now,
+        )
+        .unwrap();
+        c
+    }
+
+    #[test]
+    fn slow_path_escape_triggers_only_when_throttled_with_inflight_and_respects_cooldown() {
+        let t0 = Instant::now();
+        let mut c = established_client(t0);
+
+        // < 4 KiB unacked never triggers slow escape even with sluggish partial ACKs.
+        assert_eq!(c.write(&[b'x'; 2048]), 2048);
+        assert!(matches!(c.poll_transmit(1, t0), Some(Frame::Data { .. })));
+        let mut acked = 0u64;
+        for step in 1..=5 {
+            acked += 10;
+            let at = t0 + Duration::from_millis(step * 500);
+            c.on_frame(
+                1,
+                Frame::Ack {
+                    recv_offset: acked,
+                    max_offset: 256 * 1024,
+                },
+                at,
+            )
+            .unwrap();
+            c.handle_timeout(at);
+        }
+        assert_eq!(c.move_stats().slow_path, 0);
+        assert_eq!(c.carrier(), Some(1));
+
+        // >= 4 KiB unacked with slow partial ACKs (< 16 KiB/s across 2 s) escapes.
+        let t1 = t0 + Duration::from_secs(3);
+        let payload = vec![b'y'; 16 * 1024];
+        assert_eq!(c.write(&payload), payload.len());
+        while c.poll_transmit(1, t1).is_some() {}
+        assert!(c.send_half().in_flight_bytes() >= SLOW_ESCAPE_MIN_INFLIGHT);
+
+        // Ack only 100 bytes per 500ms so t_stall (1s) never fires while throughput << 16 KiB/s.
+        for step in 1..=4 {
+            acked += 100;
+            let at = t1 + Duration::from_millis(step * 500);
+            c.on_frame(
+                1,
+                Frame::Ack {
+                    recv_offset: acked,
+                    max_offset: 256 * 1024,
+                },
+                at,
+            )
+            .unwrap();
+            c.handle_timeout(at);
+        }
+        assert_eq!(c.move_stats().slow_path, 1);
+        assert!(c.wants_attach(t1 + Duration::from_secs(2)));
+        assert_eq!(c.carrier(), None);
+
+        // Cooldown prevents an immediate second slow-path escape after re-attach.
+        let t2 = t1 + Duration::from_secs(2);
+        c.attach(2, t2);
+        assert!(matches!(c.poll_transmit(2, t2), Some(Frame::Resume(_))));
+        c.on_frame(
+            2,
+            Frame::Resumed(crate::codec::Resumed {
+                instance_id: 9,
+                attach_gen: 1,
+                recv_offset: acked,
+                max_offset: 256 * 1024,
+            }),
+            t2,
+        )
+        .unwrap();
+        while c.poll_transmit(2, t2).is_some() {}
+        for step in 1..=4 {
+            acked += 100;
+            c.on_frame(
+                2,
+                Frame::Ack {
+                    recv_offset: acked,
+                    max_offset: 256 * 1024,
+                },
+                t2 + Duration::from_millis(step * 500),
+            )
+            .unwrap();
+            c.handle_timeout(t2 + Duration::from_millis(step * 500));
+        }
+        assert_eq!(c.move_stats().slow_path, 1, "cooldown must prevent thrash");
+        assert_eq!(c.carrier(), Some(2));
+
+        // Healthy throughput (>= 16 KiB/s) never triggers even well past cooldown + window.
+        let t3 = t2 + Duration::from_secs(20);
+        assert_eq!(c.write(&vec![b'z'; 64 * 1024]), 64 * 1024);
+        while c.poll_transmit(2, t3).is_some() {}
+        // Ack 40 KiB over 2s -> rolls window cleanly without moving.
+        c.on_frame(
+            2,
+            Frame::Ack {
+                recv_offset: acked + 40 * 1024,
+                max_offset: 256 * 1024,
+            },
+            t3 + Duration::from_secs(2),
+        )
+        .unwrap();
+        c.handle_timeout(t3 + Duration::from_secs(2));
+        assert_eq!(c.move_stats().slow_path, 1);
+        assert_eq!(c.carrier(), Some(2));
+        let _ = VERSION;
     }
 }
