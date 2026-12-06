@@ -3336,3 +3336,14 @@ async fn warm_pool_recycles_loser_hits_on_next_open_and_clears_on_disconnect() {
     let pool = l.d.warm_pool.as_ref().unwrap();
     assert!(pool.pop(0, Instant::now()).is_none());
 }
+
+#[test]
+fn warm_pool_ttl_stays_below_relay_first_frame_timeout() {
+    let first_frame_timeout = segue_relay::config::Limits::default().first_frame_timeout;
+    assert!(
+        crate::session::WARM_POOL_TTL + Duration::from_secs(3) <= first_frame_timeout,
+        "WARM_POOL_TTL ({:?}) + 3s margin must stay <= relay first_frame_timeout ({:?})",
+        crate::session::WARM_POOL_TTL,
+        first_frame_timeout
+    );
+}

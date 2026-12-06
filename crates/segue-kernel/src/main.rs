@@ -179,8 +179,6 @@ async fn run_session(config: &KernelConfig, log: &Log) -> Result<Code, RunFailur
         None => TransportDialer::system(),
     }
     .map_err(|e| RunFailure::runtime(format!("transport: {e}")))?;
-    let mut session_cfg = segue_session::Config::default();
-    session_cfg.timing.slow_escape_window = std::time::Duration::from_secs(4);
     let dialer = Arc::new(
         KernelDialer::new(
             Arc::new(
@@ -191,8 +189,6 @@ async fn run_session(config: &KernelConfig, log: &Log) -> Result<Code, RunFailur
             config.segue.clone(),
             config.home.clone(),
         )
-        .with_session_config(session_cfg)
-        .map_err(|e| RunFailure::config(e.0))?
         .with_warm_pool(
             segue_kernel::session::WARM_POOL_CAP,
             segue_kernel::session::WARM_POOL_TTL,

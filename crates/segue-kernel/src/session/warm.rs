@@ -12,8 +12,8 @@ use segue_session::driver::BoxCarrier;
 pub const WARM_POOL_CAP: usize = 2;
 
 /// Maximum age of a parked idle carrier before local eviction (kept strictly
-/// below `segue-relay`'s 10 s `first_frame_timeout`).
-pub const WARM_POOL_TTL: Duration = Duration::from_secs(7);
+/// below upstream handshake timeouts and `segue-relay`'s 10 s `first_frame_timeout`).
+pub const WARM_POOL_TTL: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WarmPoolStats {
