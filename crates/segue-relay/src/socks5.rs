@@ -37,8 +37,12 @@ impl fmt::Debug for Credentials {
     }
 }
 
-/// Why a SOCKS exchange failed. Gateway-side failures (`Auth`, `Protocol`,
-/// `Io`) count against the line; `Reply` is the target's fault.
+/// Why a SOCKS exchange failed.
+///
+/// `Auth` and `Protocol` are the SOCKS peer itself. `Io` is ambiguous: a
+/// gateway that never accepts is a line fault, but a CONNECT that times out
+/// or resets after a successful handshake is the target. [`crate::home::HomePool::dial`]
+/// splits those phases. `Reply` is always the target.
 #[derive(Debug)]
 pub enum SocksError {
     Io(io::Error),
@@ -68,8 +72,13 @@ impl From<io::Error> for SocksError {
 }
 
 impl SocksError {
+    /// The SOCKS peer itself failed (bad greeting, auth, or protocol).
+    ///
+    /// Plain [`Self::Io`] is not a line fault: gateway TCP failure and a
+    /// target CONNECT failure both surface as I/O, and only the former
+    /// counts toward marking a residential line down.
     pub fn is_line_fault(&self) -> bool {
-        !matches!(self, Self::Reply(_))
+        matches!(self, Self::Auth | Self::Protocol)
     }
 }
 

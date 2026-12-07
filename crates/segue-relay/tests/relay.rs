@@ -1853,3 +1853,102 @@ async fn home_connect_falls_back_across_multi_ipv4_and_stops_on_line_down() {
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn three_blackholed_targets_do_not_mark_the_home_line_down() {
+    use segue_session::driver::SiteRequest;
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let attempts = Arc::new(std::sync::Mutex::new(Vec::<std::net::Ipv4Addr>::new()));
+    let att_srv = Arc::clone(&attempts);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = gw_listener.accept().await {
+            let attempts = Arc::clone(&att_srv);
+            tokio::spawn(async move {
+                let mut greet = [0u8; 3];
+                if s.read_exact(&mut greet).await.is_err() {
+                    return;
+                }
+                let _ = s.write_all(&[0x05, 0x00]).await;
+                let mut req = [0u8; 10];
+                if s.read_exact(&mut req).await.is_err() {
+                    return;
+                }
+                let ip = std::net::Ipv4Addr::new(req[4], req[5], req[6], req[7]);
+                attempts.lock().unwrap().push(ip);
+                // Handshake succeeded; CONNECT is never answered.
+                let mut sink = [0u8; 1];
+                let _ = s.read(&mut sink).await;
+            });
+        }
+    });
+
+    let dir = tempdir("home-blackhole");
+    let signer = Signer::from_pkcs8(3, &generate_pkcs8()).unwrap();
+    let pk = base64::engine::general_purpose::STANDARD.encode(signer.public_key());
+    let (policy_key, policy_pub) = segue_policy::generate_key();
+    std::fs::write(dir.0.join("revoked.txt"), revocation_text(1, now(), &[])).unwrap();
+    std::fs::write(
+        dir.0.join("policy.bundle"),
+        bundle(&policy_key, 1, &["ai.test"], &[]),
+    )
+    .unwrap();
+    let json = format!(
+        r#"{{
+        "listen": "127.0.0.1:7443",
+        "node_id": 1,
+        "ticket_keys": [{{"key_id": 3, "public_key": "{pk}"}}],
+        "revocation_file": "revoked.txt",
+        "policy": {{"public_keys": [{{"key_id": 1, "public_key": "{policy_pub}"}}], "bundle": "policy.bundle"}},
+        "home_lines": [{{"id": "L1", "server": "{gw_addr}", "isp": "x"}}],
+        "home_auto_failover": false,
+        "limits": {{"line_fail_threshold": 1, "connect_timeout_ms": 200, "first_frame_timeout_ms": 2000}}
+    }}"#
+    );
+    let cfg = Config::parse_in(&json, &dir.0).unwrap();
+    let guard = Guard {
+        extra_blocked: vec![],
+        exceptions: vec![Cidr::parse("203.0.113.0/24").unwrap()],
+    };
+    let resolver: Resolver = Arc::new(|_| {
+        Box::pin(async {
+            Ok(vec![
+                IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 1)),
+                IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2)),
+                IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 3)),
+            ])
+        })
+    });
+    let relay = Relay::new(cfg, system_clock(), Some(resolver), Some(guard)).unwrap();
+    let grant = grant_of(&claims(1, vec![ExitClass::Ai]));
+    let err = relay
+        .dialer
+        .connect(SiteRequest {
+            session_id: [3; 16],
+            grant: grant.clone(),
+            target: Target::Domain("ai.test".into(), 443),
+            kind: Kind::Tcp,
+            exit_class: 1,
+        })
+        .await
+        .err()
+        .expect("every address is blackholed");
+    assert_eq!(
+        segue_session::driver::SiteError::code_of(&err),
+        code::CONNECT_REFUSED
+    );
+    assert_eq!(
+        *attempts.lock().unwrap(),
+        vec![
+            std::net::Ipv4Addr::new(203, 0, 113, 1),
+            std::net::Ipv4Addr::new(203, 0, 113, 2),
+            std::net::Ipv4Addr::new(203, 0, 113, 3),
+        ]
+    );
+    assert!(
+        relay.home.line_for(grant.home_unit()).is_ok(),
+        "three target timeouts must not mark the residential line down"
+    );
+
+    srv.abort();
+}

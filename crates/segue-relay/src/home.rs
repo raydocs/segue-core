@@ -69,9 +69,12 @@ pub enum HomeError {
     /// Assigned line is DOWN (and failover is off or found no seat), or
     /// the gateway failed.
     LineDown,
-    /// The gateway works but the target refused / was unreachable (SOCKS
-    /// reply code): not a Home outage.
+    /// The gateway works but the target refused (SOCKS reply code).
     TargetRefused,
+    /// The gateway handshake succeeded, then CONNECT to this address timed
+    /// out or failed with I/O. Not a Home outage: try the next address and
+    /// do not charge the line-down counter.
+    TargetUnreachable,
 }
 
 const MAX_DEVICES: usize = 1 << 20;
@@ -430,6 +433,11 @@ impl HomePool {
     }
 
     /// Full Home dial: gateway, auth, CONNECT to `target` (an IP).
+    ///
+    /// A failure before the SOCKS handshake completes is the line. A CONNECT
+    /// reply, timeout, or I/O error after that handshake is this target
+    /// address: the line stays up (`report` success, so the fail counter is
+    /// not charged) and the caller can try another address.
     pub async fn dial(
         &self,
         device: u64,
@@ -437,37 +445,64 @@ impl HomePool {
         timeout: Duration,
     ) -> Result<(TcpStream, String, Lease), HomeError> {
         let (i, line, lease) = self.acquire(device)?;
-        let r = async {
-            let (mut s, a) = self.open(i, &line, timeout).await?;
-            tokio::time::timeout(timeout, socks5::connect(&mut s, target))
-                .await
-                .map_err(|_| SocksError::Io(std::io::ErrorKind::TimedOut.into()))??;
-            Ok::<_, SocksError>((s, a))
-        }
-        .await;
-        match r {
-            Ok((s, a)) => {
-                self.report(i, true, Some(a));
-                Ok((s, line.id, lease))
-            }
+        let (mut stream, addr) = match self.open(i, &line, timeout).await {
+            Ok(opened) => opened,
             Err(e) => {
-                if e.is_line_fault() {
-                    self.report(i, false, None);
-                } else {
-                    // Target refused through a working gateway.
-                    self.report(i, true, None);
-                }
+                self.report(i, false, None);
                 crate::log!(
                     "warn",
                     "home dial failed",
                     "line" = line.id,
                     "error" = e.to_string()
                 );
-                Err(if e.is_line_fault() {
-                    HomeError::LineDown
-                } else {
-                    HomeError::TargetRefused
-                })
+                return Err(HomeError::LineDown);
+            }
+        };
+        match tokio::time::timeout(timeout, socks5::connect(&mut stream, target)).await {
+            Ok(Ok(())) => {
+                self.report(i, true, Some(addr));
+                Ok((stream, line.id, lease))
+            }
+            Ok(Err(e)) if e.is_line_fault() => {
+                self.report(i, false, None);
+                crate::log!(
+                    "warn",
+                    "home dial failed",
+                    "line" = line.id,
+                    "error" = e.to_string()
+                );
+                Err(HomeError::LineDown)
+            }
+            Ok(Err(SocksError::Reply(code))) => {
+                // Explicit refusal through a working gateway.
+                self.report(i, true, None);
+                crate::log!(
+                    "warn",
+                    "home target refused",
+                    "line" = line.id,
+                    "reply" = code
+                );
+                Err(HomeError::TargetRefused)
+            }
+            Ok(Err(e)) => {
+                self.report(i, true, None);
+                crate::log!(
+                    "warn",
+                    "home target unreachable",
+                    "line" = line.id,
+                    "error" = e.to_string()
+                );
+                Err(HomeError::TargetUnreachable)
+            }
+            Err(_) => {
+                self.report(i, true, None);
+                crate::log!(
+                    "warn",
+                    "home target unreachable",
+                    "line" = line.id,
+                    "error" = "connect timeout"
+                );
+                Err(HomeError::TargetUnreachable)
             }
         }
     }

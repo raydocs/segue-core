@@ -495,7 +495,10 @@ impl Dialer {
                                 bytes: AtomicU64::new(0),
                             }));
                         }
-                        Err(HomeError::TargetRefused) => {
+                        Err(HomeError::TargetRefused | HomeError::TargetUnreachable) => {
+                            // A dead or refusing address is this target, not the
+                            // residential line. Try the next IPv4; line-down and
+                            // capacity stop the loop below.
                             if tried.len() >= MAX_CONNECT_ADDRS {
                                 Metrics::inc(&self.metrics.connect_failures);
                                 return Err(self.deny(code::CONNECT_REFUSED));
