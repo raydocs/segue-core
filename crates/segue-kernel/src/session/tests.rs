@@ -3337,13 +3337,58 @@ async fn warm_pool_recycles_loser_hits_on_next_open_and_clears_on_disconnect() {
     assert!(pool.pop(0, Instant::now()).is_none());
 }
 
+#[tokio::test]
+async fn warm_pool_dead_carrier_falls_back_to_a_fresh_dial() {
+    let mut l = lab_with(Box::new(AllowAll));
+    l.d =
+        l.d.with_standby_ai(false)
+            .with_warm_pool(super::WARM_POOL_CAP, super::WARM_POOL_TTL);
+    let pool = l.d.warm_pool.as_ref().unwrap().clone();
+    let (dead, peer) = tokio::io::duplex(32);
+    drop(peer);
+    assert!(pool.put(0, Box::new(dead), Instant::now()));
+    let mut s = l.d.dial(Some("overseas"), &site(), 443).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut s, b"hi")
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::shutdown(&mut s).await.unwrap();
+    let mut buf = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf)
+        .await
+        .unwrap();
+    assert_eq!(&buf, b"hi");
+    let stats = pool.stats();
+    // The closed carrier is discarded (expired). A later control dial may hit
+    // a carrier the replenish parked after that miss.
+    assert!(stats.expired >= 1, "{stats:?}");
+    assert!(stats.misses >= 1, "{stats:?}");
+}
+
+#[tokio::test]
+async fn warm_pool_set_exit_rejects_a_stale_replenish() {
+    let mut l = lab_with(Box::new(AllowAll));
+    l.d =
+        l.d.with_standby_ai(false)
+            .with_warm_pool(super::WARM_POOL_CAP, super::WARM_POOL_TTL);
+    let pool = l.d.warm_pool.as_ref().unwrap().clone();
+    let gen = pool.generation(0);
+    l.d.set_exit("ny").unwrap();
+    let (late, _keep) = tokio::io::duplex(32);
+    assert!(!pool.put_for(0, Box::new(late), Instant::now(), gen));
+    assert!(pool.pop(0, Instant::now()).is_none());
+}
+
 #[test]
-fn warm_pool_ttl_stays_below_relay_first_frame_timeout() {
+fn warm_pool_ttl_stays_inside_relay_first_frame_window() {
     let first_frame_timeout = segue_relay::config::Limits::default().first_frame_timeout;
+    let ttl = crate::session::WARM_POOL_TTL;
     assert!(
-        crate::session::WARM_POOL_TTL + Duration::from_secs(3) <= first_frame_timeout,
-        "WARM_POOL_TTL ({:?}) + 3s margin must stay <= relay first_frame_timeout ({:?})",
-        crate::session::WARM_POOL_TTL,
-        first_frame_timeout
+        ttl >= Duration::from_secs(7),
+        "WARM_POOL_TTL ({ttl:?}) is too short to cover back-to-back dials; \
+         relay first_frame_timeout is {first_frame_timeout:?}"
+    );
+    assert!(
+        ttl + Duration::from_secs(3) <= first_frame_timeout,
+        "WARM_POOL_TTL ({ttl:?}) + 3s margin must stay <= relay first_frame_timeout ({first_frame_timeout:?})"
     );
 }

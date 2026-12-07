@@ -1160,6 +1160,7 @@ impl KernelDialer {
                 // The exit's smoothed RTT, copied out so the race does not
                 // hold the state lock. Unknown until the first control PING.
                 let srtt = state.lock().unwrap().health[i].quality.snapshot().srtt;
+                let warm_gen = warm_pool.as_ref().map(|p| p.generation(i));
                 let dial_carrier = carrier.clone();
                 let race_engine = engine.clone();
                 let raced = tokio::time::timeout(
@@ -1231,7 +1232,8 @@ impl KernelDialer {
                     &spare,
                     warm_pool
                         .as_ref()
-                        .map(|p| (Arc::clone(p), i, Arc::clone(&state))),
+                        .zip(warm_gen)
+                        .map(|(p, gen)| (Arc::clone(p), i, gen, Arc::clone(&state))),
                     loser,
                 );
                 result
@@ -1599,7 +1601,7 @@ fn spawn_warm_replenish(
             return;
         }
     }
-    let Some(guard) = pool.try_begin_replenish(exit_idx, Instant::now()) else {
+    let Some((guard, generation)) = pool.try_begin_replenish(exit_idx, Instant::now()) else {
         return;
     };
     let pool = Arc::clone(pool);
@@ -1618,7 +1620,7 @@ fn spawn_warm_replenish(
                 let st = state.lock().unwrap();
                 !st.user_off && st.revoked.is_none()
             };
-            if active && pool.put(exit_idx, Box::new(stream), Instant::now()) {
+            if active && pool.put_for(exit_idx, Box::new(stream), Instant::now(), generation) {
                 pool.record_replenish_ok();
             }
         }
@@ -1626,9 +1628,12 @@ fn spawn_warm_replenish(
 }
 
 /// Park a finished loser into `spare` or the exit's warm carrier pool, or drop it.
+/// Pool, exit index, generation captured when the dial started, and dialer state.
+type WarmPark = (Arc<warm::WarmPool>, usize, u64, Arc<Mutex<State>>);
+
 fn on_spare(
     spare: &Option<mpsc::Sender<BoxCarrier>>,
-    warm: Option<(Arc<warm::WarmPool>, usize, Arc<Mutex<State>>)>,
+    warm: Option<WarmPark>,
     loser: Option<race::Attempt<crate::dial::Stream, DialError>>,
 ) {
     let Some(loser) = loser else {
@@ -1645,13 +1650,13 @@ fn on_spare(
                 let _ = tx.try_send(Box::new(stream));
                 return;
             }
-            if let Some((pool, exit_idx, state)) = warm {
+            if let Some((pool, exit_idx, generation, state)) = warm {
                 let active = {
                     let st = state.lock().unwrap();
                     !st.user_off && st.revoked.is_none()
                 };
                 if active {
-                    pool.put(exit_idx, Box::new(stream), Instant::now());
+                    pool.put_for(exit_idx, Box::new(stream), Instant::now(), generation);
                 }
             }
         }
