@@ -193,7 +193,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, "feat/**", "quick/**"]
     tags: ["v*"]
   workflow_dispatch:
   schedule:
