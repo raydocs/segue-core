@@ -1030,6 +1030,7 @@ impl RelayTable {
             self.close_carrier_now(cid);
             return;
         }
+        s.pacer.observe_srtt(s.recv.srtt());
         s.pacer
             .on_ack(s.send.acked().saturating_sub(prev_acked), now);
         let old = self
@@ -1302,6 +1303,7 @@ impl RelayTable {
                 let ack_progressed = s.send.on_ack(recv_offset, max_offset)?;
                 let acked = s.send.acked();
                 if ack_progressed {
+                    s.pacer.observe_srtt(s.recv.srtt());
                     s.pacer.on_ack(acked.saturating_sub(prev_acked), now);
                     progressed = true;
                     if let Some(r) = s.redundant.as_mut() {
@@ -1590,6 +1592,7 @@ impl RelayTable {
             s.last_progress = now;
         }
         let cap = if s.send.has_sendable() {
+            s.pacer.observe_srtt(s.recv.srtt());
             s.pacer.payload_cap(now)
         } else {
             crate::codec::MAX_PAYLOAD

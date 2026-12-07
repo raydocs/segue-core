@@ -30,12 +30,31 @@ pub(crate) struct FramePacer {
     cap: usize,
     acked_since_step: u64,
     last_active: Option<Instant>,
+    /// Quiet gap that counts as idle. At least [`Self::IDLE_RESET`], or three
+    /// smoothed RTTs when the path has one, and never more than 8 s.
+    idle_reset: Duration,
 }
 
 impl FramePacer {
     pub const INITIAL_DATA_CHUNK: usize = 2048;
     pub const RAMP_STEP_BYTES: u64 = 32 * 1024;
+    /// Floor for [`Self::idle_reset_for`]. A path with no RTT sample uses this.
     pub const IDLE_RESET: Duration = Duration::from_secs(1);
+    const IDLE_RESET_CAP: Duration = Duration::from_secs(8);
+
+    /// Idle gap after which the chunk size returns to a single MSS.
+    ///
+    /// Three smoothed RTTs, so a high-RTT path whose window is quiet for one
+    /// round trip does not slow-start again, and never shorter than 1 s or
+    /// longer than 8 s.
+    pub fn idle_reset_for(srtt: Option<Duration>) -> Duration {
+        match srtt {
+            Some(srtt) if !srtt.is_zero() => Self::IDLE_RESET
+                .max(srtt.saturating_mul(3))
+                .min(Self::IDLE_RESET_CAP),
+            _ => Self::IDLE_RESET,
+        }
+    }
 
     pub fn new(enabled: bool) -> Self {
         Self {
@@ -47,17 +66,27 @@ impl FramePacer {
             },
             acked_since_step: 0,
             last_active: None,
+            idle_reset: Self::IDLE_RESET,
         }
+    }
+
+    /// Remember the path RTT so the next idle check uses [`Self::idle_reset_for`].
+    pub fn observe_srtt(&mut self, srtt: Option<Duration>) {
+        if self.enabled {
+            self.idle_reset = Self::idle_reset_for(srtt);
+        }
+    }
+
+    fn idle(&self, now: Instant) -> bool {
+        self.last_active
+            .is_some_and(|t| now.saturating_duration_since(t) >= self.idle_reset)
     }
 
     pub fn peek_cap(&self, now: Instant) -> usize {
         if !self.enabled {
             return MAX_PAYLOAD;
         }
-        if self
-            .last_active
-            .is_some_and(|t| now.saturating_duration_since(t) >= Self::IDLE_RESET)
-        {
+        if self.idle(now) {
             Self::INITIAL_DATA_CHUNK
         } else {
             self.cap
@@ -68,10 +97,7 @@ impl FramePacer {
         if !self.enabled {
             return MAX_PAYLOAD;
         }
-        if self
-            .last_active
-            .is_some_and(|t| now.saturating_duration_since(t) >= Self::IDLE_RESET)
-        {
+        if self.idle(now) {
             self.cap = Self::INITIAL_DATA_CHUNK;
             self.acked_since_step = 0;
         }
@@ -83,10 +109,7 @@ impl FramePacer {
         if !self.enabled || newly_acked == 0 {
             return;
         }
-        if self
-            .last_active
-            .is_some_and(|t| now.saturating_duration_since(t) >= Self::IDLE_RESET)
-        {
+        if self.idle(now) {
             self.cap = Self::INITIAL_DATA_CHUNK;
             self.acked_since_step = 0;
         }
@@ -1817,6 +1840,28 @@ mod tests {
         assert_eq!(p.payload_cap(t0 + Duration::from_millis(80)), 8192);
         assert_eq!(
             p.payload_cap(t0 + Duration::from_millis(80) + FramePacer::IDLE_RESET),
+            FramePacer::INITIAL_DATA_CHUNK
+        );
+
+        assert_eq!(FramePacer::idle_reset_for(None), FramePacer::IDLE_RESET);
+        assert_eq!(
+            FramePacer::idle_reset_for(Some(Duration::from_millis(50))),
+            FramePacer::IDLE_RESET
+        );
+        assert_eq!(
+            FramePacer::idle_reset_for(Some(Duration::from_secs(2))),
+            Duration::from_secs(6)
+        );
+        assert_eq!(
+            FramePacer::idle_reset_for(Some(Duration::from_secs(5))),
+            Duration::from_secs(8)
+        );
+        let mut slow = FramePacer::new(true);
+        slow.observe_srtt(Some(Duration::from_secs(2)));
+        slow.on_ack(32 * 1024, t0);
+        assert_eq!(slow.peek_cap(t0 + Duration::from_secs(5)), 4096);
+        assert_eq!(
+            slow.payload_cap(t0 + Duration::from_secs(6)),
             FramePacer::INITIAL_DATA_CHUNK
         );
 

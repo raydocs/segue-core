@@ -131,11 +131,21 @@ fn unread_buffered_data_does_not_keep_an_idle_deadline_due() {
     r.on_frame(1, open, t0);
     let _ = r.take_event();
     r.connect_done(&SID, Ok(()), t0);
-    while let Some(f) = r.poll_transmit(1, t0) {
-        c.on_frame(1, f, t0).unwrap();
-    }
-    while let Some(f) = c.poll_transmit(1, t0) {
-        r.on_frame(1, f, t0);
+    // OPEN first_data is paced, so the upload may take several DATA frames
+    // and their ACKs. Drain both sides before checking idle deadlines.
+    loop {
+        let mut progressed = false;
+        while let Some(f) = r.poll_transmit(1, t0) {
+            c.on_frame(1, f, t0).unwrap();
+            progressed = true;
+        }
+        while let Some(f) = c.poll_transmit(1, t0) {
+            r.on_frame(1, f, t0);
+            progressed = true;
+        }
+        if !progressed {
+            break;
+        }
     }
     for s in [1, 2, 5, 10] {
         assert_relay_settled(&mut r, t0 + Duration::from_secs(s));

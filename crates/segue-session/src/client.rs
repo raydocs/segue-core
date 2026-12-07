@@ -861,6 +861,7 @@ impl ClientSession {
         self.backoff_until = None;
         self.confirmed = false;
         self.rst = None;
+        self.sync_pacer();
         self.attach_started = Some(now);
         self.park.cancel();
         self.last_rx = now;
@@ -871,7 +872,8 @@ impl ClientSession {
             let retry = self.attached_once;
             if !retry {
                 self.open_started = Some(now);
-                let limit = MAX_PAYLOAD - self.open_header_len();
+                let room = MAX_PAYLOAD.saturating_sub(self.open_header_len());
+                let limit = room.min(self.pacer.peek_cap(now));
                 self.first_len = self.send.take_first_len(limit);
                 self.hello_first = self.first_len;
                 self.state = State::Opening;
@@ -1080,6 +1082,10 @@ impl ClientSession {
         if let Some(s) = self.attach_started.as_mut() {
             *s = (*s).max(at);
         }
+    }
+
+    fn sync_pacer(&mut self) {
+        self.pacer.observe_srtt(self.recv.srtt());
     }
 
     fn keepalive(&self) -> std::time::Duration {
@@ -1342,6 +1348,7 @@ impl ClientSession {
         rx_at: Instant,
         now: Instant,
     ) -> Result<(), ProtoError> {
+        self.sync_pacer();
         if self.redundant.as_ref().is_some_and(|r| r.cid == cid) {
             if self.is_closed() {
                 return Ok(());
@@ -1929,7 +1936,8 @@ impl ClientSession {
 
     /// Conservative upper bound on the bytes needed to encode the next frame
     /// for carrier `cid` (so [`Pool`] only reserves 1 block for control/small TX).
-    pub fn tx_size_hint(&self, cid: CarrierId, now: Instant) -> usize {
+    pub fn tx_size_hint(&mut self, cid: CarrierId, now: Instant) -> usize {
+        self.sync_pacer();
         if let Some(r) = self.redundant.as_ref().filter(|r| r.cid == cid) {
             if r.hello {
                 return FRAME_MAX;
@@ -1991,6 +1999,7 @@ impl ClientSession {
 
     /// Next frame for carrier `cid`, if any.
     pub fn poll_transmit(&mut self, cid: CarrierId, now: Instant) -> Option<Frame> {
+        self.sync_pacer();
         let f = self.poll_transmit_inner(cid, now);
         if f.is_some() {
             if self.carrier == Some(cid) {
@@ -2050,6 +2059,7 @@ impl ClientSession {
         out: &mut Vec<u8>,
         room: usize,
     ) -> Tx {
+        self.sync_pacer();
         let r = self.poll_transmit_into_inner(cid, now, out, room);
         if r == Tx::Wrote {
             if self.carrier == Some(cid) {
