@@ -38,7 +38,8 @@ UUIDs, keys, short IDs or endpoints.
 
 Mobile builds: `scripts/build-apple-xcframework.sh` and
 `scripts/build-android-libs.sh`; the C ABI is in
-`crates/segue-ffi/include/segue_ffi.h` ([contract](docs/ffi.md)).
+`crates/segue-ffi/include/segue_ffi.h`
+([embedding notes](docs/design/ffi-kernel-embedding.md)).
 
 ## Layout
 
