@@ -25,8 +25,9 @@ those targets. It also gates privileged kernel-TUN integration tests on the
 without kernel-TUN support. The device, memory and protocol tests remain enabled.
 No socket or packet behavior changes.
 The x25519-dalek patch bumps the workspace crate to 3.0.0 (curve25519-dalek
-5.1.0), enables the `getrandom` feature on the library dependency, and replaces
-`StaticSecret`/`ReusableSecret` `random_from_rng(OsRng)` calls with `random()`.
+5.1.0), enables the `getrandom` feature on the library dependency, replaces
+`StaticSecret`/`ReusableSecret` `random_from_rng(OsRng)` calls with `random()`,
+and updates `Cargo.lock` so `cargo --locked` accepts the tree.
 The progress patch releases the peer/device locks after authenticated source
 validation and before waiting for inner IP receive capacity. This prevents a
 stalled receiver from blocking outgoing encryption for the same peer. Its
