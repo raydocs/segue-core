@@ -200,6 +200,7 @@ async fn run_session(config: &KernelConfig, log: &Log) -> Result<Code, RunFailur
                 Some(name.to_string()),
                 segue_kernel::control::TunSnapshot::INSTALLED,
             );
+            ctl.set_tun_luid(tun.luid());
         }
         tokio::spawn(control::serve(l, ctl));
     }

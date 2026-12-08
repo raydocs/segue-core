@@ -53,6 +53,10 @@ impl LiveTun {
         self.session.clone()
     }
 
+    pub fn luid(&self) -> Option<u64> {
+        self.adapter.as_ref().map(|a| a.luid())
+    }
+
     pub fn shutdown(&mut self) {
         let routes = std::mem::take(&mut self.routes);
         for spec in routes.into_iter().rev() {

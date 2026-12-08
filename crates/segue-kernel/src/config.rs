@@ -936,6 +936,21 @@ mod tests {
         assert!(err.contains("loopback"), "{err}");
     }
 
+    /// The Windows service points NRPT at `127.83.0.2:53`, so `dns.listen`
+    /// must accept any loopback address, not only `127.0.0.1`.
+    #[test]
+    fn dns_listens_on_the_windows_kernel_address() {
+        let config = KernelConfig::parse(
+            r#"{"listen":"127.0.0.1:1080","default":{"type":"direct"},
+                "dns":{"listen":"127.83.0.2:53","domestic":["223.5.5.5:53"],"foreign":{"type":"reject"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.dns.unwrap().listen,
+            "127.83.0.2:53".parse::<std::net::SocketAddr>().unwrap()
+        );
+    }
+
     #[test]
     fn chnroute_file_relative_to_base() {
         let dir = std::env::temp_dir().join(format!("segue-kernel-cfg-{}", std::process::id()));

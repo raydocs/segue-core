@@ -34,7 +34,12 @@ pub const TUNNEL_TYPE: &str = "Segue";
 /// Fixed adapter GUID. A stable GUID keeps one network identity (NLA profile)
 /// across launches; a random one makes Windows ask about a new network each
 /// time. Generated for Segue; not shared with any other product.
-pub const ADAPTER_GUID: u128 = 0x42a0_4c4a_743d_49f1_8b94_17c0_03e1_0f96;
+///
+/// Contract with the Windows service (`WINTUN_ADAPTER_GUID` in segue-app's
+/// `apps/windows/service/src/paths.rs`): it converts this GUID to the live
+/// adapter's LUID and renders the WFP tunnel permit only while that equals
+/// the `tun_luid` the kernel reports. Change both together.
+pub const ADAPTER_GUID: u128 = 0x6467_3d17_fba6_42f1_8e2a_306b_38a9_7233;
 
 /// Why a send did not reach the ring.
 #[derive(Debug)]

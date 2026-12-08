@@ -1027,6 +1027,18 @@ impl TunSession {
         self.live.as_ref().and_then(|l| l.session())
     }
 
+    /// The WinTun adapter's `NET_LUID` while it is open. `None` elsewhere.
+    pub fn luid(&self) -> Option<u64> {
+        #[cfg(windows)]
+        {
+            self.live.as_ref().and_then(|l| l.luid())
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     /// Delete routes, then close the utun (macOS) or end the WinTun session
     /// and close the adapter (Windows). Safe to call more than once.
     pub fn shutdown(&mut self) {
