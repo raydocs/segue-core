@@ -23,6 +23,12 @@
 //!
 //! Nothing in the pure half opens a socket. The syscalls are
 //! `cfg(target_os = "macos")`.
+//!
+//! Windows uses the same route plan through a WinTun adapter
+//! (`tun_windows.rs`): exit host routes on the physical interface, then the
+//! four halves on-link through the adapter, each written as a
+//! `CreateIpForwardEntry2` row ([`forward_row`]). Dials are pinned with
+//! `IP_UNICAST_IF` / `IPV6_UNICAST_IF` instead of `IP_BOUND_IF`.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -351,7 +357,104 @@ pub fn exit_needs_exclusion(ip: IpAddr, tun: &TunAddress, local: &BTreeSet<IpAdd
 /// interface route (a local alias, whose gateway is not the one we named)
 /// and the second add then fails the tun setup.
 pub fn route_add_already_present(err: &io::Error) -> bool {
-    err.raw_os_error() == Some(libc::EEXIST)
+    #[cfg(windows)]
+    {
+        // `CreateIpForwardEntry2` and `CreateUnicastIpAddressEntry`.
+        const ERROR_OBJECT_ALREADY_EXISTS: i32 = 5010;
+        err.raw_os_error() == Some(ERROR_OBJECT_ALREADY_EXISTS)
+    }
+    #[cfg(not(windows))]
+    {
+        err.raw_os_error() == Some(libc::EEXIST)
+    }
+}
+
+/// Windows split defaults: the same four halves as [`split_defaults`], but
+/// on-link through the WinTun adapter. WinTun is a layer-3 adapter with no
+/// neighbor to resolve, so the routes need no peer next hop (WireGuard for
+/// Windows writes them the same way).
+pub fn windows_split_defaults(tun: &TunAddress, adapter_index: u32) -> Vec<RouteSpec> {
+    split_defaults(tun, adapter_index)
+        .into_iter()
+        .map(|spec| RouteSpec {
+            hop: NextHop::Interface {
+                index: adapter_index,
+            },
+            ..spec
+        })
+        .collect()
+}
+
+/// Metric of every route Segue installs on Windows. The effective metric adds
+/// the interface metric; the half-routes win on prefix length regardless.
+pub const WINDOWS_ROUTE_METRIC: u32 = 0;
+
+/// The fields of one `MIB_IPFORWARD_ROW2` for `CreateIpForwardEntry2`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardRow {
+    /// Network address: host bits below `prefix` are cleared, which the API
+    /// requires of `DestinationPrefix`.
+    pub destination: IpAddr,
+    pub prefix: u8,
+    pub interface: u32,
+    /// Unspecified (`0.0.0.0` or `::`) for an on-link route.
+    pub next_hop: IpAddr,
+    pub metric: u32,
+}
+
+/// The forward-table row for `spec`.
+pub fn forward_row(spec: &RouteSpec) -> Result<ForwardRow, String> {
+    let bits = if spec.destination.is_ipv4() { 32 } else { 128 };
+    if spec.prefix > bits {
+        return Err(format!(
+            "route prefix /{} is too long ({spec})",
+            spec.prefix
+        ));
+    }
+    let interface = hop_index(&spec.hop);
+    if interface == 0 {
+        return Err(format!("route has no interface ({spec})"));
+    }
+    let next_hop = match &spec.hop {
+        NextHop::Gateway { addr, .. } => {
+            if addr.is_ipv4() != spec.destination.is_ipv4() {
+                return Err(format!("gateway family does not match ({spec})"));
+            }
+            *addr
+        }
+        NextHop::Interface { .. } => match spec.destination {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        },
+    };
+    Ok(ForwardRow {
+        destination: network_of(spec.destination, spec.prefix),
+        prefix: spec.prefix,
+        interface,
+        next_hop,
+        metric: WINDOWS_ROUTE_METRIC,
+    })
+}
+
+fn network_of(ip: IpAddr, prefix: u8) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => {
+            let mask = mask_octets(prefix, 4);
+            let mut o = v4.octets();
+            for (b, m) in o.iter_mut().zip(mask) {
+                *b &= m;
+            }
+            IpAddr::V4(Ipv4Addr::from(o))
+        }
+        IpAddr::V6(v6) => {
+            let mask = mask_octets(prefix, 16);
+            let mut o = v6.octets();
+            for (b, m) in o.iter_mut().zip(mask) {
+                *b &= m;
+            }
+            IpAddr::V6(Ipv6Addr::from(o))
+        }
+    }
 }
 
 /// Host routes for `targets` via the physical path of their family.
@@ -814,12 +917,19 @@ impl SocketProtector for InterfaceBind {
         {
             bind_fd_to_interface(socket.raw() as RawFd, self.index)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            segue_transport::bind_socket_to_interface(
+                socket.raw() as std::os::windows::io::RawSocket,
+                self.index,
+            )
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = socket;
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "IP_BOUND_IF is macOS-only",
+                "interface binding needs macOS or Windows",
             ))
         }
     }
@@ -838,6 +948,8 @@ pub struct TunSession {
     notes: Vec<String>,
     #[cfg(target_os = "macos")]
     live: Option<sys::LiveTun>,
+    #[cfg(windows)]
+    live: Option<win::LiveTun>,
 }
 
 impl TunSession {
@@ -848,7 +960,7 @@ impl TunSession {
             index: 0,
             protector: None,
             notes: Vec::new(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             live: None,
         }
     }
@@ -865,10 +977,14 @@ impl TunSession {
         {
             sys::bring_up(addr, outbounds, relays)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            win::bring_up(addr, outbounds, relays)
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let _ = (addr, outbounds, relays);
-            Err("tun mode is macOS only".into())
+            Err("tun mode needs macOS or Windows".into())
         }
     }
 
@@ -904,9 +1020,17 @@ impl TunSession {
         }
     }
 
-    /// Delete routes, then close the utun. Safe to call more than once.
+    /// The WinTun session the packet pump reads and writes. `None` when tun
+    /// is off.
+    #[cfg(windows)]
+    pub fn wintun(&self) -> Option<Arc<segue_wintun::Session>> {
+        self.live.as_ref().and_then(|l| l.session())
+    }
+
+    /// Delete routes, then close the utun (macOS) or end the WinTun session
+    /// and close the adapter (Windows). Safe to call more than once.
     pub fn shutdown(&mut self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let Some(live) = self.live.as_mut() {
             live.shutdown();
         }
@@ -918,6 +1042,10 @@ impl Drop for TunSession {
         self.shutdown();
     }
 }
+
+#[cfg(windows)]
+#[path = "tun_windows.rs"]
+mod win;
 
 #[cfg(target_os = "macos")]
 mod sys {
@@ -2088,6 +2216,119 @@ mod tests {
     }
 
     #[test]
+    fn windows_split_defaults_are_on_link_through_the_adapter() {
+        let routes = windows_split_defaults(&tun(), 31);
+        let dests: Vec<_> = routes.iter().map(|r| (r.destination, r.prefix)).collect();
+        assert_eq!(
+            dests,
+            vec![
+                (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1),
+                (IpAddr::V4(Ipv4Addr::new(128, 0, 0, 0)), 1),
+                (IpAddr::V6(Ipv6Addr::UNSPECIFIED), 1),
+                ("8000::".parse().unwrap(), 1),
+            ]
+        );
+        for r in &routes {
+            assert_eq!(r.hop, NextHop::Interface { index: 31 }, "{r}");
+            let row = forward_row(r).unwrap();
+            assert!(row.next_hop.is_unspecified(), "{r}");
+            assert_eq!(row.next_hop.is_ipv4(), r.destination.is_ipv4());
+        }
+        let v4_only =
+            TunAddress::from_parts(1500, DEFAULT_IPV4, DEFAULT_IPV4_PEER, false, None, None)
+                .unwrap();
+        assert_eq!(windows_split_defaults(&v4_only, 31).len(), 2);
+    }
+
+    #[test]
+    fn forward_rows_clear_host_bits_below_the_prefix() {
+        let row = |dest: &str, prefix: u8| {
+            forward_row(&RouteSpec {
+                destination: dest.parse().unwrap(),
+                prefix,
+                hop: NextHop::Interface { index: 7 },
+            })
+            .unwrap()
+            .destination
+            .to_string()
+        };
+        assert_eq!(row("10.1.2.3", 8), "10.0.0.0");
+        assert_eq!(row("192.168.255.255", 17), "192.168.128.0");
+        assert_eq!(row("255.255.255.255", 1), "128.0.0.0");
+        assert_eq!(row("127.255.255.255", 1), "0.0.0.0");
+        assert_eq!(row("203.0.113.9", 32), "203.0.113.9");
+        assert_eq!(row("8.8.8.8", 0), "0.0.0.0");
+        assert_eq!(row("2001:db8:ffff::1", 33), "2001:db8:8000::");
+        assert_eq!(row("ffff::1", 1), "8000::");
+        assert_eq!(row("2001:db8::1", 128), "2001:db8::1");
+    }
+
+    #[test]
+    fn forward_rows_keep_the_exit_gateway_and_reject_bad_routes() {
+        let excl = exclusion_routes(
+            &[
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
+                "2001:db8::9".parse().unwrap(),
+            ],
+            Some(&PhysicalPath {
+                gateway: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+                index: 12,
+                on_link: false,
+            }),
+            Some(&PhysicalPath {
+                gateway: "2001:db8::9".parse().unwrap(),
+                index: 13,
+                on_link: true,
+            }),
+            &tun(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let rows: Vec<_> = excl.iter().map(|r| forward_row(r).unwrap()).collect();
+        assert_eq!(
+            rows,
+            vec![
+                ForwardRow {
+                    destination: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
+                    prefix: 32,
+                    interface: 12,
+                    next_hop: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+                    metric: WINDOWS_ROUTE_METRIC,
+                },
+                ForwardRow {
+                    destination: "2001:db8::9".parse().unwrap(),
+                    prefix: 128,
+                    interface: 13,
+                    next_hop: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                    metric: WINDOWS_ROUTE_METRIC,
+                },
+            ]
+        );
+
+        let bad = |destination: IpAddr, prefix: u8, hop: NextHop| {
+            forward_row(&RouteSpec {
+                destination,
+                prefix,
+                hop,
+            })
+            .unwrap_err()
+        };
+        let v4 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0));
+        assert!(bad(v4, 33, NextHop::Interface { index: 1 }).contains("too long"));
+        assert!(bad(v4, 8, NextHop::Interface { index: 0 }).contains("no interface"));
+        assert!(bad(
+            v4,
+            8,
+            NextHop::Gateway {
+                addr: "fe80::1".parse().unwrap(),
+                index: 3,
+                scope: true
+            }
+        )
+        .contains("family"));
+    }
+
+    #[test]
     fn prepare_without_tun_is_inert() {
         let session = TunSession::prepare(None, &std::collections::BTreeMap::new(), &[]).unwrap();
         assert!(session.name().is_none());
@@ -2095,7 +2336,7 @@ mod tests {
         assert_eq!(session.interface_index(), 0);
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
     fn prepare_rejects_tun_off_macos() {
         let Err(err) = TunSession::prepare(

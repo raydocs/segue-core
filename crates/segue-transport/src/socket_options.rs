@@ -209,11 +209,155 @@ impl SocketOptions {
             }
             Ok(())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            // Xray-core's `sockopt_windows.go` binds the interface and sets
+            // TCP keepalive; Go's dialer already turns keepalive on there, so
+            // only the binding is applied here. A name that does not resolve,
+            // or an index the stack refuses, fails the dial as on Unix.
+            let _ = report;
+            if self.interface.is_empty() {
+                return Ok(());
+            }
+            let index = win::interface_index(&self.interface).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "failed to bind to interface: failed to get interface {}: {error}",
+                        self.interface
+                    ),
+                )
+            })?;
+            bind_socket_to_interface(socket.raw() as std::os::windows::io::RawSocket, index)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (socket, report);
             Ok(())
         }
+    }
+}
+
+/// The DWORD `setsockopt` takes for `IP_UNICAST_IF` (`ipv6 == false`) or
+/// `IPV6_UNICAST_IF`. The IPv4 option reads the interface index in network
+/// byte order and the IPv6 one in host order (Microsoft Learn, "IPPROTO_IP
+/// socket options"; Xray-core's `sockopt_windows.go` does the same swap).
+pub fn unicast_if_value(index: u32, ipv6: bool) -> u32 {
+    if ipv6 {
+        index
+    } else {
+        index.to_be()
+    }
+}
+
+/// Pins `socket` to interface `index` with `IP_UNICAST_IF` or
+/// `IPV6_UNICAST_IF`, chosen by the socket's address family. Index 0 leaves
+/// the socket alone. Windows' counterpart of `IP_BOUND_IF`: with the tunnel's
+/// half-routes installed, it is what keeps a direct or carrier dial on the
+/// physical NIC.
+#[cfg(windows)]
+pub fn bind_socket_to_interface(
+    socket: std::os::windows::io::RawSocket,
+    index: u32,
+) -> io::Result<()> {
+    if index == 0 {
+        return Ok(());
+    }
+    let raw = socket as windows_sys::Win32::Networking::WinSock::SOCKET;
+    let ipv6 = win::socket_is_ipv6(raw)?;
+    win::set_unicast_if(raw, index, ipv6).map_err(|error| {
+        let what = if ipv6 {
+            "IPV6_UNICAST_IF"
+        } else {
+            "IP_UNICAST_IF"
+        };
+        io::Error::new(
+            error.kind(),
+            format!("failed to bind to interface: failed to set {what} {index}: {error}"),
+        )
+    })
+}
+
+#[cfg(windows)]
+mod win {
+    use std::io;
+
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+    use windows_sys::Win32::Networking::WinSock::{
+        getsockopt, setsockopt, WSAGetLastError, AF_INET6, IPPROTO_IP, IPPROTO_IPV6,
+        IPV6_UNICAST_IF, IP_UNICAST_IF, SOCKET, SOCKET_ERROR, SOL_SOCKET, SO_PROTOCOL_INFOW,
+        WSAPROTOCOL_INFOW,
+    };
+
+    fn last_wsa() -> io::Error {
+        // SAFETY: reads this thread's Winsock error code.
+        io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
+    }
+
+    pub(super) fn socket_is_ipv6(socket: SOCKET) -> io::Result<bool> {
+        // SAFETY: WSAPROTOCOL_INFOW is plain data; all-zero is a valid value.
+        let mut info: WSAPROTOCOL_INFOW = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<WSAPROTOCOL_INFOW>() as i32;
+        // SAFETY: `socket` is a live socket owned by the caller, and `info`
+        // and `len` describe a writable buffer of that size.
+        let rc = unsafe {
+            getsockopt(
+                socket,
+                SOL_SOCKET,
+                SO_PROTOCOL_INFOW,
+                (&mut info as *mut WSAPROTOCOL_INFOW).cast(),
+                &mut len,
+            )
+        };
+        if rc == SOCKET_ERROR {
+            return Err(last_wsa());
+        }
+        Ok(info.iAddressFamily == i32::from(AF_INET6))
+    }
+
+    pub(super) fn set_unicast_if(socket: SOCKET, index: u32, ipv6: bool) -> io::Result<()> {
+        let value = super::unicast_if_value(index, ipv6);
+        let (level, name) = if ipv6 {
+            (IPPROTO_IPV6, IPV6_UNICAST_IF)
+        } else {
+            (IPPROTO_IP, IP_UNICAST_IF)
+        };
+        // SAFETY: `socket` is live and `value` is a local DWORD of the size passed.
+        let rc = unsafe {
+            setsockopt(
+                socket,
+                level,
+                name,
+                (&value as *const u32).cast(),
+                std::mem::size_of::<u32>() as i32,
+            )
+        };
+        if rc == SOCKET_ERROR {
+            return Err(last_wsa());
+        }
+        Ok(())
+    }
+
+    /// The index of the interface whose alias (the name `Get-NetAdapter`
+    /// shows, which Go's `net.InterfaceByName` matches) is `alias`.
+    pub(super) fn interface_index(alias: &str) -> io::Result<u32> {
+        let wide: Vec<u16> = alias.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut luid = NET_LUID_LH { Value: 0 };
+        // SAFETY: `wide` is NUL-terminated and outlives the call; `luid` is writable.
+        let rc = unsafe { ConvertInterfaceAliasToLuid(wide.as_ptr(), &mut luid) };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        let mut index = 0u32;
+        // SAFETY: `luid` was filled above and `index` is writable.
+        let rc = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        Ok(index)
     }
 }
 
@@ -1064,6 +1208,18 @@ mod tests {
         assert_eq!(go_atoi("99999999999999999999"), i64::MAX);
         assert_eq!(go_atoi("-99999999999999999999"), i64::MIN);
         assert_eq!(go_atoi("-9223372036854775808"), i64::MIN);
+    }
+
+    #[test]
+    fn ip_unicast_if_takes_the_index_in_network_order() {
+        // The bytes as the stack reads the DWORD from memory.
+        assert_eq!(unicast_if_value(5, false).to_ne_bytes(), [0, 0, 0, 5]);
+        assert_eq!(
+            unicast_if_value(0x0102_0304, false).to_ne_bytes(),
+            [1, 2, 3, 4]
+        );
+        assert_eq!(unicast_if_value(5, true), 5);
+        assert_eq!(unicast_if_value(0x0102_0304, true), 0x0102_0304);
     }
 
     #[test]

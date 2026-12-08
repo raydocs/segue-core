@@ -2161,11 +2161,13 @@ dependencies = [
  "segue-session",
  "segue-transport",
  "segue-tun",
+ "segue-wintun",
  "serde",
  "serde_json",
  "sha2",
  "smoltcp",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2293,6 +2295,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "webpki-roots",
+ "windows-sys 0.61.2",
  "x25519-dalek",
  "x509-parser",
  "zeroize",
@@ -2327,6 +2330,16 @@ dependencies = [
  "tokio",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "segue-wintun"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "segue-tun",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
