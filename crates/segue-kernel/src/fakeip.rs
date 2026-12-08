@@ -678,7 +678,17 @@ impl Writer {
         }
         write_atomic(&self.path, &bytes)?;
         let j = self.journal.as_mut().expect("opened above");
+        #[cfg(unix)]
         j.file.set_len(0)?;
+        // An append handle on Windows lacks FILE_WRITE_DATA, which
+        // SetEndOfFile needs; truncate through a second handle. The append
+        // handle keeps writing at the new end of file.
+        #[cfg(not(unix))]
+        {
+            let t = private_opts().write(true).open(journal_path(&self.path))?;
+            t.set_len(0)?;
+            t.sync_all()?;
+        }
         j.file.sync_all()?;
         j.bytes = 0;
         Ok(())
