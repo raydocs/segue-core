@@ -2,6 +2,11 @@
 yanked = "deny"
 unmaintained = "workspace"
 maximum-db-staleness = "P14D"
+ignore = [
+    # Nightly-only AVX-512 backend; stable build and x-only use are unaffected.
+    # See .cargo/audit.toml.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is nightly-only in 4.1.3; x25519 x-only multiplication is unaffected" },
+]
 
 [licenses]
 confidence-threshold = 0.93
