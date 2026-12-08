@@ -68,6 +68,9 @@ Restrict its compilation to those platforms so `-D warnings` does not fail an
 Privileged kernel-TUN integration tests also require the `tun` feature. Gate
 that module accordingly so Linux can compile the production `ring,device`
 feature set, retaining all device, memory and protocol library tests.
+The Windows branch of `is_fatal_tun_error` names `wintun_bindings`, which is
+an optional dependency of the `tun` feature; that check is gated on the same
+feature so `ring,device` compiles for `x86_64-pc-windows-msvc`.
 
 ## Receive backpressure patch
 
