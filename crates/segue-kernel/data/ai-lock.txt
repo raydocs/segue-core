@@ -19,6 +19,14 @@ suffix claude.com
 # not a shared CDN name.
 suffix claudeusercontent.com
 suffix claudemcpcontent.com
+# Carried over from Tono's AI list (SelectiveFailOpen.suffixes) when Tono merged
+# into Segue: other Anthropic product and short-link names.
+suffix anthropic.ai
+suffix claude.app
+suffix claude.site
+suffix clau.de
+suffix claudestudio.com
+suffix claudemcpclient.com
 
 # OpenAI production. Codex (openai/codex @ b8f6787e, 2026-11-17) calls
 # chatgpt.com/backend-api/codex, api.openai.com, and auth.openai.com, and posts
@@ -55,6 +63,19 @@ suffix x.ai
 suffix grok.com
 suffix grokusercontent.com
 suffix grokipedia.com
+# Grok inside X, a single product host on the shared x.com (from Tono's list).
+suffix grok.x.com
+
+# Perplexity (from Tono's list).
+suffix perplexity.ai
+suffix perplexity.com
+suffix pplx.ai
+
+# Alibaba Cloud Model Studio / DashScope model APIs, product hosts only; the
+# shared aliyuncs.com is not listed (from Tono's list).
+suffix dashscope-intl.aliyuncs.com
+suffix dashscope-us.aliyuncs.com
+suffix maas.aliyuncs.com
 
 # GitHub Copilot IDE allowlist, vendor-specific hosts only. github.com,
 # api.github.com, collector.github.com, default.exp-tas.com, and the Azure
