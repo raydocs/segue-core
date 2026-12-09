@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, "feat/**", "quick/**"]
     tags: ["v*"]
   workflow_dispatch:
   schedule:
@@ -1262,9 +1262,15 @@ jobs:
       # it alone. Pull requests build without LTO and with 16 codegen units:
       # they check that everything compiles, links and passes the Swift tests.
       # Pushes to main and tags build with the shipping release profile.
+      # Release `strip = "symbols"` also strips host proc-macro dylibs and
+      # rustc then reports E0463 "can't find crate for `zeroize_derive`".
+      # Tag pushes keep the shipping strip. Every other run (pull requests
+      # and branch pushes, including feat/** and quick/**) turns it off for
+      # host code only.
       - name: Use the runner's persistent build cache
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
         run: |
           cache="${SEGUE_CI_CACHE:-$RUNNER_TEMP/segue-ci-cache}"
           flavour=release
@@ -1273,11 +1279,10 @@ jobs:
             {
               echo "CARGO_PROFILE_RELEASE_LTO=false"
               echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16"
-              # Without LTO the release profile's strip = "symbols" also
-              # strips proc-macro dylibs, and rustc then reports E0463
-              # "can't find crate for `zeroize_derive`". Host code only.
-              echo "CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none"
             } >> "$GITHUB_ENV"
+          fi
+          if [[ "$EVENT_NAME" != "push" || "$REF" != refs/tags/* ]]; then
+            echo "CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none" >> "$GITHUB_ENV"
           fi
           mkdir -p "$cache"
           # Keep the external disk from filling up: past 150 GiB, start over.

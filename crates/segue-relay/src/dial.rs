@@ -315,6 +315,24 @@ impl Dialer {
         ))
     }
 
+    fn home_candidates(&self, r: &Resolved, ai: &crate::policy::AiCheck) -> Vec<SocketAddr> {
+        let ai_name = r.name.as_deref().is_some_and(|n| ai.is_ai_domain(n));
+        let mut out = Vec::with_capacity(MAX_CONNECT_ADDRS);
+        for &ip in &r.ips {
+            if out.len() >= MAX_CONNECT_ADDRS {
+                break;
+            }
+            let c = crate::cidr::canon(ip);
+            if c.is_ipv4() && self.guard.allows(c) && (ai_name || ai.is_ai_ip(c)) {
+                let sa = SocketAddr::new(c, r.port);
+                if !out.contains(&sa) {
+                    out.push(sa);
+                }
+            }
+        }
+        out
+    }
+
     fn tcp_attempt(&self, addr: SocketAddr) -> BoxFuture<Result<TcpStream, u8>> {
         let timeout = self.connect_timeout;
         let custom = self.tcp_connector.clone();
@@ -453,36 +471,68 @@ impl Dialer {
         }
         match route {
             Route::Overseas(_) => unreachable!("overseas attempts return above"),
-            Route::Home(a) => match self
-                .home
-                .dial(r.grant.device, a, self.connect_timeout)
-                .await
-            {
-                Ok((s, line, lease)) => {
-                    Metrics::inc(&self.metrics.connects_home);
-                    Ok(Box::new(Site {
-                        inner: s,
-                        _slot: slot,
-                        home: Some((self.metrics.clone(), line)),
-                        _lease: Some(lease),
-                        bytes: AtomicU64::new(0),
-                    }))
+            Route::Home(first) => {
+                let mut tried: Vec<SocketAddr> = Vec::new();
+                let mut next_addr = Some(first);
+                loop {
+                    let Some(a) = next_addr else {
+                        Metrics::inc(&self.metrics.connect_failures);
+                        return Err(self.deny(code::CONNECT_REFUSED));
+                    };
+                    tried.push(a);
+                    match self
+                        .home
+                        .dial(r.grant.home_unit(), a, self.connect_timeout)
+                        .await
+                    {
+                        Ok((s, line, lease)) => {
+                            Metrics::inc(&self.metrics.connects_home);
+                            return Ok(Box::new(Site {
+                                inner: s,
+                                _slot: slot,
+                                home: Some((self.metrics.clone(), line)),
+                                _lease: Some(lease),
+                                bytes: AtomicU64::new(0),
+                            }));
+                        }
+                        Err(HomeError::TargetRefused | HomeError::TargetUnreachable) => {
+                            // A dead or refusing address is this target, not the
+                            // residential line. Try the next IPv4; line-down and
+                            // capacity stop the loop below.
+                            if tried.len() >= MAX_CONNECT_ADDRS {
+                                Metrics::inc(&self.metrics.connect_failures);
+                                return Err(self.deny(code::CONNECT_REFUSED));
+                            }
+                            let next_route = self
+                                .classify(&r.grant, &resolved, r.exit_class, false)
+                                .map_err(|c| self.deny(c))?;
+                            if !matches!(next_route, Route::Home(_)) {
+                                Metrics::inc(&self.metrics.connect_failures);
+                                return Err(self.deny(code::CONNECT_REFUSED));
+                            }
+                            let Some(ai) = self.ai.check((self.clock)()) else {
+                                Metrics::inc(&self.metrics.policy_unavailable);
+                                return Err(self.deny(code::TARGET_DENIED));
+                            };
+                            next_addr = self
+                                .home_candidates(&resolved, &ai)
+                                .into_iter()
+                                .find(|cand| !tried.contains(cand));
+                        }
+                        Err(e) => {
+                            Metrics::inc(&self.metrics.home_unavailable);
+                            crate::log!(
+                                "warn",
+                                "home unavailable",
+                                "account" = r.grant.home_unit(),
+                                "device" = r.grant.device,
+                                "reason" = format!("{e:?}")
+                            );
+                            return Err(self.deny(code::HOME_UNAVAILABLE));
+                        }
+                    }
                 }
-                Err(HomeError::TargetRefused) => {
-                    Metrics::inc(&self.metrics.connect_failures);
-                    Err(self.deny(code::CONNECT_REFUSED))
-                }
-                Err(e) => {
-                    Metrics::inc(&self.metrics.home_unavailable);
-                    crate::log!(
-                        "warn",
-                        "home unavailable",
-                        "device" = r.grant.device,
-                        "reason" = format!("{e:?}")
-                    );
-                    Err(self.deny(code::HOME_UNAVAILABLE))
-                }
-            },
+            }
         }
     }
 }

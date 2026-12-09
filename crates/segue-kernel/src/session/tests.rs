@@ -3256,3 +3256,139 @@ async fn dial_with_first_data_caps_at_max_and_preserves_order() {
         .unwrap();
     assert_eq!(echoed, payload);
 }
+
+#[test]
+fn adaptive_timing_scales_high_rtt_and_preserves_fiber_floors() {
+    let base = segue_session::Timing::default();
+
+    let unknown = super::adaptive_timing(&base, None);
+    assert_eq!(unknown.t_stall, base.t_stall);
+    assert_eq!(unknown.t_stall_ai, base.t_stall_ai);
+    assert_eq!(unknown.t_attach, base.t_attach);
+
+    let fiber = super::adaptive_timing(&base, Some(Duration::from_millis(50)));
+    assert_eq!(fiber.t_stall, Duration::from_secs(1));
+    assert_eq!(fiber.t_stall_ai, Duration::from_secs(5));
+    assert_eq!(fiber.t_attach, Duration::from_secs(2));
+
+    let inflight_wifi = super::adaptive_timing(&base, Some(Duration::from_millis(600)));
+    assert_eq!(inflight_wifi.t_stall, Duration::from_millis(2400));
+    assert_eq!(inflight_wifi.t_stall_ai, Duration::from_secs(5));
+    assert_eq!(inflight_wifi.t_attach, Duration::from_millis(3000));
+
+    let extreme = super::adaptive_timing(&base, Some(Duration::from_secs(3)));
+    assert_eq!(extreme.t_stall, Duration::from_secs(6));
+    assert_eq!(extreme.t_stall_ai, Duration::from_secs(10));
+    assert_eq!(extreme.t_attach, Duration::from_secs(8));
+}
+
+#[tokio::test]
+async fn warm_pool_recycles_loser_hits_on_next_open_and_clears_on_disconnect() {
+    let mut l = lab_with(Box::new(AllowAll));
+    l.d =
+        l.d.with_standby_ai(false)
+            .with_warm_pool(super::WARM_POOL_CAP, super::WARM_POOL_TTL);
+
+    // Cold open with a slow first dial (350ms > 250ms default race delay):
+    // attempt 2 finishes first and wins, while attempt 1 finishes as loser and
+    // is parked into the warm pool (plus bounded replenish).
+    *l.la_hang_next.lock().unwrap() = Some(Duration::from_millis(350));
+    let mut s1 = l.d.dial(Some("overseas"), &site(), 443).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut s1, b"hi")
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::shutdown(&mut s1).await.unwrap();
+    let mut buf = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut s1, &mut buf)
+        .await
+        .unwrap();
+    assert_eq!(&buf, b"hi");
+
+    // Wait briefly for the loser/replenish carrier to park into the warm pool.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if l.d.warm_pool_stats().unwrap().parked >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "warm pool did not park"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Second open pops straight from warm pool even if engine hangs? Verify hit counter.
+    let mut s2 = l.d.dial(Some("overseas"), &site(), 443).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut s2, b"ok")
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::shutdown(&mut s2).await.unwrap();
+    let mut buf2 = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut s2, &mut buf2)
+        .await
+        .unwrap();
+    assert_eq!(&buf2, b"ok");
+    let stats = l.d.warm_pool_stats().unwrap();
+    assert!(stats.hits >= 1, "expected warm pool hit: {stats:?}");
+
+    // Disconnect drains the pool cleanly so nothing stale survives.
+    l.d.disconnect();
+    let pool = l.d.warm_pool.as_ref().unwrap();
+    assert!(pool.pop(0, Instant::now()).is_none());
+}
+
+#[tokio::test]
+async fn warm_pool_dead_carrier_falls_back_to_a_fresh_dial() {
+    let mut l = lab_with(Box::new(AllowAll));
+    l.d =
+        l.d.with_standby_ai(false)
+            .with_warm_pool(super::WARM_POOL_CAP, super::WARM_POOL_TTL);
+    let pool = l.d.warm_pool.as_ref().unwrap().clone();
+    let (dead, peer) = tokio::io::duplex(32);
+    drop(peer);
+    assert!(pool.put(0, Box::new(dead), Instant::now()));
+    let mut s = l.d.dial(Some("overseas"), &site(), 443).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut s, b"hi")
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::shutdown(&mut s).await.unwrap();
+    let mut buf = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf)
+        .await
+        .unwrap();
+    assert_eq!(&buf, b"hi");
+    let stats = pool.stats();
+    // The closed carrier is discarded (expired). A later control dial may hit
+    // a carrier the replenish parked after that miss.
+    assert!(stats.expired >= 1, "{stats:?}");
+    assert!(stats.misses >= 1, "{stats:?}");
+}
+
+#[tokio::test]
+async fn warm_pool_set_exit_rejects_a_stale_replenish() {
+    let mut l = lab_with(Box::new(AllowAll));
+    l.d =
+        l.d.with_standby_ai(false)
+            .with_warm_pool(super::WARM_POOL_CAP, super::WARM_POOL_TTL);
+    let pool = l.d.warm_pool.as_ref().unwrap().clone();
+    let gen = pool.generation(0);
+    l.d.set_exit("ny").unwrap();
+    let (late, _keep) = tokio::io::duplex(32);
+    assert!(!pool.put_for(0, Box::new(late), Instant::now(), gen));
+    assert!(pool.pop(0, Instant::now()).is_none());
+}
+
+#[test]
+fn warm_pool_ttl_stays_inside_relay_first_frame_window() {
+    let first_frame_timeout = segue_relay::config::Limits::default().first_frame_timeout;
+    let ttl = crate::session::WARM_POOL_TTL;
+    assert!(
+        ttl >= Duration::from_secs(7),
+        "WARM_POOL_TTL ({ttl:?}) is too short to cover back-to-back dials; \
+         relay first_frame_timeout is {first_frame_timeout:?}"
+    );
+    assert!(
+        ttl + Duration::from_secs(3) <= first_frame_timeout,
+        "WARM_POOL_TTL ({ttl:?}) + 3s margin must stay <= relay first_frame_timeout ({first_frame_timeout:?})"
+    );
+}

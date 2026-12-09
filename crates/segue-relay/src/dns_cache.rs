@@ -1,7 +1,7 @@
 //! Bounded in-memory DNS cache with stale-while-revalidate (SWR),
 //! singleflight deduplication, and RFC 8305 address-family interleaving.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -85,6 +85,10 @@ type InFlightTx = watch::Sender<Option<Result<Vec<IpAddr>, String>>>;
 #[derive(Default)]
 struct CacheState {
     entries: HashMap<String, Entry>,
+    /// `last_used` sequence -> host, mirrored from [`Entry::last_used`] so the
+    /// least-recently-used entry is always `lru_index.first_key_value()` in
+    /// O(log N) without scanning `entries`.
+    lru_index: BTreeMap<u64, String>,
     in_flight: HashMap<String, InFlightRx>,
     lru_seq: u64,
 }
@@ -95,43 +99,53 @@ impl CacheState {
         self.lru_seq
     }
 
-    fn insert(
-        &mut self,
-        host: String,
-        ips: Vec<IpAddr>,
-        fetched_at: u64,
-        stale_limit_secs: u64,
-        cap: usize,
-    ) {
+    /// Bump `host`'s position in the LRU index to a fresh sequence number.
+    fn touch(&mut self, host: &str) {
+        let seq = self.next_seq();
+        if let Some(entry) = self.entries.get_mut(host) {
+            self.lru_index.remove(&entry.last_used);
+            entry.last_used = seq;
+            self.lru_index.insert(seq, host.to_string());
+        }
+    }
+
+    /// Remove `host` from both maps, keeping the LRU index consistent.
+    fn remove(&mut self, host: &str) {
+        if let Some(entry) = self.entries.remove(host) {
+            self.lru_index.remove(&entry.last_used);
+        }
+    }
+
+    fn insert(&mut self, host: String, ips: Vec<IpAddr>, fetched_at: u64, cap: usize) {
         if cap == 0 {
             return;
         }
-        let seq = self.next_seq();
-        if !self.entries.contains_key(&host) && self.entries.len() >= cap {
-            self.entries
-                .retain(|_, e| fetched_at.saturating_sub(e.fetched_at) < stale_limit_secs);
+        // Overwriting an existing host never grows the map, so only make room
+        // for genuinely new keys. Expired entries naturally sink to the LRU
+        // end because they are no longer refreshed, so evicting the least
+        // recently used key also reclaims stale memory in O(log N).
+        if !self.entries.contains_key(&host) {
             while self.entries.len() >= cap {
-                let oldest = self
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, e)| e.last_used)
-                    .map(|(k, _)| k.clone());
-                match oldest {
-                    Some(k) => {
-                        self.entries.remove(&k);
-                    }
-                    None => break,
-                }
+                let Some((&seq, oldest)) = self.lru_index.first_key_value() else {
+                    break;
+                };
+                let oldest = oldest.clone();
+                self.remove(&oldest);
+                debug_assert!(!self.lru_index.contains_key(&seq));
             }
         }
-        self.entries.insert(
-            host,
+        let seq = self.next_seq();
+        if let Some(old) = self.entries.insert(
+            host.clone(),
             Entry {
                 ips,
                 fetched_at,
                 last_used: seq,
             },
-        );
+        ) {
+            self.lru_index.remove(&old.last_used);
+        }
+        self.lru_index.insert(seq, host);
     }
 }
 
@@ -211,7 +225,7 @@ impl DnsCache {
         ttl.saturating_add(swr)
     }
 
-    fn spawn_lookup(&self, host: String, tx: InFlightTx, stale_limit_secs: u64) {
+    fn spawn_lookup(&self, host: String, tx: InFlightTx) {
         let inner = self.inner.clone();
         let clock = self.clock.clone();
         let state = self.state.clone();
@@ -232,7 +246,7 @@ impl DnsCache {
                         let mut st = state.lock().unwrap();
                         st.in_flight.remove(&host);
                         guard.disarm();
-                        st.insert(host, ordered.clone(), now, stale_limit_secs, max_entries);
+                        st.insert(host, ordered.clone(), now, max_entries);
                     }
                     Ok(ordered)
                 }
@@ -276,36 +290,39 @@ impl DnsCache {
 
         let (mut rx, spawn_tx) = {
             let mut st = self.state.lock().unwrap();
-            let seq = st.next_seq();
-            if let Some(entry) = st.entries.get_mut(&host) {
+            let mut hit: Option<(Vec<IpAddr>, bool)> = None;
+            if let Some(entry) = st.entries.get(&host) {
                 let age = now.saturating_sub(entry.fetched_at);
                 if age < ttl_secs {
-                    entry.last_used = seq;
-                    let ips = entry.ips.clone();
+                    hit = Some((entry.ips.clone(), false));
+                } else if age < stale_limit_secs {
+                    hit = Some((entry.ips.clone(), true));
+                }
+            }
+            if let Some((ips, stale)) = hit {
+                // Refresh the entry's position in the LRU index on every hit.
+                st.touch(&host);
+                if !stale {
                     if let Some(m) = &self.metrics {
                         Metrics::inc(&m.dns_cache_hits);
                     }
                     return Ok(ips);
                 }
-                if age < stale_limit_secs {
-                    entry.last_used = seq;
-                    let ips = entry.ips.clone();
-                    if let Some(m) = &self.metrics {
-                        Metrics::inc(&m.dns_cache_stale_hits);
-                    }
-                    let stale_spawn = if !st.in_flight.contains_key(&host) {
-                        let (tx, rx) = watch::channel(None);
-                        st.in_flight.insert(host.clone(), rx);
-                        Some((host, tx))
-                    } else {
-                        None
-                    };
-                    drop(st);
-                    if let Some((h, tx)) = stale_spawn {
-                        self.spawn_lookup(h, tx, stale_limit_secs);
-                    }
-                    return Ok(ips);
+                if let Some(m) = &self.metrics {
+                    Metrics::inc(&m.dns_cache_stale_hits);
                 }
+                let stale_spawn = if !st.in_flight.contains_key(&host) {
+                    let (tx, rx) = watch::channel(None);
+                    st.in_flight.insert(host.clone(), rx);
+                    Some((host, tx))
+                } else {
+                    None
+                };
+                drop(st);
+                if let Some((h, tx)) = stale_spawn {
+                    self.spawn_lookup(h, tx);
+                }
+                return Ok(ips);
             }
             if let Some(m) = &self.metrics {
                 Metrics::inc(&m.dns_cache_misses);
@@ -320,7 +337,7 @@ impl DnsCache {
         };
 
         if let Some(tx) = spawn_tx {
-            self.spawn_lookup(host, tx, stale_limit_secs);
+            self.spawn_lookup(host, tx);
         }
 
         loop {
@@ -573,5 +590,70 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), before_evict + 1);
         assert_eq!(res("a.test".into()).await.unwrap(), vec![ip("1.1.1.1")]);
         assert_eq!(calls.load(Ordering::SeqCst), before_evict + 2);
+    }
+
+    fn state_has_consistent_index(st: &CacheState) -> bool {
+        let indexed: Vec<&String> = st.lru_index.values().collect();
+        indexed.len() == st.entries.len()
+            && indexed.iter().all(|h| st.entries.contains_key(*h))
+            && st
+                .entries
+                .iter()
+                .all(|(h, e)| st.lru_index.get(&e.last_used) == Some(h))
+    }
+
+    #[test]
+    fn cache_state_enforces_capacity_and_evicts_lru_in_order() {
+        let mut st = CacheState::default();
+        let cap = 3;
+        for host in ["a.test", "b.test", "c.test"] {
+            st.insert(host.to_string(), vec![ip("1.1.1.1")], 100, cap);
+        }
+        assert_eq!(st.entries.len(), 3);
+        assert!(state_has_consistent_index(&st));
+
+        // Touch a.test so b.test becomes the least recently used.
+        st.touch("a.test");
+        assert!(state_has_consistent_index(&st));
+        st.insert("d.test".into(), vec![ip("2.2.2.2")], 100, cap);
+        assert_eq!(st.entries.len(), 3);
+        assert!(
+            !st.entries.contains_key("b.test"),
+            "b.test should be evicted"
+        );
+        assert!(st.entries.contains_key("a.test"));
+        assert!(st.entries.contains_key("c.test"));
+        assert!(st.entries.contains_key("d.test"));
+        assert!(state_has_consistent_index(&st));
+    }
+
+    #[test]
+    fn cache_state_overwrite_does_not_grow_or_leak_index_entries() {
+        let mut st = CacheState::default();
+        let cap = 2;
+        st.insert("a.test".into(), vec![ip("1.1.1.1")], 10, cap);
+        st.insert("b.test".into(), vec![ip("1.0.0.1")], 10, cap);
+        // Overwriting at capacity must not trigger eviction.
+        st.insert("a.test".into(), vec![ip("1.1.1.2")], 20, cap);
+        assert_eq!(st.entries.len(), 2);
+        assert!(state_has_consistent_index(&st));
+        assert_eq!(st.entries["a.test"].ips, vec![ip("1.1.1.2")]);
+
+        // Overwriting refreshes LRU order: b.test is now oldest.
+        st.insert("c.test".into(), vec![ip("8.8.8.8")], 20, cap);
+        assert!(!st.entries.contains_key("b.test"));
+        assert!(st.entries.contains_key("a.test"));
+        assert!(state_has_consistent_index(&st));
+    }
+
+    #[test]
+    fn cache_state_remove_clears_lru_index() {
+        let mut st = CacheState::default();
+        st.insert("a.test".into(), vec![ip("1.1.1.1")], 10, 4);
+        let seq = st.entries["a.test"].last_used;
+        st.remove("a.test");
+        assert!(st.entries.is_empty());
+        assert!(st.lru_index.is_empty());
+        assert!(!st.lru_index.contains_key(&seq));
     }
 }

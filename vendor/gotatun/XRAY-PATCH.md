@@ -9,7 +9,8 @@ The exact source is modified by
 `tools/wireguard-adapter-prototype/patches/gotatun-mobile-memory.patch`, then
 `tools/wireguard-adapter-prototype/patches/gotatun-psk-hygiene.patch`, then
 `tools/wireguard-adapter-prototype/patches/gotatun-mobile-build.patch`, then
-`tools/wireguard-adapter-prototype/patches/gotatun-mobile-progress.patch`.
+`tools/wireguard-adapter-prototype/patches/gotatun-mobile-progress.patch`, then
+`tools/wireguard-adapter-prototype/patches/gotatun-x25519-dalek-3.patch`.
 It adds opt-in bounded device resources; see that directory's README for the
 changed files and scope. The second patch replaces owned PSK arrays with a
 redacted `PresharedKey(Box<Zeroizing<[u8; 32]>>)` through peer, update and Noise
@@ -23,6 +24,10 @@ those targets. It also gates privileged kernel-TUN integration tests on the
 `tun` feature they require, so the `ring,device` library tests compile on Linux
 without kernel-TUN support. The device, memory and protocol tests remain enabled.
 No socket or packet behavior changes.
+The x25519-dalek patch bumps the workspace crate to 3.0.0 (curve25519-dalek
+5.1.0), enables the `getrandom` feature on the library dependency, replaces
+`StaticSecret`/`ReusableSecret` `random_from_rng(OsRng)` calls with `random()`,
+and updates `Cargo.lock` so `cargo --locked` accepts the tree.
 The progress patch releases the peer/device locks after authenticated source
 validation and before waiting for inner IP receive capacity. This prevents a
 stalled receiver from blocking outgoing encryption for the same peer. Its
@@ -31,7 +36,7 @@ bounded-queue regression test also runs in the upstream adapter gate.
 README and license notices, expands workspace manifest fields/dependencies and
 removes benchmark declarations. It does not copy upstream's privileged TUN runner.
 
-`scripts/check-wireguard-runtime.sh` verifies the archive, applies all four patches with
+`scripts/check-wireguard-runtime.sh` verifies the archive, applies all five patches with
 zero fuzz, regenerates this crate and compares every file except this note. It
 then runs engine tests, the IP adapter probe and TCP/UDP/core interoperability
 against a freshly built, verified Xray-core v26.7.28 checkout. The

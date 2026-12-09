@@ -195,6 +195,28 @@ impl Relay {
             cfg.home_auto_failover,
             metrics.clone(),
         )?);
+        if let Some(path) = &cfg.home_assignments_file {
+            if path.exists() {
+                match HomePool::load_assignments_file(path) {
+                    Ok(pins) => {
+                        let applied = home.apply_assignments(&pins);
+                        crate::log!(
+                            "info",
+                            "loaded synced home assignments",
+                            "entries" = pins.len(),
+                            "applied" = applied
+                        );
+                    }
+                    Err(e) => {
+                        crate::log!(
+                            "error",
+                            "synced home assignments unreadable; continuing with configured assignments",
+                            "error" = e
+                        );
+                    }
+                }
+            }
+        }
         let resolver = match resolver {
             Some(r) => r,
             None => {
@@ -423,6 +445,65 @@ pub async fn serve_with_dgram(
                     }
                 })
             };
+            let _syncer = relay.cfg.cloud_sync.clone().map(|sync_cfg| {
+                let relay = relay.clone();
+                let ctrl = ctrl.clone();
+                own(async move {
+                    let mut tick = tokio::time::interval(sync_cfg.interval);
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        tick.tick().await;
+                        match crate::sync::sync_once(
+                            &sync_cfg,
+                            relay.cfg.revocation_file.as_deref(),
+                            &relay.cfg.policy_bundle,
+                            &relay.cfg.policy_keys,
+                            relay.cfg.home_assignments_file.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(outcome) => {
+                                if outcome.revocation_written {
+                                    crate::log!(
+                                        "info",
+                                        "cloud sync updated revocations",
+                                        "seq" = outcome.seq
+                                    );
+                                }
+                                if outcome.policy_written {
+                                    crate::log!(
+                                        "info",
+                                        "cloud sync updated policy bundle",
+                                        "version" = outcome.policy_version
+                                    );
+                                }
+                                let applied_home = outcome
+                                    .home_assignments
+                                    .as_deref()
+                                    .map_or(0, |pins| relay.home.apply_assignments(pins));
+                                if outcome.home_assignments_written || applied_home > 0 {
+                                    crate::log!(
+                                        "info",
+                                        "cloud sync updated home assignments",
+                                        "entries" =
+                                            outcome.home_assignments.as_ref().map_or(0, Vec::len),
+                                        "applied" = applied_home
+                                    );
+                                }
+                                if outcome.revocation_written {
+                                    relay.reload_revocations(&ctrl).await;
+                                }
+                                if outcome.policy_written {
+                                    relay.reload_policy();
+                                }
+                            }
+                            Err(e) => {
+                                crate::log!("error", "cloud sync failed", "error" = e);
+                            }
+                        }
+                    }
+                })
+            });
             let mut rev = tokio::time::interval(REVOCATION_POLL);
             loop {
                 rev.tick().await;

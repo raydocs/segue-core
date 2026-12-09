@@ -62,7 +62,7 @@ J
 "$BIN/segue-relay" run "$OUT/relay.json" > "$OUT/relay.log" 2>&1 & PIDS+=($!)
 
 # Node: official Xray Reality server; its freedom outbound reaches the relay.
-sed "s/\"port\": 8443/\"port\": $XP/" ${SERVER_JSON:-/Users/rw/work/tono-next/lab/m05-loopback/server.json} > "$OUT/xray-server.json"
+sed "s/\"port\": 8443/\"port\": $XP/" "${SERVER_JSON:-${SEGUE_E2E_SERVER_CONFIG:-./server.json}}" > "$OUT/xray-server.json"
 start_xray() { "$XRAY" run -c "$OUT/xray-server.json" >> "$OUT/xray.log" 2>&1 & XPID=$!; waitport $XP; }
 start_xray
 

@@ -1,17 +1,19 @@
-//! Home (Decodo ISP SOCKS5) line pool (KERNEL_SPEC §5.6, §5.7, D2).
+//! Home (residential ISP SOCKS5) line pool (KERNEL_SPEC §5.6, §5.7, D2).
 //!
 //! First phase: detect, attribute, alert; no automatic failover
-//! (`home_auto_failover` defaults to off). A device's AI traffic uses its
-//! primary line only; when that line is DOWN the device's AI connections are
+//! (`home_auto_failover` defaults to off). An account's AI traffic uses its
+//! primary line only; when that line is DOWN the account's AI connections are
 //! refused (`home_unavailable`), never sent direct and never moved to
 //! another line unless failover is switched on.
 //!
-//! Capacity counts billing units, approximated here by devices: at most
-//! `line_units` (5) primaries per line; with failover on, a temporary
-//! assignment may use seats up to `line_units_failover` (7).
+//! Capacity counts billing/isolation units (`Grant::home_unit()`, keyed by
+//! `account_id` when non-zero, else `device_id`): at most `line_units` (10 by
+//! default) primaries per line; with failover on, a temporary assignment may
+//! use seats up to `line_units_failover` (14 by default).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -67,9 +69,12 @@ pub enum HomeError {
     /// Assigned line is DOWN (and failover is off or found no seat), or
     /// the gateway failed.
     LineDown,
-    /// The gateway works but the target refused / was unreachable (SOCKS
-    /// reply code): not a Home outage.
+    /// The gateway works but the target refused (SOCKS reply code).
     TargetRefused,
+    /// The gateway handshake succeeded, then CONNECT to this address timed
+    /// out or failed with I/O. Not a Home outage: try the next address and
+    /// do not charge the line-down counter.
+    TargetUnreachable,
 }
 
 const MAX_DEVICES: usize = 1 << 20;
@@ -144,6 +149,99 @@ impl HomePool {
             .map_or(0, |i| seats(&g, i))
     }
 
+    /// Validates a single account -> line assignment entry.
+    pub fn validate_assignment_entry(raw_account: &str, line_id: &str) -> Result<u64, String> {
+        let account: u64 = raw_account
+            .parse()
+            .ok()
+            .filter(|&id| id > 0)
+            .ok_or_else(|| format!("home_assignments: invalid account id {raw_account:?}"))?;
+        if line_id.is_empty()
+            || line_id.len() > 64
+            || !line_id.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(format!("home_assignments: invalid line id {line_id:?}"));
+        }
+        Ok(account)
+    }
+
+    /// Parses a JSON object `{ "<account_id>": "<line_id>", ... }` sorted by account ID.
+    pub fn parse_assignments_json(text: &str) -> Result<Vec<(u64, String)>, String> {
+        let map: BTreeMap<String, String> =
+            serde_json::from_str(text).map_err(|e| format!("home_assignments json: {e}"))?;
+        let mut parsed = Vec::with_capacity(map.len());
+        for (raw_account, line_id) in map {
+            let account = Self::validate_assignment_entry(&raw_account, &line_id)?;
+            parsed.push((account, line_id));
+        }
+        parsed.sort_by_key(|(account, _)| *account);
+        Ok(parsed)
+    }
+
+    /// Loads and validates `{ "<account_id>": "<line_id>", ... }` from disk.
+    pub fn load_assignments_file(path: &Path) -> Result<Vec<(u64, String)>, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("home_assignments read {}: {e}", path.display()))?;
+        Self::parse_assignments_json(&text)
+    }
+
+    /// Applies authoritative account -> line pins synced from the control plane.
+    /// Existing live connection leases remain counted until dropped.
+    pub fn apply_assignments(&self, pins: &[(u64, String)]) -> usize {
+        let mut g = self.inner.lock().unwrap();
+        let line_indices: HashMap<String, usize> = g
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (l.cfg.id.clone(), i))
+            .collect();
+        let mut changed = 0usize;
+        for (account, line_id) in pins {
+            let Some(&idx) = line_indices.get(line_id) else {
+                crate::log!(
+                    "warn",
+                    "unknown home line in synced assignments",
+                    "account" = *account,
+                    "line" = line_id
+                );
+                continue;
+            };
+            if let Some(cur) = g.devices.get(account) {
+                if cur.primary == idx {
+                    continue;
+                }
+            }
+            let preserved_current = if g.lines[idx].state == LineState::Down {
+                g.devices.get(account).and_then(|a| a.current).filter(|&c| {
+                    c != idx && c < g.lines.len() && g.lines[c].state == LineState::Active
+                })
+            } else {
+                None
+            };
+            g.devices.insert(
+                *account,
+                Assign {
+                    primary: idx,
+                    current: preserved_current,
+                },
+            );
+            changed += 1;
+        }
+        for i in 0..g.lines.len() {
+            let count = primaries(&g, i);
+            if count > self.limits.line_units {
+                crate::log!(
+                    "warn",
+                    "synced home assignments exceed local line_units",
+                    "line" = g.lines[i].cfg.id,
+                    "primaries" = count,
+                    "line_units" = self.limits.line_units
+                );
+            }
+        }
+        changed
+    }
+
     /// Line the device's AI traffic uses now (assigning a primary if it has
     /// none). Returns (index, config).
     pub fn line_for(&self, device: u64) -> Result<(usize, LineConfig), HomeError> {
@@ -187,7 +285,7 @@ impl HomePool {
                 crate::log!(
                     "info",
                     "home line assigned",
-                    "device" = device,
+                    "account" = device,
                     "line" = g.lines[i].cfg.id
                 );
                 i
@@ -228,7 +326,7 @@ impl HomePool {
         crate::log!(
             "warn",
             "home temporary failover",
-            "device" = device,
+            "account" = device,
             "from" = g.lines[primary].cfg.id,
             "to" = g.lines[t].cfg.id
         );
@@ -335,6 +433,11 @@ impl HomePool {
     }
 
     /// Full Home dial: gateway, auth, CONNECT to `target` (an IP).
+    ///
+    /// A failure before the SOCKS handshake completes is the line. A CONNECT
+    /// reply, timeout, or I/O error after that handshake is this target
+    /// address: the line stays up (`report` success, so the fail counter is
+    /// not charged) and the caller can try another address.
     pub async fn dial(
         &self,
         device: u64,
@@ -342,37 +445,64 @@ impl HomePool {
         timeout: Duration,
     ) -> Result<(TcpStream, String, Lease), HomeError> {
         let (i, line, lease) = self.acquire(device)?;
-        let r = async {
-            let (mut s, a) = self.open(i, &line, timeout).await?;
-            tokio::time::timeout(timeout, socks5::connect(&mut s, target))
-                .await
-                .map_err(|_| SocksError::Io(std::io::ErrorKind::TimedOut.into()))??;
-            Ok::<_, SocksError>((s, a))
-        }
-        .await;
-        match r {
-            Ok((s, a)) => {
-                self.report(i, true, Some(a));
-                Ok((s, line.id, lease))
-            }
+        let (mut stream, addr) = match self.open(i, &line, timeout).await {
+            Ok(opened) => opened,
             Err(e) => {
-                if e.is_line_fault() {
-                    self.report(i, false, None);
-                } else {
-                    // Target refused through a working gateway.
-                    self.report(i, true, None);
-                }
+                self.report(i, false, None);
                 crate::log!(
                     "warn",
                     "home dial failed",
                     "line" = line.id,
                     "error" = e.to_string()
                 );
-                Err(if e.is_line_fault() {
-                    HomeError::LineDown
-                } else {
-                    HomeError::TargetRefused
-                })
+                return Err(HomeError::LineDown);
+            }
+        };
+        match tokio::time::timeout(timeout, socks5::connect(&mut stream, target)).await {
+            Ok(Ok(())) => {
+                self.report(i, true, Some(addr));
+                Ok((stream, line.id, lease))
+            }
+            Ok(Err(e)) if e.is_line_fault() => {
+                self.report(i, false, None);
+                crate::log!(
+                    "warn",
+                    "home dial failed",
+                    "line" = line.id,
+                    "error" = e.to_string()
+                );
+                Err(HomeError::LineDown)
+            }
+            Ok(Err(SocksError::Reply(code))) => {
+                // Explicit refusal through a working gateway.
+                self.report(i, true, None);
+                crate::log!(
+                    "warn",
+                    "home target refused",
+                    "line" = line.id,
+                    "reply" = code
+                );
+                Err(HomeError::TargetRefused)
+            }
+            Ok(Err(e)) => {
+                self.report(i, true, None);
+                crate::log!(
+                    "warn",
+                    "home target unreachable",
+                    "line" = line.id,
+                    "error" = e.to_string()
+                );
+                Err(HomeError::TargetUnreachable)
+            }
+            Err(_) => {
+                self.report(i, true, None);
+                crate::log!(
+                    "warn",
+                    "home target unreachable",
+                    "line" = line.id,
+                    "error" = "connect timeout"
+                );
+                Err(HomeError::TargetUnreachable)
             }
         }
     }
@@ -530,6 +660,8 @@ mod tests {
 
     fn pool(failover: bool) -> HomePool {
         let limits = Limits {
+            line_units: 5,
+            line_units_failover: 7,
             line_fail_threshold: 1,
             ..Limits::default()
         };
@@ -605,6 +737,8 @@ mod tests {
     #[test]
     fn switch_back_keeps_seat_until_last_old_connection() {
         let limits = Limits {
+            line_units: 5,
+            line_units_failover: 7,
             line_fail_threshold: 1,
             ..Limits::default()
         };
@@ -692,14 +826,87 @@ mod tests {
 
     #[test]
     fn pinned_over_cap_rejected() {
+        let limits = Limits {
+            line_units: 5,
+            line_units_failover: 7,
+            ..Limits::default()
+        };
         let pins: Vec<(u64, String)> = (0..6).map(|d| (d, "a".to_string())).collect();
         assert!(HomePool::new(
             vec![line("a", "x")],
             &pins,
-            Limits::default(),
+            limits,
             false,
             Arc::new(Metrics::default())
         )
         .is_err());
+    }
+
+    #[test]
+    fn ten_per_line_default_and_failover_fourteen() {
+        let p = HomePool::new(
+            vec![line("a", "x"), line("b", "y")],
+            &[],
+            Limits {
+                line_fail_threshold: 1,
+                ..Limits::default()
+            },
+            true,
+            Arc::new(Metrics::default()),
+        )
+        .unwrap();
+        for acct in 1..=20u64 {
+            p.line_for(acct).unwrap();
+        }
+        assert_eq!((p.units("a"), p.units("b")), (10, 10));
+        assert_eq!(p.line_for(21).unwrap_err(), HomeError::NoCapacity);
+
+        let (ia, _) = p.line_for(1).unwrap();
+        p.report(ia, false, None);
+        let ib = 1 - ia;
+        assert_eq!(p.units(if ib == 0 { "a" } else { "b" }), 10);
+        let mut refused = 0;
+        for acct in 1..=20u64 {
+            if p.line_for(acct).is_err() {
+                refused += 1;
+            }
+        }
+        assert_eq!(refused, 6);
+        assert_eq!(p.units(if ib == 0 { "a" } else { "b" }), 14);
+    }
+
+    #[test]
+    fn apply_and_load_assignments_pins_and_moves_cleanly() {
+        let p = pool(false);
+        let (_idx, _cfg, lease_a) = p.acquire(77).unwrap();
+        let initial_line = p.line_for(77).unwrap().1.id;
+        let target_line = if initial_line == "a" { "b" } else { "a" };
+
+        let changed = p.apply_assignments(&[
+            (77, target_line.to_string()),
+            (88, "missing-line".to_string()),
+            (99, initial_line.clone()),
+        ]);
+        assert_eq!(changed, 2);
+        // Existing live lease keeps 1 unit on initial_line + new primary 99 = 2 units;
+        // 77 moved its primary to target_line = 1 unit.
+        assert_eq!(p.units(&initial_line), 2);
+        assert_eq!(p.units(target_line), 1);
+        assert_eq!(p.line_for(77).unwrap().1.id, target_line);
+        // Dropping the old lease releases the lingering slot cleanly.
+        drop(lease_a);
+        assert_eq!(p.units(&initial_line), 1);
+        // Idempotent reapply changes 0.
+        assert_eq!(
+            p.apply_assignments(&[(77, target_line.to_string()), (99, initial_line)]),
+            0
+        );
+
+        let tmp =
+            std::env::temp_dir().join(format!("segue-home-assign-{}.json", std::process::id()));
+        std::fs::write(&tmp, r#"{"99": "b", "10": "a"}"#).unwrap();
+        let loaded = HomePool::load_assignments_file(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(loaded, vec![(10, "a".to_string()), (99, "b".to_string())]);
     }
 }

@@ -73,6 +73,8 @@ use tokio::task::JoinHandle;
 mod choice;
 pub use choice::AutoChoice;
 mod race;
+mod warm;
+pub use warm::{WarmPoolStats, WARM_POOL_CAP, WARM_POOL_TTL};
 
 use crate::dial::{Datagrams, DialError, Dialer};
 
@@ -448,9 +450,11 @@ pub struct KernelDialer {
     pub(crate) race_second_won: Arc<AtomicU64>,
     /// A finished spare carrier from a lost race. `None` drops it: a dial
     /// still in flight is cancelled, and a stream the dial already produced
-    /// is dropped. A later change can install a sender to park that stream
-    /// as a warm carrier.
+    /// is dropped.
     spare: Option<mpsc::Sender<BoxCarrier>>,
+    /// Per-exit warm carrier pool for zero-outer-handshake streams and
+    /// race-loser recycling. `None` disables pre-warming.
+    warm_pool: Option<Arc<warm::WarmPool>>,
     /// AI sessions keep a standby carrier. Default on.
     standby_ai: bool,
     /// Standby dials started (one per dial, not per raced attempt).
@@ -480,6 +484,7 @@ struct MoveCounters {
     io: AtomicU64,
     reject: AtomicU64,
     attach: AtomicU64,
+    slow_path: AtomicU64,
     swaps: AtomicU64,
     promotions: AtomicU64,
     resumes: AtomicU64,
@@ -504,6 +509,7 @@ fn apply_move_delta(c: &MoveCounters, snap: &MoveStats, prev: &MoveStats) {
     add_move(&c.io, snap.io, prev.io);
     add_move(&c.reject, snap.reject, prev.reject);
     add_move(&c.attach, snap.attach, prev.attach);
+    add_move(&c.slow_path, snap.slow_path, prev.slow_path);
     add_move(&c.swaps, snap.swaps, prev.swaps);
     add_move(&c.promotions, snap.promotions, prev.promotions);
     add_move(&c.resumes, snap.resumes, prev.resumes);
@@ -565,6 +571,7 @@ impl KernelDialer {
             race_second_started: Arc::new(AtomicU64::new(0)),
             race_second_won: Arc::new(AtomicU64::new(0)),
             spare: None,
+            warm_pool: None,
             standby_ai: true,
             standby_dials: Arc::new(AtomicU64::new(0)),
             standby_bound: Arc::new(AtomicU64::new(0)),
@@ -580,6 +587,7 @@ impl KernelDialer {
                 io: AtomicU64::new(0),
                 reject: AtomicU64::new(0),
                 attach: AtomicU64::new(0),
+                slow_path: AtomicU64::new(0),
                 swaps: AtomicU64::new(0),
                 promotions: AtomicU64::new(0),
                 resumes: AtomicU64::new(0),
@@ -638,6 +646,7 @@ impl KernelDialer {
             io: load(&c.io),
             reject: load(&c.reject),
             attach: load(&c.attach),
+            slow_path: load(&c.slow_path),
             swaps: load(&c.swaps),
             promotions: load(&c.promotions),
             resumes: load(&c.resumes),
@@ -703,6 +712,20 @@ impl KernelDialer {
         &self.pool
     }
 
+    /// Enable a per-exit warm carrier pool (`cap_per_exit` idle streams with
+    /// `ttl` max idle age) plus race-loser recycling.
+    pub fn with_warm_pool(mut self, cap_per_exit: usize, ttl: Duration) -> Self {
+        let exit_count = self.exits.len();
+        self.warm_pool = (cap_per_exit > 0 && !ttl.is_zero())
+            .then(|| warm::WarmPool::new(exit_count, cap_per_exit, ttl));
+        self
+    }
+
+    /// Snapshot of warm carrier pool statistics, if enabled.
+    pub fn warm_pool_stats(&self) -> Option<WarmPoolStats> {
+        self.warm_pool.as_ref().map(|p| p.stats())
+    }
+
     /// Control stream PING period and dead-channel threshold.
     pub fn with_control_timing(mut self, t: ControlTiming) -> Self {
         self.control = t;
@@ -731,6 +754,7 @@ impl KernelDialer {
         let state = self.state.clone();
         let revoked = self.revoked.clone();
         let rejected = ch.rejected.clone();
+        let warm_pool = self.warm_pool.clone();
         *task = Some(tokio::spawn(async move {
             let (tx, mut rx) = mpsc::unbounded_channel();
             let hints = async move {
@@ -761,6 +785,9 @@ impl KernelDialer {
                             eprintln!("segue-kernel: exit {name}: device revoked (code {c})");
                             state.lock().unwrap().revoked = Some(c);
                             revoked.send_replace(Some(c));
+                            if let Some(pool) = &warm_pool {
+                                pool.clear_all();
+                            }
                         }
                         // The relay refused the control stream for good
                         // (r11 R3): no Dead, no reconnect loop. A refused
@@ -773,6 +800,9 @@ impl KernelDialer {
                             if c == code::REVOKED {
                                 state.lock().unwrap().revoked = Some(c);
                                 revoked.send_replace(Some(c));
+                                if let Some(pool) = &warm_pool {
+                                    pool.clear_all();
+                                }
                             }
                         }
                     }
@@ -855,6 +885,9 @@ impl KernelDialer {
             // Auto: drop the pin; the next AI flow pins the exit Auto
             // is on at that moment, and sticks to its egress group.
             st.ai_pin = choice;
+            if let Some(pool) = &self.warm_pool {
+                pool.clear_all();
+            }
         }
         Ok(())
     }
@@ -902,6 +935,9 @@ impl KernelDialer {
             h.ks_event(Event::UserDisconnect);
         }
         self.off.send_replace(true);
+        if let Some(pool) = &self.warm_pool {
+            pool.clear_all();
+        }
         for c in &self.channels {
             c.stop();
         }
@@ -1077,6 +1113,7 @@ impl KernelDialer {
         let second_started = Arc::clone(&self.race_second_started);
         let second_won = Arc::clone(&self.race_second_won);
         let spare = self.spare.clone();
+        let warm_pool = self.warm_pool.clone();
         let standby_fail = Arc::clone(&self.standby_fail);
         Arc::new(move || {
             let engine = engine.clone();
@@ -1085,6 +1122,7 @@ impl KernelDialer {
             let second_started = Arc::clone(&second_started);
             let second_won = Arc::clone(&second_won);
             let spare = spare.clone();
+            let warm_pool = warm_pool.clone();
             let standby_fail = Arc::clone(&standby_fail);
             Box::pin(async move {
                 // Background standby dials never run parallel carrier racing or
@@ -1113,15 +1151,23 @@ impl KernelDialer {
                         Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
                     };
                 }
+                if let Some(pool) = &warm_pool {
+                    if let Some(warm_stream) = pool.pop(i, Instant::now()) {
+                        spawn_warm_replenish(pool, i, &engine, &state, &carrier, relay);
+                        return Ok(warm_stream);
+                    }
+                }
                 // The exit's smoothed RTT, copied out so the race does not
                 // hold the state lock. Unknown until the first control PING.
                 let srtt = state.lock().unwrap().health[i].quality.snapshot().srtt;
+                let warm_gen = warm_pool.as_ref().map(|p| p.generation(i));
                 let dial_carrier = carrier.clone();
+                let race_engine = engine.clone();
                 let raced = tokio::time::timeout(
                     CARRIER_TIMEOUT,
                     race::race(
                         move || {
-                            let engine = engine.clone();
+                            let engine = race_engine.clone();
                             let carrier = dial_carrier.clone();
                             async move {
                                 engine
@@ -1159,6 +1205,9 @@ impl KernelDialer {
                                 }
                                 Err(e) => {
                                     mark_failed(h);
+                                    if let Some(pool) = &warm_pool {
+                                        pool.clear(i);
+                                    }
                                     eprintln!("segue-kernel: carrier {carrier} failed: {e}");
                                     (Err(std::io::Error::other(e.0)), loser)
                                 }
@@ -1166,12 +1215,27 @@ impl KernelDialer {
                         }
                         Err(_) => {
                             mark_failed(h);
+                            if let Some(pool) = &warm_pool {
+                                pool.clear(i);
+                            }
                             eprintln!("segue-kernel: carrier {carrier} timed out");
                             (Err(std::io::ErrorKind::TimedOut.into()), None)
                         }
                     }
                 };
-                on_spare(&spare, loser);
+                if result.is_ok() {
+                    if let Some(pool) = &warm_pool {
+                        spawn_warm_replenish(pool, i, &engine, &state, &carrier, relay);
+                    }
+                }
+                on_spare(
+                    &spare,
+                    warm_pool
+                        .as_ref()
+                        .zip(warm_gen)
+                        .map(|(p, gen)| (Arc::clone(p), i, gen, Arc::clone(&state))),
+                    loser,
+                );
                 result
             })
         })
@@ -1233,7 +1297,7 @@ impl KernelDialer {
         first_data: &[u8],
     ) -> Result<(crate::dial::Stream, usize), (DialError, Option<u8>)> {
         let groups: Vec<String> = self.exits.iter().map(|e| e.group().to_string()).collect();
-        let i = {
+        let (i, srtt) = {
             let mut st = self.state.lock().unwrap();
             if st.user_off {
                 return Err((DialError("refused: disconnected".into()), None));
@@ -1264,6 +1328,7 @@ impl KernelDialer {
             };
             *exit = Some((i, st.choice_gen));
             let h = &st.health[i];
+            let srtt = h.quality.snapshot().srtt;
             // Posture decides. Protection comes from the route's exit class,
             // not from a second AI check. A strict Refuse is immediate while
             // the exit's carrier connects are failing or its sessions are
@@ -1290,7 +1355,7 @@ impl KernelDialer {
                 }
                 _ => {}
             }
-            i
+            (i, srtt)
         };
         let target = match addr {
             TargetAddr::Ip(ip) => Target::Ip(SocketAddr::new(*ip, port)),
@@ -1306,6 +1371,7 @@ impl KernelDialer {
         };
         let dgram_ctl = self.dgram_ctl(i, r.exit_class);
         let mut sess_cfg = self.session_cfg.clone();
+        sess_cfg.timing = adaptive_timing(&sess_cfg.timing, srtt);
         if dgram_ctl.is_some() {
             sess_cfg.dgram.enabled = true;
         }
@@ -1403,6 +1469,9 @@ impl KernelDialer {
             if !h.proven(Instant::now()) {
                 h.unproven = true;
                 mark_failed(h);
+                if let Some(pool) = &self.warm_pool {
+                    pool.clear(i);
+                }
             }
         }
         (e, c)
@@ -1518,25 +1587,78 @@ impl Drop for HealthReporter {
     }
 }
 
-/// Park a finished loser, or drop it.
-///
-/// `spare` is unset today. Dropping `loser` cancels a dial still in flight
-/// and drops the stream if the dial has already produced one. A later change
-/// sets `spare` to park that stream as a warm carrier.
+fn spawn_warm_replenish(
+    pool: &Arc<warm::WarmPool>,
+    exit_idx: usize,
+    engine: &Arc<dyn Dialer>,
+    state: &Arc<Mutex<State>>,
+    carrier: &str,
+    relay: SocketAddr,
+) {
+    {
+        let st = state.lock().unwrap();
+        if st.user_off || st.revoked.is_some() {
+            return;
+        }
+    }
+    let Some((guard, generation)) = pool.try_begin_replenish(exit_idx, Instant::now()) else {
+        return;
+    };
+    let pool = Arc::clone(pool);
+    let engine = Arc::clone(engine);
+    let state = Arc::clone(state);
+    let carrier = carrier.to_owned();
+    tokio::spawn(async move {
+        let _guard = guard;
+        if let Ok(Ok(stream)) = tokio::time::timeout(
+            CARRIER_TIMEOUT,
+            engine.dial(Some(&carrier), &TargetAddr::Ip(relay.ip()), relay.port()),
+        )
+        .await
+        {
+            let active = {
+                let st = state.lock().unwrap();
+                !st.user_off && st.revoked.is_none()
+            };
+            if active && pool.put_for(exit_idx, Box::new(stream), Instant::now(), generation) {
+                pool.record_replenish_ok();
+            }
+        }
+    });
+}
+
+/// Park a finished loser into `spare` or the exit's warm carrier pool, or drop it.
+/// Pool, exit index, generation captured when the dial started, and dialer state.
+type WarmPark = (Arc<warm::WarmPool>, usize, u64, Arc<Mutex<State>>);
+
 fn on_spare(
     spare: &Option<mpsc::Sender<BoxCarrier>>,
+    warm: Option<WarmPark>,
     loser: Option<race::Attempt<crate::dial::Stream, DialError>>,
 ) {
     let Some(loser) = loser else {
         return;
     };
-    let Some(tx) = spare.clone() else {
+    if spare.is_none() && warm.is_none() {
         drop(loser);
         return;
-    };
+    }
+    let tx = spare.clone();
     tokio::spawn(async move {
         if let Ok(stream) = loser.await {
-            let _ = tx.try_send(Box::new(stream));
+            if let Some(tx) = tx {
+                let _ = tx.try_send(Box::new(stream));
+                return;
+            }
+            if let Some((pool, exit_idx, generation, state)) = warm {
+                let active = {
+                    let st = state.lock().unwrap();
+                    !st.user_off && st.revoked.is_none()
+                };
+                if active {
+                    pool.put_for(exit_idx, Box::new(stream), Instant::now(), generation);
+                }
+            }
         }
     });
 }
@@ -1650,6 +1772,29 @@ impl FlowPosture for KernelDialer {
     fn posture_notify(&self) -> Option<Arc<Notify>> {
         Some(self.posture_notify.clone())
     }
+}
+
+/// Scale stall and attach bounds against measured exit SRTT while
+/// preserving configured base floors for low-RTT fiber links.
+pub(crate) fn adaptive_timing(
+    base: &segue_session::Timing,
+    srtt: Option<Duration>,
+) -> segue_session::Timing {
+    let mut out = base.clone();
+    let Some(srtt) = srtt else {
+        return out;
+    };
+    out.t_stall = srtt
+        .saturating_mul(4)
+        .clamp(base.t_stall, Duration::from_secs(6).max(base.t_stall));
+    out.t_stall_ai = srtt.saturating_mul(6).clamp(
+        base.t_stall_ai,
+        Duration::from_secs(10).max(base.t_stall_ai),
+    );
+    out.t_attach = srtt
+        .saturating_mul(5)
+        .clamp(base.t_attach, Duration::from_secs(8).max(base.t_attach));
+    out
 }
 
 #[cfg(test)]

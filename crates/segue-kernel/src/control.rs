@@ -8,7 +8,7 @@
 //!
 //! | Request | Body | Answer |
 //! |---|---|---|
-//! | `GET /v1/status` | | `{"state", "posture", "exit_choice", "current_exit", "exits", "revoked", "control_refused", "policy", "tun"}` |
+//! | `GET /v1/status` | | `{"state", "posture", "exit_choice", "current_exit", "exits", "revoked", "control_refused", "policy", "tun", "moves", "warm_pool"}` |
 //!
 //! `exits` is `[{"name": "la", "quality": {"srtt_ms", "loss", "stalls"}}]`:
 //! the measured path quality behind the `auto` exit choice (see
@@ -124,6 +124,8 @@ impl Control {
             Posture::Disconnected => "disconnected",
         };
         let tun = self.tun.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let moves = self.dialer.move_stats();
+        let warm_pool = self.dialer.warm_pool_stats();
         json!({
             "state": state,
             "posture": posture,
@@ -154,6 +156,27 @@ impl Control {
                 "interface": tun.interface,
                 "routes": tun.routes,
             },
+            "moves": {
+                "stall": moves.stall,
+                "hold": moves.hold,
+                "relay_stall": moves.relay_stall,
+                "closed": moves.closed,
+                "io": moves.io,
+                "reject": moves.reject,
+                "attach": moves.attach,
+                "slow_path": moves.slow_path,
+                "swaps": moves.swaps,
+                "promotions": moves.promotions,
+                "resumes": moves.resumes,
+            },
+            "warm_pool": warm_pool.map(|w| json!({
+                "hits": w.hits,
+                "misses": w.misses,
+                "parked": w.parked,
+                "expired": w.expired,
+                "replenish_started": w.replenish_started,
+                "replenish_ok": w.replenish_ok,
+            })),
         })
     }
 
@@ -618,6 +641,73 @@ mod tests {
         let s = ctl.status();
         assert_eq!(s["tun"]["interface"], "utun3");
         assert_eq!(s["tun"]["routes"], "installed");
+    }
+
+    #[tokio::test]
+    async fn status_exposes_moves_and_warm_pool_counters() {
+        let api = start().await;
+        let exits = vec![crate::session::Exit {
+            name: "la".into(),
+            carrier: "c".into(),
+            redundant_carrier: None,
+            dgram_carriers: Vec::new(),
+            dgram_relay: None,
+            relay: "127.0.0.1:1".parse().unwrap(),
+            node_id: 1,
+            egress_group: String::new(),
+        }];
+        let policy = PolicyStore::inline(Policy::inline(
+            RuleSet::new(Vec::new(), Action::Reject),
+            CidrTable::default(),
+        ));
+
+        let no_pool = Arc::new(crate::session::KernelDialer::new(
+            api.engine.clone(),
+            exits.clone(),
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeSet::new(),
+        ));
+        let ctl_no_pool = Control::new(no_pool, policy.clone(), "t".into());
+        let s_disabled = ctl_no_pool.status();
+        assert_eq!(s_disabled["warm_pool"], serde_json::Value::Null);
+        for key in [
+            "stall",
+            "hold",
+            "relay_stall",
+            "closed",
+            "io",
+            "reject",
+            "attach",
+            "slow_path",
+            "swaps",
+            "promotions",
+            "resumes",
+        ] {
+            assert_eq!(s_disabled["moves"][key], 0, "moves.{key}");
+        }
+
+        let with_pool = Arc::new(
+            crate::session::KernelDialer::new(
+                api.engine.clone(),
+                exits,
+                std::collections::BTreeMap::new(),
+                std::collections::BTreeSet::new(),
+            )
+            .with_warm_pool(crate::session::WARM_POOL_CAP, crate::session::WARM_POOL_TTL),
+        );
+        let ctl_with_pool = Control::new(with_pool, policy, "t".into());
+        let s_enabled = ctl_with_pool.status();
+        assert!(s_enabled["warm_pool"].is_object());
+        for key in [
+            "hits",
+            "misses",
+            "parked",
+            "expired",
+            "replenish_started",
+            "replenish_ok",
+        ] {
+            assert_eq!(s_enabled["warm_pool"][key], 0, "warm_pool.{key}");
+        }
     }
 
     #[test]

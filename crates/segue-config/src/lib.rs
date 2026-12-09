@@ -57,7 +57,8 @@ pub use model::{MasqueOutboundSettings, MasqueSettings, MasqueWarpSettings, MASQ
 pub use model::{TuicCongestionControl, TuicSettings, TuicUdpRelayMode};
 pub use parser::{
     parse_xray_json, parse_xray_json_with_exclusive_geodata_dirs, parse_xray_json_with_geodata_dir,
-    parse_xray_json_with_geodata_dirs, ConfigParseError, ParsedConfig, MAX_CONFIG_DOMAIN_MATCHERS,
+    parse_xray_json_with_geodata_dirs, parse_xray_value, ConfigParseError, ParsedConfig,
+    MAX_CONFIG_DOMAIN_MATCHERS,
 };
 
 pub fn version() -> &'static str {

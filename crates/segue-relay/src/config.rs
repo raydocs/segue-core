@@ -32,9 +32,12 @@ struct Raw {
     home_lines: Vec<RawLine>,
     #[serde(default)]
     home_auto_failover: bool,
-    /// Device id → line id, pinned assignments (until the control plane).
+    /// Account id → line id, pinned assignments synced from control plane or static config.
     #[serde(default)]
     home_assignments: BTreeMap<String, String>,
+    /// Optional path to synced account id → line id JSON assignments file.
+    #[serde(default)]
+    home_assignments_file: Option<PathBuf>,
     /// The node's own public addresses, inter-node subnets.
     #[serde(default)]
     blocked_cidrs: Vec<String>,
@@ -49,6 +52,30 @@ struct Raw {
     redundancy: RawRedundancy,
     #[serde(default)]
     dgram: RawDgram,
+    #[serde(default)]
+    cloud_sync: Option<RawCloudSync>,
+}
+
+fn default_sync_interval_secs() -> u64 {
+    crate::sync::DEFAULT_INTERVAL_SECS
+}
+
+fn default_sync_timeout_secs() -> u64 {
+    crate::sync::DEFAULT_TIMEOUT_SECS
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCloudSync {
+    url: String,
+    #[serde(default)]
+    token_file: Option<PathBuf>,
+    #[serde(default)]
+    token_env: Option<String>,
+    #[serde(default = "default_sync_interval_secs")]
+    interval_secs: u64,
+    #[serde(default = "default_sync_timeout_secs")]
+    timeout_secs: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -248,8 +275,8 @@ impl Default for Limits {
             dns_cache_stale: Duration::from_millis(60_000),
             dns_cache_max_entries: 4096,
             happy_eyeballs_delay: Duration::from_millis(200),
-            line_units: 5,
-            line_units_failover: 7,
+            line_units: 10,
+            line_units_failover: 14,
             line_fail_threshold: 3,
             probe_interval: Duration::from_secs(60),
             drain: Duration::from_secs(30),
@@ -286,11 +313,29 @@ pub struct Config {
     pub home_lines: Vec<LineConfig>,
     pub home_auto_failover: bool,
     pub home_assignments: Vec<(u64, String)>,
+    pub home_assignments_file: Option<PathBuf>,
     pub blocked_cidrs: Vec<Cidr>,
     pub dev_allow_cidrs: Vec<Cidr>,
     pub limits: Limits,
     pub redundancy: segue_session::RedundancyConfig,
     pub dgram: segue_session::DgramConfig,
+    pub cloud_sync: Option<crate::sync::CloudSyncConfig>,
+}
+
+fn read_sync_token(file: Option<&Path>, env: Option<&str>, base: &Path) -> Result<String, String> {
+    match (file, env) {
+        (Some(_), Some(_)) | (None, None) => {
+            Err("cloud_sync: set exactly one of token_file or token_env".into())
+        }
+        (Some(f), None) => {
+            let p = base.join(f);
+            std::fs::read_to_string(&p)
+                .map_err(|e| format!("cloud_sync: cannot read token_file: {e}"))
+        }
+        (None, Some(v)) => {
+            std::env::var(v).map_err(|_| format!("cloud_sync: token_env {v:?} is not set"))
+        }
+    }
 }
 
 fn read_credentials(
@@ -402,14 +447,16 @@ impl Config {
             });
         }
         let mut home_assignments = Vec::new();
-        for (d, line) in &raw.home_assignments {
-            let d: u64 = d
+        for (a, line) in &raw.home_assignments {
+            let a: u64 = a
                 .parse()
-                .map_err(|_| format!("home_assignments: bad device id {d:?}"))?;
+                .ok()
+                .filter(|&id| id > 0)
+                .ok_or_else(|| format!("home_assignments: bad account id {a:?}"))?;
             if !home_lines.iter().any(|l| &l.id == line) {
                 return Err(format!("home_assignments: unknown line {line:?}"));
             }
-            home_assignments.push((d, line.clone()));
+            home_assignments.push((a, line.clone()));
         }
         let blocked_cidrs = raw
             .blocked_cidrs
@@ -457,14 +504,15 @@ impl Config {
         if limits.max_carriers == 0 || limits.max_sessions_per_device == 0 {
             return Err("limits: max_carriers and max_sessions_per_device must be > 0".into());
         }
-        // D2: 5 per line is a hard cap, 7 only while failed over.
+        // D2: default 10 accounts per residential line (14 temporary while failed over),
+        // configurable up to 50 / 64 for high-density pools or lower (e.g. 5 / 7) for VIP lines.
         if limits.line_units == 0
-            || limits.line_units > 5
+            || limits.line_units > 50
             || limits.line_units_failover < limits.line_units
-            || limits.line_units_failover > 7
+            || limits.line_units_failover > 64
         {
             return Err(
-                "limits: 0 < line_units <= 5, line_units <= line_units_failover <= 7".into(),
+                "limits: 0 < line_units <= 50, line_units <= line_units_failover <= 64".into(),
             );
         }
         if limits.first_frame_timeout.is_zero()
@@ -521,6 +569,22 @@ impl Config {
             max_packets_per_sec: raw.dgram.max_packets_per_sec.max(1),
             ..dgram_defaults
         };
+        let cloud_sync = match &raw.cloud_sync {
+            Some(cs) => {
+                if raw.revocation_file.is_none() {
+                    return Err("cloud_sync requires revocation_file to be set".into());
+                }
+                let token =
+                    read_sync_token(cs.token_file.as_deref(), cs.token_env.as_deref(), base)?;
+                Some(crate::sync::CloudSyncConfig::new(
+                    &cs.url,
+                    token,
+                    Duration::from_secs(cs.interval_secs),
+                    Duration::from_secs(cs.timeout_secs),
+                )?)
+            }
+            None => None,
+        };
         Ok(Self {
             listen: raw.listen,
             dgram_listen: raw.dgram_listen,
@@ -546,11 +610,13 @@ impl Config {
             home_lines,
             home_auto_failover: raw.home_auto_failover,
             home_assignments,
+            home_assignments_file: raw.home_assignments_file.map(|p| base.join(p)),
             blocked_cidrs,
             dev_allow_cidrs,
             limits,
             redundancy,
             dgram,
+            cloud_sync,
         })
     }
 }
@@ -643,5 +709,89 @@ mod tests {
             r#", "limits": {"dns_cache_ttl_ms": 5000, "dns_cache_max_entries": 0}"#,
         )
         .is_err());
+    }
+
+    #[test]
+    fn cloud_sync_validation_and_token_sources() {
+        let dir = std::env::temp_dir().join(format!("segue-cfg-sync-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tok_file = dir.join("sync.token");
+        std::fs::write(&tok_file, "sync-tok-123\n").unwrap();
+        let pk = base64::engine::general_purpose::STANDARD.encode([0u8; 32]);
+        let make = |extra: &str| {
+            format!(
+                r#"{{
+                    "listen": "127.0.0.1:8443",
+                    "node_id": 1,
+                    "ticket_keys": [{{"key_id": 1, "public_key": "{pk}"}}],
+                    "policy": {{"public_keys": [{{"key_id": 1, "public_key": "{pk}"}}], "bundle": "bundle.bin"}}
+                    {extra}
+                }}"#
+            )
+        };
+        // Requires revocation_file when cloud_sync is set.
+        assert!(Config::parse_in(
+            &make(
+                r#", "cloud_sync": {"url": "https://cloud.example", "token_file": "sync.token"}"#
+            ),
+            &dir,
+        )
+        .is_err());
+        // Valid with revocation_file and token_file.
+        let cfg = Config::parse_in(
+            &make(r#", "revocation_file": "rev.txt", "cloud_sync": {"url": "https://cloud.example", "token_file": "sync.token"}"#),
+            &dir,
+        )
+        .unwrap();
+        let cs = cfg.cloud_sync.unwrap();
+        assert_eq!(cs.url, "https://cloud.example/api/v1/relay/sync");
+        assert_eq!(cs.token(), "sync-tok-123");
+        assert_eq!(cs.interval, Duration::from_secs(30));
+        // Non-loopback http rejected.
+        assert!(Config::parse_in(
+            &make(r#", "revocation_file": "rev.txt", "cloud_sync": {"url": "http://cloud.example", "token_file": "sync.token"}"#),
+            &dir,
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn line_units_defaults_and_home_assignments_file() {
+        let dir = std::env::temp_dir().join(format!("segue-cfg-home-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let def = parse_with_extra("").unwrap();
+        assert_eq!(def.limits.line_units, 10);
+        assert_eq!(def.limits.line_units_failover, 14);
+        assert_eq!(def.home_assignments_file, None);
+
+        let custom = parse_with_extra(
+            r#", "limits": {"line_units": 5, "line_units_failover": 7}, "home_assignments_file": "home.json""#,
+        )
+        .unwrap();
+        assert_eq!(custom.limits.line_units, 5);
+        assert_eq!(custom.limits.line_units_failover, 7);
+        assert_eq!(
+            custom.home_assignments_file,
+            Some(PathBuf::from("./home.json"))
+        );
+
+        let larger =
+            parse_with_extra(r#", "limits": {"line_units": 20, "line_units_failover": 25}"#)
+                .unwrap();
+        assert_eq!(larger.limits.line_units, 20);
+        assert_eq!(larger.limits.line_units_failover, 25);
+
+        assert!(parse_with_extra(r#", "limits": {"line_units": 0}"#).is_err());
+        assert!(parse_with_extra(r#", "limits": {"line_units": 51}"#).is_err());
+        assert!(
+            parse_with_extra(r#", "limits": {"line_units": 10, "line_units_failover": 9}"#)
+                .is_err()
+        );
+        assert!(
+            parse_with_extra(r#", "limits": {"line_units": 10, "line_units_failover": 65}"#)
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

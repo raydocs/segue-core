@@ -27,7 +27,7 @@ use crate::codec::{
     RedundantAttach, RedundantOk, Reject, Resumed, Secret, SessionId, Target,
 };
 use crate::dgram::{decode_dgram_header, decode_dgram_packet, DgramAccel, DgramBody, DgramStats};
-use crate::flow::{DupQueue, RecvHalf, SendHalf, SentFrame};
+use crate::flow::{DupQueue, FramePacer, RecvHalf, SendHalf, SentFrame};
 use crate::pool::Pool;
 use crate::{ct_eq, Config, MoveStats, ProtoError};
 
@@ -40,6 +40,8 @@ pub type CarrierId = u64;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Grant {
     pub device: u64,
+    /// Account id carried by the device ticket (`0` for legacy dev tickets).
+    pub account: u64,
     /// Exit classes, as bits defined by the [`Authorizer`].
     pub exit_classes: u32,
     /// Node the device's AI traffic must anchor on (0: any).
@@ -51,8 +53,21 @@ impl Grant {
     pub fn all(device: u64) -> Self {
         Self {
             device,
+            account: 0,
             exit_classes: u32::MAX,
             ai_anchor_node_id: 0,
+        }
+    }
+
+    /// Billing/isolation unit for Home (AI) residential line pinning:
+    /// uses `account` when non-zero so all devices of one user share one
+    /// residential IP and count as one unit; falls back to `device` for
+    /// legacy tickets/tests with `account == 0`.
+    pub fn home_unit(&self) -> u64 {
+        if self.account != 0 {
+            self.account
+        } else {
+            self.device
         }
     }
 }
@@ -199,6 +214,7 @@ struct Session {
     detached_since: Option<Instant>,
     /// Downlink (relay → client).
     send: SendHalf,
+    pacer: FramePacer,
     /// Uplink (client → relay).
     recv: RecvHalf,
     rst: Option<u8>,
@@ -664,6 +680,7 @@ impl RelayTable {
         let max = s.send.peer_max();
         // Fails only if `acked` is past `sent_hw`, which `on_ack` never allows.
         let _ = s.send.rewind(acked, max);
+        s.pacer.on_loss();
         s.detached_since = None;
         s.last_progress = now;
         s.carrier_rx = now;
@@ -889,6 +906,7 @@ impl RelayTable {
                 let Some(send) = SendHalf::new(&self.pool, &self.cfg.limits) else {
                     return self.reject(cid, code::CAPACITY, o.attach_gen, None);
                 };
+                let pacer = FramePacer::new(self.cfg.adaptive_frame_sizing);
                 if !o.first_data.is_empty() && recv.on_data(0, &o.first_data, now).is_err() {
                     return self.reject(cid, code::PROTOCOL, o.attach_gen, None);
                 }
@@ -905,6 +923,7 @@ impl RelayTable {
                     last_progress: now,
                     detached_since: None,
                     send,
+                    pacer,
                     recv,
                     rst: None,
                     created: now,
@@ -1005,17 +1024,15 @@ impl RelayTable {
         }
         // The client's snapshot is an ACK of what it has, applied without
         // rewinding the current carrier's send cursor.
-        if self
-            .sessions
-            .get_mut(&sid)
-            .unwrap()
-            .send
-            .on_ack(a.recv_offset, a.max_offset)
-            .is_err()
-        {
+        let s = self.sessions.get_mut(&sid).unwrap();
+        let prev_acked = s.send.acked();
+        if s.send.on_ack(a.recv_offset, a.max_offset).is_err() {
             self.close_carrier_now(cid);
             return;
         }
+        s.pacer.observe_srtt(s.recv.srtt());
+        s.pacer
+            .on_ack(s.send.acked().saturating_sub(prev_acked), now);
         let old = self
             .sessions
             .get(&sid)
@@ -1108,6 +1125,7 @@ impl RelayTable {
             }
             return Err(e);
         }
+        s.pacer.on_loss();
         let old = s.carrier.replace(cid);
         // A carrier other than the current one, including after the old
         // one already closed (`carrier` is None then): another path.
@@ -1281,9 +1299,12 @@ impl RelayTable {
                 recv_offset,
                 max_offset,
             } => {
+                let prev_acked = s.send.acked();
                 let ack_progressed = s.send.on_ack(recv_offset, max_offset)?;
                 let acked = s.send.acked();
                 if ack_progressed {
+                    s.pacer.observe_srtt(s.recv.srtt());
+                    s.pacer.on_ack(acked.saturating_sub(prev_acked), now);
                     progressed = true;
                     if let Some(r) = s.redundant.as_mut() {
                         r.dup.prune_acked(acked);
@@ -1570,12 +1591,18 @@ impl RelayTable {
         if s.send.has_sendable() && !s.send.unacked() {
             s.last_progress = now;
         }
+        let cap = if s.send.has_sendable() {
+            s.pacer.observe_srtt(s.recv.srtt());
+            s.pacer.payload_cap(now)
+        } else {
+            crate::codec::MAX_PAYLOAD
+        };
         let meta = match sink {
-            TxSink::Owned(out_frame) => s.send.poll_frame_meta().map(|(f, meta)| {
+            TxSink::Owned(out_frame) => s.send.poll_frame_meta_capped(cap).map(|(f, meta)| {
                 *out_frame = Some(f);
                 meta
             }),
-            TxSink::Encoded { out } => s.send.poll_frame_into_meta(out, usize::MAX),
+            TxSink::Encoded { out } => s.send.poll_frame_into_meta(out, cap.saturating_add(18)),
         };
         if let Some(meta) = meta {
             s.last_sent = now;
@@ -2204,6 +2231,7 @@ mod tests {
         fn open(&self, _ticket: &[u8], _target: &Target, _kind: Kind) -> Result<Grant, u8> {
             Ok(Grant {
                 device: self.0,
+                account: 0,
                 exit_classes: 1,
                 ai_anchor_node_id: 0,
             })
@@ -2346,5 +2374,19 @@ mod tests {
         table.handle_timeout(t0 + Duration::from_secs(5));
         assert!(table.tombs.is_empty());
         assert!(table.tombs_exp.is_empty());
+    }
+
+    #[test]
+    fn grant_home_unit_prefers_nonzero_account_else_device() {
+        let legacy = Grant::all(42);
+        assert_eq!(legacy.home_unit(), 42);
+
+        let per_account = Grant {
+            device: 42,
+            account: 777,
+            exit_classes: 3,
+            ai_anchor_node_id: 0,
+        };
+        assert_eq!(per_account.home_unit(), 777);
     }
 }

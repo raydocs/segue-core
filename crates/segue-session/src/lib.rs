@@ -112,6 +112,14 @@ pub struct Timing {
     /// slowly it progresses. Past either bound the session is reset
     /// (`site_reset`), never CLEAN.
     pub site_flush_max: Duration,
+    /// Client: rolling observation window for slow-path carrier escape.
+    /// `Duration::ZERO` disables slow-path escape.
+    pub slow_escape_window: Duration,
+    /// Client: minimum acknowledged upload throughput (bytes/sec) required
+    /// across `slow_escape_window` while `>= 4 KiB` stays unacked in flight.
+    pub slow_escape_min_bps: u64,
+    /// Client: minimum cooldown between consecutive slow-path escapes.
+    pub slow_escape_cooldown: Duration,
 }
 
 /// The shortest client stall bound (`t_stall`) a relay serves keepalives
@@ -226,6 +234,9 @@ impl Default for Timing {
             t_ctrl_idle: Duration::from_secs(30),
             site_flush_idle: Duration::from_secs(30),
             site_flush_max: Duration::from_secs(300),
+            slow_escape_window: Duration::ZERO,
+            slow_escape_min_bps: 16 * 1024,
+            slow_escape_cooldown: Duration::from_secs(15),
         }
     }
 }
@@ -312,12 +323,28 @@ impl RedundancyConfig {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Config {
     pub timing: Timing,
     pub limits: Limits,
     pub redundancy: RedundancyConfig,
     pub dgram: DgramConfig,
+    /// Start `DATA` chunks at single-MSS size (~2 KiB) on new, idle, or
+    /// recovered sessions and double toward `MAX_PAYLOAD` (16 KiB) as bytes are
+    /// cleanly acknowledged.
+    pub adaptive_frame_sizing: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            timing: Timing::default(),
+            limits: Limits::default(),
+            redundancy: RedundancyConfig::default(),
+            dgram: DgramConfig::default(),
+            adaptive_frame_sizing: true,
+        }
+    }
 }
 
 /// Why the client gave up the carrier it was using.
@@ -340,6 +367,8 @@ pub enum MoveReason {
     Reject,
     /// No `OPENED` or `RESUMED` within `t_attach`.
     Attach,
+    /// Live carrier remained below `slow_escape_min_bps` across `slow_escape_window`.
+    SlowPath,
 }
 
 /// Per-session move counters.
@@ -363,6 +392,8 @@ pub struct MoveStats {
     pub reject: u64,
     /// [`MoveReason::Attach`].
     pub attach: u64,
+    /// [`MoveReason::SlowPath`].
+    pub slow_path: u64,
     /// Stall-type promotions that left the old carrier bound.
     pub swaps: u64,
     /// A bound spare became the current carrier. Includes `swaps`.

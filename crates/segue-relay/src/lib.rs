@@ -35,6 +35,7 @@ pub mod policy;
 pub mod revoke;
 pub mod server;
 pub mod socks5;
+pub mod sync;
 pub mod ticket;
 
 /// `exit_class` hint values a client puts in OPEN. The relay never routes by

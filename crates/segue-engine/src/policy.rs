@@ -6,21 +6,27 @@ use std::task::Poll;
 use std::time::Duration;
 
 use segue_config::CoreConfig;
-use tokio::io::{split, AsyncRead, AsyncWrite, AsyncWriteExt};
+#[cfg(any(test, feature = "full-protocols"))]
+use tokio::io::split;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 #[cfg(test)]
 use tokio::io::{ReadHalf, WriteHalf};
 #[cfg(test)]
 use tokio::sync::mpsc;
 
+#[cfg(feature = "full-protocols")]
 use crate::connection::ConnectionTraffic;
 
 mod relay_buffer;
+#[cfg(feature = "full-protocols")]
 pub(crate) use relay_buffer::release_idle_relay_buffers;
 #[cfg(target_os = "linux")]
 mod splice;
+#[cfg(feature = "full-protocols")]
 mod split_relay;
 #[cfg(target_os = "linux")]
 pub(crate) use splice::copy_bidirectional_with_splice;
+#[cfg(feature = "full-protocols")]
 pub(crate) use split_relay::copy_split_with_idle_timeout;
 
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -174,9 +180,34 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    copy_bidirectional_with_idle_timeout_inner(a, b, timeouts, buffer_size, None).await
+    #[cfg(feature = "full-protocols")]
+    {
+        copy_bidirectional_with_idle_timeout_inner(a, b, timeouts, buffer_size, None).await
+    }
+    #[cfg(not(feature = "full-protocols"))]
+    {
+        let (mut a_read, mut a_write) = split(a);
+        let (mut b_read, mut b_write) = split(b);
+        let activity = AtomicActivity::new();
+        let a_to_b = copy_direction_with_counter(
+            &mut a_read,
+            &mut b_write,
+            activity.clone(),
+            buffer_size,
+            None,
+        );
+        let b_to_a = copy_direction_with_counter(
+            &mut b_read,
+            &mut a_write,
+            activity.clone(),
+            buffer_size,
+            None,
+        );
+        relay_until_done_or_idle(a_to_b, b_to_a, activity, timeouts).await
+    }
 }
 
+#[cfg(feature = "full-protocols")]
 pub(crate) async fn copy_bidirectional_with_idle_timeout_and_traffic<A, B>(
     a: &mut A,
     b: &mut B,
@@ -191,6 +222,7 @@ where
     copy_bidirectional_with_idle_timeout_inner(a, b, timeouts, buffer_size, Some(traffic)).await
 }
 
+#[cfg(feature = "full-protocols")]
 async fn copy_bidirectional_with_idle_timeout_inner<A, B>(
     a: &mut A,
     b: &mut B,
