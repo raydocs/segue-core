@@ -385,6 +385,41 @@ pub fn windows_split_defaults(tun: &TunAddress, adapter_index: u32) -> Vec<Route
         .collect()
 }
 
+/// Addresses assigned to the WinTun adapter: the configured ones as host
+/// addresses (`/32`, `/128`). The adapter is layer 3 and every route through
+/// it is on-link, so a wider prefix would only add an on-link subnet route
+/// and a broadcast address nobody uses.
+pub fn windows_adapter_addresses(tun: &TunAddress) -> Vec<(IpAddr, u8)> {
+    let mut out = vec![(IpAddr::V4(tun.v4), 32)];
+    if let Some(v6) = &tun.v6 {
+        out.push((IpAddr::V6(v6.addr), 128));
+    }
+    out
+}
+
+/// Runs `op` until it succeeds, fails with an error `retry` rejects, or has
+/// run `attempts` times, sleeping `delay` between runs. Returns the last
+/// result. A freshly created adapter's IPv4 or IPv6 interface can appear
+/// after the adapter itself, and IP Helper answers `ERROR_NOT_FOUND` until it
+/// does.
+pub fn retry_while<T>(
+    attempts: u32,
+    delay: std::time::Duration,
+    retry: impl Fn(&io::Error) -> bool,
+    mut op: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let mut left = attempts.max(1);
+    loop {
+        match op() {
+            Err(e) if left > 1 && retry(&e) => {
+                left -= 1;
+                std::thread::sleep(delay);
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Metric of every route Segue installs on Windows. The effective metric adds
 /// the interface metric; the half-routes win on prefix length regardless.
 pub const WINDOWS_ROUTE_METRIC: u32 = 0;
@@ -2250,6 +2285,62 @@ mod tests {
             TunAddress::from_parts(1500, DEFAULT_IPV4, DEFAULT_IPV4_PEER, false, None, None)
                 .unwrap();
         assert_eq!(windows_split_defaults(&v4_only, 31).len(), 2);
+    }
+
+    #[test]
+    fn windows_adapter_addresses_are_host_addresses() {
+        assert_eq!(
+            windows_adapter_addresses(&tun()),
+            vec![
+                (IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 32),
+                ("fd00:5e9e::1".parse().unwrap(), 128),
+            ]
+        );
+        let v4_only =
+            TunAddress::from_parts(1500, DEFAULT_IPV4, DEFAULT_IPV4_PEER, false, None, None)
+                .unwrap();
+        assert_eq!(
+            windows_adapter_addresses(&v4_only),
+            vec![(IpAddr::V4(Ipv4Addr::new(172, 19, 0, 1)), 32)]
+        );
+    }
+
+    #[test]
+    fn retry_while_stops_on_success_on_other_errors_and_at_the_bound() {
+        use std::cell::Cell;
+        let zero = std::time::Duration::ZERO;
+        let not_found = || io::Error::from(io::ErrorKind::NotFound);
+        let retry = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+
+        // Succeeds on the third run.
+        let runs = Cell::new(0);
+        let r = retry_while(10, zero, retry, || {
+            runs.set(runs.get() + 1);
+            if runs.get() < 3 {
+                Err(not_found())
+            } else {
+                Ok(runs.get())
+            }
+        });
+        assert_eq!(r.unwrap(), 3);
+
+        // A different error is returned at once.
+        let runs = Cell::new(0);
+        let r: io::Result<()> = retry_while(10, zero, retry, || {
+            runs.set(runs.get() + 1);
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        });
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(runs.get(), 1);
+
+        // Never more than `attempts` runs; the last error comes back.
+        let runs = Cell::new(0);
+        let r: io::Result<()> = retry_while(4, zero, retry, || {
+            runs.set(runs.get() + 1);
+            Err(not_found())
+        });
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(runs.get(), 4);
     }
 
     #[test]

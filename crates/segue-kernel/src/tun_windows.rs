@@ -19,11 +19,16 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use segue_wintun::{Adapter, Session, Wintun, ADAPTER_GUID, ADAPTER_NAME, TUNNEL_TYPE};
+use std::time::Duration;
+
+use windows_sys::core::GUID;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToIndex, CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
     DeleteIpForwardEntry2, FreeMibTable, GetBestRoute2, GetIpInterfaceEntry,
     GetUnicastIpAddressTable, InitializeIpForwardEntry, InitializeIpInterfaceEntry,
-    InitializeUnicastIpAddressEntry, SetIpInterfaceEntry, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
+    InitializeUnicastIpAddressEntry, SetInterfaceDnsSettings, SetIpInterfaceEntry,
+    DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_REGISTER_ADAPTER_NAME,
+    DNS_SETTING_REGISTRATION_ENABLED, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
     MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
@@ -34,13 +39,30 @@ use windows_sys::Win32::Networking::WinSock::{
 };
 
 use super::{
-    exclusion_routes, exit_targets, forward_row, windows_split_defaults, ExitTargets,
-    InterfaceBind, PhysicalPath, RouteSpec, TunAddress, TunSession,
+    exclusion_routes, exit_targets, forward_row, retry_while, windows_adapter_addresses,
+    windows_split_defaults, ExitTargets, InterfaceBind, PhysicalPath, RouteSpec, TunAddress,
+    TunSession,
 };
 
 /// `ERROR_NOT_FOUND`: the route is already gone (the adapter took it along).
 const ERROR_NOT_FOUND: u32 = 1168;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+/// How long IP Helper calls on the adapter retry `ERROR_NOT_FOUND`. A kernel
+/// restarted right after a kill reopens the adapter while Windows is still
+/// bringing its IPv6 interface back, and `route add ::/1` fails with 1168
+/// until it is there. 50 × 100 ms.
+const INTERFACE_WAIT_ATTEMPTS: u32 = 50;
+const INTERFACE_WAIT_STEP: Duration = Duration::from_millis(100);
+
+fn not_found(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(ERROR_NOT_FOUND as i32)
+}
+
+/// Retries `op` while the adapter's interface is not there yet.
+fn on_adapter<T>(op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    retry_while(INTERFACE_WAIT_ATTEMPTS, INTERFACE_WAIT_STEP, not_found, op)
+}
 
 pub struct LiveTun {
     session: Option<Arc<Session>>,
@@ -120,12 +142,17 @@ fn configure(
     driver: u32,
 ) -> Result<(Vec<RouteSpec>, Vec<String>, u32), String> {
     let luid = NET_LUID_LH { Value: luid };
-    let index = luid_index(&luid).map_err(|e| e.to_string())?;
-    set_interface(&luid, AF_INET, addr.mtu).map_err(|e| e.to_string())?;
-    add_address(&luid, IpAddr::V4(addr.v4), addr.v4_prefix).map_err(|e| e.to_string())?;
-    if let Some(v6) = &addr.v6 {
-        set_interface(&luid, AF_INET6, addr.mtu).map_err(|e| e.to_string())?;
-        add_address(&luid, IpAddr::V6(v6.addr), v6.prefix).map_err(|e| e.to_string())?;
+    let index = on_adapter(|| luid_index(&luid)).map_err(|e| e.to_string())?;
+    let mut notes = Vec::new();
+    // The adapter's address must not land in the domain's DNS zone. Cosmetic
+    // if it fails, so it is noted and does not stop the tunnel.
+    if let Err(e) = disable_dns_registration() {
+        notes.push(format!("DNS registration left on: {e}"));
+    }
+    for (ip, prefix) in windows_adapter_addresses(addr) {
+        let family = if ip.is_ipv4() { AF_INET } else { AF_INET6 };
+        on_adapter(|| set_interface(&luid, family, addr.mtu)).map_err(|e| e.to_string())?;
+        on_adapter(|| add_address(&luid, ip, prefix)).map_err(|e| e.to_string())?;
     }
     let local = local_addresses().map_err(|e| e.to_string())?;
     let targets = resolve_targets(exit_targets(outbounds, relays));
@@ -147,7 +174,9 @@ fn configure(
         Err(e) if v6_needed => return Err(e.to_string()),
         Err(_) => None,
     };
-    let mut notes = vec![format!(
+    notes.insert(
+        0,
+        format!(
         "wintun {ADAPTER_NAME} index {index} luid {:#x} mtu {} driver {}.{}, physical if {} via {}",
         // SAFETY: every bit pattern of the union is a valid u64.
         unsafe { luid.Value },
@@ -156,7 +185,8 @@ fn configure(
         driver & 0xffff,
         v4.index,
         v4.gateway
-    )];
+    ),
+    );
     match &v6 {
         Some(p) => notes.push(format!("physical v6 if {} via {}", p.index, p.gateway)),
         None if addr.v6.is_some() => notes
@@ -201,7 +231,7 @@ fn install(specs: &[RouteSpec], notes: &mut Vec<String>) -> io::Result<Vec<Route
     let mut owned = Vec::new();
     let mut created = Vec::new();
     for spec in specs {
-        match write_route(spec, true) {
+        match on_adapter(|| write_route(spec, true)) {
             Ok(()) => {
                 owned.push(spec.clone());
                 created.push(spec.clone());
@@ -303,6 +333,25 @@ fn luid_index(luid: &NET_LUID_LH) -> io::Result<u32> {
         "ConvertInterfaceLuidToIndex",
     )?;
     Ok(index)
+}
+
+/// `RegistrationEnabled = 0` and `RegisterAdapterName = 0` on the Segue
+/// adapter, so the DNS Client never registers its address in a domain's
+/// zone. Windows 10 2004 and later.
+fn disable_dns_registration() -> io::Result<()> {
+    let settings = DNS_INTERFACE_SETTINGS {
+        Version: DNS_INTERFACE_SETTINGS_VERSION1,
+        Flags: u64::from(DNS_SETTING_REGISTRATION_ENABLED | DNS_SETTING_REGISTER_ADAPTER_NAME),
+        RegistrationEnabled: 0,
+        RegisterAdapterName: 0,
+        ..Default::default()
+    };
+    // SAFETY: `settings` is live for the call; its string fields are null,
+    // and the flags say they are not being set.
+    win32(
+        unsafe { SetInterfaceDnsSettings(GUID::from_u128(ADAPTER_GUID), &settings) },
+        "SetInterfaceDnsSettings",
+    )
 }
 
 /// MTU, a fixed metric of zero, no DAD and no router discovery: the settings
