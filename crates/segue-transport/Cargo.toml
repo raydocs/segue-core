@@ -53,6 +53,15 @@ segue-utls = { path = "../segue-utls" }
 zeroize.workspace = true
 zstd.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# IP_UNICAST_IF / IPV6_UNICAST_IF, which socket2 does not wrap.
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }
+
 [dev-dependencies]
 rcgen.workspace = true
 serde.workspace = true

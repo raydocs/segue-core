@@ -8,7 +8,7 @@
 //!
 //! | Request | Body | Answer |
 //! |---|---|---|
-//! | `GET /v1/status` | | `{"state", "posture", "exit_choice", "current_exit", "exits", "revoked", "control_refused", "policy", "tun"}` |
+//! | `GET /v1/status` | | `{"state", "posture", "exit_choice", "current_exit", "exits", "revoked", "control_refused", "policy", "tun"}`, plus `"tun_luid"` (a number) while a WinTun adapter is open |
 //!
 //! `exits` is `[{"name": "la", "quality": {"srtt_ms", "loss", "stalls"}}]`:
 //! the measured path quality behind the `auto` exit choice (see
@@ -71,6 +71,10 @@ pub struct TunSnapshot {
     pub interface: Option<String>,
     /// `absent` or `installed`.
     pub routes: &'static str,
+    /// The WinTun adapter's `NET_LUID` while it is open (Windows only). The
+    /// service renders its WFP tunnel permit only while this equals the live
+    /// adapter's LUID.
+    pub luid: Option<u64>,
 }
 
 impl TunSnapshot {
@@ -81,6 +85,7 @@ impl TunSnapshot {
         Self {
             interface: None,
             routes: Self::ABSENT,
+            luid: None,
         }
     }
 }
@@ -109,6 +114,11 @@ impl Control {
         tun.routes = routes;
     }
 
+    /// Publish the WinTun adapter's LUID, or `None` once it is closed.
+    pub fn set_tun_luid(&self, luid: Option<u64>) {
+        self.tun.lock().unwrap_or_else(|e| e.into_inner()).luid = luid;
+    }
+
     pub fn status(&self) -> Value {
         let s = self.dialer.status();
         let state = match s.posture {
@@ -124,7 +134,7 @@ impl Control {
             Posture::Disconnected => "disconnected",
         };
         let tun = self.tun.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        json!({
+        let mut body = json!({
             "state": state,
             "posture": posture,
             "exit_choice": s.choice.name(),
@@ -154,7 +164,13 @@ impl Control {
                 "interface": tun.interface,
                 "routes": tun.routes,
             },
-        })
+        });
+        // Top-level and only when known, so macOS status is unchanged and the
+        // Windows service reads absent as "no adapter".
+        if let Some(luid) = tun.luid {
+            body["tun_luid"] = json!(luid);
+        }
+        body
     }
 
     /// Dispatch one request. Returns (HTTP status, JSON body).
@@ -618,6 +634,14 @@ mod tests {
         let s = ctl.status();
         assert_eq!(s["tun"]["interface"], "utun3");
         assert_eq!(s["tun"]["routes"], "installed");
+        assert!(s.get("tun_luid").is_none(), "{s}");
+        // Above 2^53, so a lossy float encoding would change it.
+        let luid = 0x0006_0000_0100_0001_u64 | (1 << 60);
+        ctl.set_tun_luid(Some(luid));
+        let body = serde_json::to_string(&ctl.status()).unwrap();
+        assert!(body.contains(&format!("\"tun_luid\":{luid}")), "{body}");
+        ctl.set_tun_luid(None);
+        assert!(ctl.status().get("tun_luid").is_none());
     }
 
     #[test]

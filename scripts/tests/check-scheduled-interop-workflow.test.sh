@@ -490,6 +490,14 @@ expected_rust_checks="$(cat <<'EXPECTED'
         run: cargo fmt --all -- --check
       - name: Lint
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -W clippy::perf -W clippy::suspicious
+      - name: Lint Windows target
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq clang lld llvm
+          rustup target add --toolchain 1.96.0 x86_64-pc-windows-msvc
+          cargo install cargo-xwin --version 0.24.2 --locked
+          cargo xwin clippy --target x86_64-pc-windows-msvc --locked -p segue-wintun --all-targets -- -D warnings -W clippy::perf -W clippy::suspicious
+          cargo xwin clippy --target x86_64-pc-windows-msvc --locked -p segue-kernel -p segue-transport --lib --bins -- -D warnings -W clippy::perf -W clippy::suspicious
       - name: Test proprietary-kernel FFI skeleton
         run: cargo test -p segue-ffi --features proprietary-kernel
       - name: Replay fuzz seed corpora

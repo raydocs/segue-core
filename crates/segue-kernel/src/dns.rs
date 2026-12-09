@@ -182,7 +182,8 @@ impl SmartDns {
     }
 
     /// Pin domestic upstream sockets to this interface index. `0` clears it.
-    /// Used by macOS tun mode so a resolver query cannot re-enter the utun.
+    /// Used by tun mode (macOS and Windows) so a resolver query cannot
+    /// re-enter the tunnel.
     pub fn set_upstream_interface(&self, index: u32) {
         self.bind_if.store(index, Ordering::Relaxed);
     }
@@ -502,7 +503,14 @@ async fn exchange(server: SocketAddr, packet: &[u8], bind_if: u32) -> std::io::R
         use std::os::fd::AsRawFd;
         bind_upstream(sock.as_raw_fd(), bind_if, server)?;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        if bind_if != 0 && !server.ip().is_loopback() {
+            segue_transport::bind_socket_to_interface(sock.as_raw_socket(), bind_if)?;
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = bind_if;
     }
@@ -535,6 +543,11 @@ async fn exchange_tcp(server: SocketAddr, packet: &[u8], bind_if: u32) -> std::i
         {
             use std::os::fd::AsRawFd;
             bind_upstream(socket.as_raw_fd(), bind_if, server)?;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            segue_transport::bind_socket_to_interface(socket.as_raw_socket(), bind_if)?;
         }
         socket.connect(server).await?
     };

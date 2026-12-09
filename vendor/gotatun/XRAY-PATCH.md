@@ -22,6 +22,9 @@ call it; the upstream macOS-only exclusion otherwise fails `-D warnings` on
 those targets. It also gates privileged kernel-TUN integration tests on the
 `tun` feature they require, so the `ring,device` library tests compile on Linux
 without kernel-TUN support. The device, memory and protocol tests remain enabled.
+On Windows it gates the `wintun_bindings` error check in `tun/buffer.rs` on the
+`tun` feature that brings that crate in, so `ring,device` compiles for
+`x86_64-pc-windows-msvc`.
 No socket or packet behavior changes.
 The progress patch releases the peer/device locks after authenticated source
 validation and before waiting for inner IP receive capacity. This prevents a

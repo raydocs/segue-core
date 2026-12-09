@@ -1,0 +1,27 @@
+[package]
+name = "segue-wintun"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+# Segue's own code, written fresh: not MPL. See licenses/.
+license = "LicenseRef-Segue-Proprietary"
+repository.workspace = true
+publish = false
+description = "WinTun adapter, session and packet pump for segue-kernel's Windows tun mode"
+
+[dependencies]
+bytes.workspace = true
+segue-tun = { path = "../segue-tun" }
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

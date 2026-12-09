@@ -82,9 +82,11 @@ pub use reality_rustls::RustlsRealityTlsSessionProvider;
 pub use route_probe::{RouteFamilies, RouteProbe, SystemRouteProbe};
 pub(crate) use shadowtls::connect_shadow_tls_stream;
 pub use shadowtls::ShadowTlsConfig;
+#[cfg(windows)]
+pub use socket_options::bind_socket_to_interface;
 pub use socket_options::{
-    CustomSocketOption, SocketOptions, SocketOptionsProtector, SocketOptionsReport,
-    DEFAULT_TCP_KEEPALIVE_SECS,
+    unicast_if_value, CustomSocketOption, SocketOptions, SocketOptionsProtector,
+    SocketOptionsReport, DEFAULT_TCP_KEEPALIVE_SECS,
 };
 pub use system_records::{is_domain_name, RecordResolver, SrvRecord, SystemRecordResolver};
 pub use tls::{plain_tls_client_hello_bytes, TlsConnector, WarpTls};

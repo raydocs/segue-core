@@ -18,6 +18,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+#[cfg(unix)]
 use segue_engine::{TunFdClosePolicy, TunFdConfig, TunFdPacketFormat, TunFdRuntime};
 use segue_kernel::config::KernelConfig;
 use segue_kernel::control::{self, Control};
@@ -199,6 +200,7 @@ async fn run_session(config: &KernelConfig, log: &Log) -> Result<Code, RunFailur
                 Some(name.to_string()),
                 segue_kernel::control::TunSnapshot::INSTALLED,
             );
+            ctl.set_tun_luid(tun.luid());
         }
         tokio::spawn(control::serve(l, ctl));
     }
@@ -268,10 +270,22 @@ async fn run_session(config: &KernelConfig, log: &Log) -> Result<Code, RunFailur
         hidden: Default::default(),
         flows: Some(flows),
     });
+    #[cfg(unix)]
     let mut tun_task = match (tun.raw_fd(), config.tun.as_ref()) {
         (Some(fd), Some(addr)) => Some(drive_tun(fd, addr, kernel.clone(), smart)?),
         (Some(_), None) => return Err(RunFailure::tun("utun fd without a tun address")),
         _ => None,
+    };
+    #[cfg(windows)]
+    let mut tun_task = match (tun.wintun(), config.tun.as_ref()) {
+        (Some(session), Some(addr)) => Some(drive_tun(session, addr, kernel.clone(), smart)?),
+        (Some(_), None) => return Err(RunFailure::tun("wintun session without a tun address")),
+        _ => None,
+    };
+    #[cfg(not(any(unix, windows)))]
+    let mut tun_task: Option<TunDrive> = {
+        let _ = smart;
+        None
     };
     let stopped = tokio::select! {
         r = serve(listener, kernel) => Stop::Serve(r),
@@ -282,7 +296,7 @@ async fn run_session(config: &KernelConfig, log: &Log) -> Result<Code, RunFailur
     // shutdown() then removes the split routes and closes the utun fd.
     // SIGKILL skips this; the kernel closes the process's fds instead.
     if let Some(drive) = tun_task {
-        drive.runtime.stop().await;
+        drive.pump.stop().await;
         if !matches!(stopped, Stop::Tun(_)) {
             drive.handle.abort();
             let _ = drive.handle.await;
@@ -320,24 +334,73 @@ async fn run_session(config: &KernelConfig, log: &Log) -> Result<Code, RunFailur
 }
 
 struct TunDrive {
-    runtime: TunFdRuntime,
+    #[cfg(unix)]
+    pump: TunFdRuntime,
+    #[cfg(windows)]
+    pump: segue_wintun::WintunPump,
+    #[cfg(not(any(unix, windows)))]
+    pump: NoPump,
     handle: tokio::task::JoinHandle<io::Result<()>>,
 }
 
+#[cfg(not(any(unix, windows)))]
+struct NoPump;
+
+#[cfg(not(any(unix, windows)))]
+impl NoPump {
+    async fn stop(self) {}
+}
+
+/// The netstack task for `addr`, reading and writing `endpoint`.
+fn spawn_stack(
+    addr: &TunAddress,
+    endpoint: Arc<TunEndpoint>,
+    kernel: Arc<Kernel>,
+    dns: Option<Arc<SmartDns>>,
+) -> tokio::task::JoinHandle<io::Result<()>> {
+    let mut stack = TunStack::for_kernel(kernel, dns);
+    stack.config.mtu = addr.mtu as usize;
+    stack.config.v4_addr = addr.v4;
+    if let Some(v6) = &addr.v6 {
+        stack.config.v6_addr = v6.addr;
+    }
+    tokio::spawn(stack.run(endpoint))
+}
+
+fn tun_endpoint(addr: &TunAddress) -> Arc<TunEndpoint> {
+    Arc::new(TunEndpoint::new(TunConfig {
+        mtu: addr.mtu as usize,
+        queue_depth: 512,
+    }))
+}
+
+/// Windows: a WinTun ring session pumped into the same netstack.
+#[cfg(windows)]
+fn drive_tun(
+    session: Arc<segue_wintun::Session>,
+    addr: &TunAddress,
+    kernel: Arc<Kernel>,
+    dns: Option<Arc<SmartDns>>,
+) -> Result<TunDrive, RunFailure> {
+    let endpoint = tun_endpoint(addr);
+    let pump = segue_wintun::WintunPump::start(session, endpoint.clone())
+        .map_err(|e| RunFailure::tun(format!("wintun pump: {e}")))?;
+    let handle = spawn_stack(addr, endpoint, kernel, dns);
+    Ok(TunDrive { pump, handle })
+}
+
+#[cfg(unix)]
 fn drive_tun(
     fd: std::os::raw::c_int,
     addr: &TunAddress,
     kernel: Arc<Kernel>,
     dns: Option<Arc<SmartDns>>,
 ) -> Result<TunDrive, RunFailure> {
-    let endpoint = Arc::new(TunEndpoint::new(TunConfig {
-        mtu: addr.mtu as usize,
-        queue_depth: 512,
-    }));
+    let endpoint = tun_endpoint(addr);
     // Borrowed: this runtime duplicates the control fd and must not close
     // the caller's. `tun.shutdown` closes that fd after `runtime.stop()`
     // drops the duplicate.
-    let runtime = TunFdRuntime::start(
+    let pump = TunFdRuntime::start(
         TunFdConfig::new(
             fd,
             TunFdPacketFormat::DarwinUtun,
@@ -346,14 +409,8 @@ fn drive_tun(
         endpoint.clone(),
     )
     .map_err(|e| RunFailure::tun(format!("utun fd: {e}")))?;
-    let mut stack = TunStack::for_kernel(kernel, dns);
-    stack.config.mtu = addr.mtu as usize;
-    stack.config.v4_addr = addr.v4;
-    if let Some(v6) = &addr.v6 {
-        stack.config.v6_addr = v6.addr;
-    }
-    let handle = tokio::spawn(stack.run(endpoint));
-    Ok(TunDrive { runtime, handle })
+    let handle = spawn_stack(addr, endpoint, kernel, dns);
+    Ok(TunDrive { pump, handle })
 }
 
 /// The tun task, or a future that never completes when tun mode is off.
@@ -362,7 +419,18 @@ async fn wait_tun(drive: Option<&mut TunDrive>) -> io::Result<()> {
         std::future::pending::<()>().await;
         return Ok(());
     };
-    match (&mut drive.handle).await {
+    // On Windows a dead reader means the adapter carries nothing inbound:
+    // stop rather than look connected.
+    #[cfg(windows)]
+    let joined = tokio::select! {
+        r = &mut drive.handle => r,
+        () = drive.pump.reader_stopped() => {
+            return Err(io::Error::other("wintun session ended"));
+        }
+    };
+    #[cfg(not(windows))]
+    let joined = (&mut drive.handle).await;
+    match joined {
         Ok(result) => result,
         Err(e) => Err(io::Error::other(format!("tun task: {e}"))),
     }

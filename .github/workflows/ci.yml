@@ -383,6 +383,20 @@ jobs:
       - name: Lint
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -W clippy::perf -W clippy::suspicious
 
+      # Compiles the cfg(windows) halves (WinTun session, IP Helper routes,
+      # IP_UNICAST_IF) on every PR. aws-lc-sys builds C even under check, so
+      # cargo-xwin supplies clang-cl and the MSVC CRT/SDK headers; nothing is
+      # linked. Kernel and transport tests are left out: segue-bench (a kernel
+      # dev-dependency) and one transport test do not build for Windows.
+      - name: Lint Windows target
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq clang lld llvm
+          rustup target add --toolchain 1.96.0 x86_64-pc-windows-msvc
+          cargo install cargo-xwin --version 0.24.2 --locked
+          cargo xwin clippy --target x86_64-pc-windows-msvc --locked -p segue-wintun --all-targets -- -D warnings -W clippy::perf -W clippy::suspicious
+          cargo xwin clippy --target x86_64-pc-windows-msvc --locked -p segue-kernel -p segue-transport --lib --bins -- -D warnings -W clippy::perf -W clippy::suspicious
+
       - name: Test proprietary-kernel FFI skeleton
         run: cargo test -p segue-ffi --features proprietary-kernel
 
@@ -543,7 +557,7 @@ jobs:
           key: ${{ github.job }}
 
       - name: Test
-        run: cargo test --all-targets --locked -p segue-bench -p segue-cli -p segue-ffi -p segue-kernel -p segue-policy -p segue-proxy -p segue-relay -p segue-routing -p segue-runtime -p segue-session -p segue-tun -p segue-utls -p segue-vless-encryption -p segue-wireguard
+        run: cargo test --all-targets --locked -p segue-bench -p segue-cli -p segue-ffi -p segue-kernel -p segue-policy -p segue-proxy -p segue-relay -p segue-routing -p segue-runtime -p segue-session -p segue-tun -p segue-utls -p segue-vless-encryption -p segue-wintun -p segue-wireguard
 
   tproxy-linux:
     # The GitHub-hosted kernel does not ship the TPROXY modules this check
