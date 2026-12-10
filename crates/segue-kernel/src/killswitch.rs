@@ -11,11 +11,17 @@
 //! then the caller refuses it the same way it refuses a failed dial. UDP is
 //! not held: see [`admission`].
 //!
+//! Held flows wait for a valid session answer to restore the exit, but a
+//! held flow sends nothing: when no live session is moving data either, no
+//! answer would ever come. So one held flow at a time is let through as the
+//! pilot ([`wait_or_pilot`]): it dials through the tunnel like any
+//! proxied flow, and its OPENED restores the posture for the others.
+//!
 //! The invariant is structural: [`KillSwitch::verdict`] for a proxied
 //! action can only return [`Verdict::Proxy`], [`Verdict::Refuse`] or
 //! [`Verdict::Wait`]; no state maps it to [`Verdict::Direct`].
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -249,6 +255,63 @@ impl Drop for HoldGuard {
     }
 }
 
+/// The one held flow dialling as the pilot (see the module docs). Dropped
+/// when its dial has an answer; dropping it wakes the held flows, so the
+/// next one can take the slot if the exit is still down.
+pub struct PilotGuard {
+    busy: Arc<AtomicBool>,
+    notify: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl PilotGuard {
+    /// `None` while another pilot is dialling.
+    pub fn try_acquire(
+        busy: &Arc<AtomicBool>,
+        notify: Option<Arc<tokio::sync::Notify>>,
+    ) -> Option<Self> {
+        busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self {
+                busy: busy.clone(),
+                notify,
+            })
+    }
+}
+
+impl Drop for PilotGuard {
+    fn drop(&mut self) {
+        self.busy.store(false, Ordering::Release);
+        if let Some(n) = &self.notify {
+            n.notify_waiters();
+        }
+    }
+}
+
+/// Hold a flow for `action` like [`wait_out_notified`], but let it through
+/// as the pilot when `pilot` grants the slot while the verdict is
+/// [`Verdict::Wait`]. The guard comes back with the verdict; keep it until
+/// the dial has an answer.
+pub async fn wait_or_pilot(
+    notify: Option<&tokio::sync::Notify>,
+    action: &Action,
+    mut current: impl FnMut() -> Verdict,
+    mut pilot: impl FnMut() -> Option<PilotGuard>,
+) -> (Verdict, Option<PilotGuard>) {
+    let mut granted = None;
+    let verdict = wait_out_notified(notify, || {
+        let verdict = current();
+        if let (Verdict::Wait, Action::Proxy(tag)) = (&verdict, action) {
+            if let Some(guard) = pilot() {
+                granted = Some(guard);
+                return Verdict::Proxy(tag.clone());
+            }
+        }
+        verdict
+    })
+    .await;
+    (verdict, granted)
+}
+
 /// Re-read `current` until it is no longer [`Verdict::Wait`], or
 /// [`WAIT_DEADLINE`] has passed (then [`Verdict::Refuse`]).
 pub async fn wait_out(current: impl FnMut() -> Verdict) -> Verdict {
@@ -302,6 +365,11 @@ pub trait FlowPosture: Send + Sync {
     fn protection(&self, tag: &str) -> Option<Protection>;
     fn try_hold(&self) -> Option<HoldGuard>;
     fn posture_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        None
+    }
+    /// The pilot slot for a held flow (see [`wait_or_pilot`]). `None` when
+    /// another pilot is dialling, or there is no session layer to restore.
+    fn try_pilot(&self) -> Option<PilotGuard> {
         None
     }
 }
@@ -715,6 +783,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_held_flow_dials_as_the_pilot_while_the_exit_stays_down() {
+        // Nothing else restores the exit: held flows that only wait would
+        // wait out the deadline, flow after flow.
+        let busy = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let action = Action::Proxy("overseas".into());
+        let held = |busy: Arc<AtomicBool>, notify: Arc<tokio::sync::Notify>| {
+            let action = action.clone();
+            tokio::spawn(async move {
+                let pilot = || PilotGuard::try_acquire(&busy, Some(notify.clone()));
+                wait_or_pilot(
+                    Some(&notify),
+                    &action,
+                    || decide(Posture::Reconnecting, &action, Protection::Wait),
+                    pilot,
+                )
+                .await
+            })
+        };
+        let (verdict, first) = held(busy.clone(), notify.clone()).await.unwrap();
+        assert_eq!(verdict, Verdict::Proxy("overseas".into()));
+        let first = first.expect("the first held flow is the pilot");
+        let second = held(busy.clone(), notify.clone());
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!second.is_finished(), "two pilots at once");
+        // The pilot's dial failed: the next held flow takes the slot.
+        drop(first);
+        let (verdict, pilot) = second.await.unwrap();
+        assert_eq!(verdict, Verdict::Proxy("overseas".into()));
+        assert!(pilot.is_some());
+        // A strict route is refused, never piloted.
+        let (verdict, pilot) = wait_or_pilot(
+            None,
+            &action,
+            || decide(Posture::Reconnecting, &action, Protection::Strict),
+            || PilotGuard::try_acquire(&Arc::new(AtomicBool::new(false)), None),
+        )
+        .await;
+        assert_eq!(verdict, Verdict::Refuse);
+        assert!(pilot.is_none());
     }
 
     #[tokio::test]

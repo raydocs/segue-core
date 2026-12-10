@@ -119,6 +119,10 @@ impl Kernel {
     pub(crate) fn try_hold(&self) -> Option<HoldGuard> {
         self.flows.as_ref().and_then(|src| src.try_hold())
     }
+
+    pub(crate) fn try_pilot(&self) -> Option<killswitch::PilotGuard> {
+        self.flows.as_ref().and_then(|src| src.try_pilot())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -248,11 +252,13 @@ async fn connect_then_reply(
     };
     // Held, not refused, while the kill switch says Wait. The SOCKS success
     // is still sent only after the dial, so a deadline is a normal refusal.
-    if !kill_switch_allows(kernel, action).await {
+    let Some(pilot) = kill_switch_allows(kernel, action).await else {
         reply(&mut conn, REP_HOST_UNREACHABLE).await?;
         return Ok(());
-    }
-    let upstream = match dial(kernel, tag, &addr, port, ai_reason.as_deref()).await {
+    };
+    let upstream = dial(kernel, tag, &addr, port, ai_reason.as_deref()).await;
+    drop(pilot);
+    let upstream = match upstream {
         Some(stream) => stream,
         None => {
             reply(&mut conn, REP_HOST_UNREACHABLE).await?;
@@ -277,26 +283,33 @@ async fn splice(mut conn: TcpStream, mut upstream: Stream) -> Result<(), Fail> {
     }
 }
 
-/// `false`: refuse the way a failed dial is refused. [`Admission::Hold`]
+/// `None`: refuse the way a failed dial is refused. [`Admission::Hold`]
 /// waits until the posture leaves Wait or the per-flow deadline passes,
-/// then refuses if it is still not a dial.
-async fn kill_switch_allows(kernel: &Kernel, action: &Action) -> bool {
+/// then refuses if it is still not a dial. `Some(Some(_))`: this flow dials
+/// as the pilot; keep the guard until the dial has an answer.
+async fn kill_switch_allows(
+    kernel: &Kernel,
+    action: &Action,
+) -> Option<Option<killswitch::PilotGuard>> {
     match kernel.preview(action, false) {
-        Admission::Proceed => true,
-        Admission::Refuse => false,
+        Admission::Proceed => Some(None),
+        Admission::Refuse => None,
         Admission::Hold => {
-            let Some(guard) = kernel.try_hold() else {
-                return false;
-            };
+            let guard = kernel.try_hold()?;
             let notify = kernel.flows.as_ref().and_then(|f| f.posture_notify());
-            let verdict =
-                killswitch::wait_out_notified(notify.as_deref(), || kernel.verdict_of(action))
-                    .await;
+            let (verdict, pilot) = killswitch::wait_or_pilot(
+                notify.as_deref(),
+                action,
+                || kernel.verdict_of(action),
+                || kernel.try_pilot(),
+            )
+            .await;
             drop(guard);
             matches!(
                 verdict,
                 killswitch::Verdict::Proxy(_) | killswitch::Verdict::Direct
             )
+            .then_some(pilot)
         }
     }
 }
@@ -398,11 +411,11 @@ async fn sniffed(
     // The success reply is already out (the handshake had to complete to
     // sniff). A wait holds the flow; a refusal or a deadline resets it,
     // the same as a dial that fails after the early success.
-    if !kill_switch_allows(kernel, &action).await {
+    let Some(pilot) = kill_switch_allows(kernel, &action).await else {
         return reset(conn);
-    }
+    };
     let tag = choice.tag.as_deref();
-    let Some((mut upstream, consumed)) = dial_with_first_data(
+    let dialed = dial_with_first_data(
         kernel,
         tag,
         &choice.target,
@@ -410,8 +423,9 @@ async fn sniffed(
         &first,
         choice.ai_reason.as_deref(),
     )
-    .await
-    else {
+    .await;
+    drop(pilot);
+    let Some((mut upstream, consumed)) = dialed else {
         return reset(conn);
     };
     if consumed < first.len() && upstream.write_all(&first[consumed..]).await.is_err() {
