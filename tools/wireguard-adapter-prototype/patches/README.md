@@ -54,7 +54,7 @@ lifetime guarantee. Caller JSON/string buffers also remain caller-owned; the
 runtime guarantees redaction and cleanup for its decoded key owners, not removal
 of every compiler/crypto temporary or memory locking against swap/core dumps.
 
-The shared guard verifies all four patches with zero fuzz, compares the vendor tree,
+The shared guard verifies all five patches with zero fuzz, compares the vendor tree,
 runs all 90 engine tests, and tests PSK TCP/UDP and failed authentication against
 Xray-core v26.7.28. Algorithm code and both upstream reference revisions remain
 unchanged.
@@ -74,9 +74,21 @@ feature so `ring,device` compiles for `x86_64-pc-windows-msvc`.
 
 ## Receive backpressure patch
 
-Apply [gotatun-mobile-progress.patch](gotatun-mobile-progress.patch) last. A full
+Apply [gotatun-mobile-progress.patch](gotatun-mobile-progress.patch) fourth. A full
 inner IP receive queue must not hold the peer encryption lock: draining that
 queue can require outgoing TCP ACKs through the same peer. Release the peer and
 device locks after authentication/allowed-IP validation, before awaiting delivery.
 Packet and queue budgets are unchanged. The regression test saturates the bounded
 receive path and verifies that reverse traffic still arrives without draining it.
+
+## Oversized Windows datagram patch
+
+Apply [gotatun-windows-oversized-udp.patch](gotatun-windows-oversized-udp.patch)
+last. It is upstream commit
+[`891e2137`](https://github.com/mullvad/gotatun/commit/891e2137bb4b42e50b6af59dfffe51de6494f55c)
+(gotatun 0.10.0) unchanged, the fix for RUSTSEC-2026-0663: on Windows a
+datagram larger than the receive buffer fails with `WSAEMSGSIZE`, and the
+socket's receive returned that error, which ended inbound processing for
+every peer. It now discards the datagram and keeps receiving. Segue's
+runtime supplies its own UDP transport, which carries the same handling
+(`crates/segue-wireguard/src/io.rs`).
