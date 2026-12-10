@@ -1,20 +1,17 @@
-# Repository write scope
+# Segue Core
 
-Write access is restricted to these repositories:
+## Repository write scope
+- Write access covers `raydocs/segue-core` and `raydocs/segue-app` (and their worktrees): source edits, commits, branch pushes, pull requests, issues, and workflow dispatches.
+- Reading other repositories is allowed when relevant to the task. Writing to any repository outside the two above requires explicit user instruction.
+- Verify the target repository (explicit path or `--repo`) before any write operation. Never push directly to `main`.
 
-- `raydocs/segue-core` (`/Users/ruirui/Downloads/segue-core` and its worktrees).
-- `raydocs/xray-rust-mobile` and its worktrees.
-- `raydocs/xray-rust-kmp` and its worktrees.
-
-Reading other repositories is allowed when relevant to the task, including
-inspecting code, searching, comparing implementations, and fetching reference
-material.
-
-Keep repository modifications and GitHub write operations within the three
-repositories above. This includes source edits, commits, pushes, branch/tag
-changes, pull-request or issue changes, workflow dispatches, and releases.
-Writing to another repository requires a new explicit instruction from the user.
-
-Before a write operation, verify the target repository. Use an explicit
-repository path or `--repo` argument where available; broader account access
-does not authorize writes to other repositories.
+## Repo rules and validation
+- Public clean-room repo (MPL-2.0): never commit secrets, live keys/endpoints, or real user data (synthetic RFC 5737/3849 and `.example` only). Keep `Cargo.lock` committed.
+- Default Rust validation (`rust-toolchain.toml` pins `1.96.0`; Go `1.27.4` for oracle scripts under `scripts/`; see `CONTRIBUTING.md`):
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -W clippy::perf -W clippy::suspicious`
+  - `cargo test --workspace --exclude segue-fuzz --all-targets --locked` (never run `--all-targets` on `segue-fuzz`, which launches libFuzzer mains)
+- Windows cross-lint (same as CI `rust-checks`): `cargo xwin clippy --target x86_64-pc-windows-msvc --locked -p segue-wintun --all-targets -- -D warnings -W clippy::perf -W clippy::suspicious` and `-p segue-kernel -p segue-transport --lib --bins`. On Windows hosts, `segue-kernel` test targets do not build (`segue-bench` uses Unix `getrusage`); build with `cargo build --release -p segue-kernel -p segue-relay` and keep `wintun.dll` 0.14.1 next to `segue-kernel.exe`.
+- Configuration changes must regenerate `docs/config-contract.json` (`cargo run --locked -p segue-config --example config_contract`).
+- Shared contracts with `raydocs/segue-app`: `crates/segue-kernel/data/ai-lock.txt`, `GET /v1/status` (`tun_luid`), and the WinTun adapter GUID; coordinate changes across both repos.
+- Any edit to `.github/workflows/ci.yml` must pass `bash scripts/tests/check-prerelease-workflow.test.sh`, `bash scripts/tests/check-scheduled-interop-workflow.test.sh`, and `python3 -m unittest scripts.tests.test_candidate_ci`.

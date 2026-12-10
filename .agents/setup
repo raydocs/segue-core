@@ -99,14 +99,9 @@ if ! grep -Fq "$guidance_marker" "$guidance" 2>/dev/null; then
   cat >> "$guidance" <<EOF
 
 $guidance_marker
-## segue-core toolchain notes
-- Rust is pinned to $RUST_VERSION (rust-toolchain.toml); cargo/clippy/rustfmt are on PATH.
-- Go $GO_VERSION is at $GO_ROOT/bin for the oracle/interop scripts under scripts/.
-- Run all cargo commands from the repository root; dependency builds target the root disk.
-- Default validation (see CONTRIBUTING.md):
-    cargo fmt --all -- --check
-    cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -W clippy::perf -W clippy::suspicious
-    cargo test --workspace --exclude segue-fuzz --all-targets --locked
+## segue-core orb notes
+- Rust $RUST_VERSION (cargo, clippy, rustfmt) and Go $GO_VERSION ($GO_ROOT/bin) are preinstalled on PATH.
+- Run cargo commands from the repository root; dependency builds target the root disk. See repo AGENTS.md and CONTRIBUTING.md for validation commands.
 EOF
 fi
 

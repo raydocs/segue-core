@@ -1282,15 +1282,16 @@ jobs:
         run: |
           cache="${SEGUE_CI_CACHE:-$RUNNER_TEMP/segue-ci-cache}"
           flavour=release
+          # The release profile's strip = "symbols" strips host proc-macro
+          # dylibs on macOS, causing E0463 ("can't find crate for
+          # `zeroize_derive`", etc.) on both PR and release builds. Host code
+          # only; shipping target staticlibs stay stripped.
+          echo "CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none" >> "$GITHUB_ENV"
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
             flavour=pr
             {
               echo "CARGO_PROFILE_RELEASE_LTO=false"
               echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16"
-              # Without LTO the release profile's strip = "symbols" also
-              # strips proc-macro dylibs, and rustc then reports E0463
-              # "can't find crate for `zeroize_derive`". Host code only.
-              echo "CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none"
             } >> "$GITHUB_ENV"
           fi
           mkdir -p "$cache"
@@ -1299,8 +1300,17 @@ jobs:
             echo "build cache over 150 GiB; clearing it"
             rm -rf "${cache:?}"/*
           fi
+          cargo_cache="$cache/apple-cargo-$flavour"
+          # One-time reset of caches populated before build-override strip=none
+          # applied to release builds (stale stripped proc-macro dylibs).
+          if [[ "$flavour" == "release" && -d "$cargo_cache" && ! -f "$cargo_cache/.build-override-strip-none" ]]; then
+            echo "clearing pre-fix release cargo cache (stripped proc-macro dylibs)"
+            rm -rf "${cargo_cache:?}"
+          fi
+          mkdir -p "$cargo_cache"
+          touch "$cargo_cache/.build-override-strip-none"
           {
-            echo "APPLE_CARGO_TARGET_DIR=$cache/apple-cargo-$flavour"
+            echo "APPLE_CARGO_TARGET_DIR=$cargo_cache"
             echo "SEGUE_SWIFTPM_SCRATCH=$cache/swiftpm-$flavour"
             echo "SEGUE_SWIFTPM_HOME=$cache/swiftpm-home"
             echo "SEGUE_CLANG_MODULE_CACHE=$cache/clang-module-cache"
