@@ -13,6 +13,7 @@
 //! below Xray-core's 60 s wait for the first VLESS request after the TLS
 //! handshake, and one the server closed while parked is dropped when taken.
 //! A network change drops it at once: it may still look open on the old path.
+//! A dial that started before the change is dropped when it finishes.
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -40,6 +41,9 @@ struct Inner {
     slot: Option<(BoxCarrier, Instant)>,
     used: Option<Instant>,
     filling: bool,
+    /// Network changes so far; a carrier dialed under an older one is
+    /// on a dead path.
+    network: u64,
 }
 
 impl Warm {
@@ -55,12 +59,17 @@ impl Warm {
         (at.elapsed() < TTL && !closed(&mut carrier)).then_some(carrier)
     }
 
-    /// Park `carrier` (from a connect probe) unless one is parked already.
-    /// Counts as a use.
-    pub(crate) fn park(&self, carrier: BoxCarrier) {
+    /// The network a dial starting now is on, for [`Warm::park`].
+    pub(crate) fn network(&self) -> u64 {
+        self.inner.lock().unwrap().network
+    }
+
+    /// Park `carrier` (from a connect probe dialed on `network`) unless one
+    /// is parked already or the network changed since. Counts as a use.
+    pub(crate) fn park(&self, carrier: BoxCarrier, network: u64) {
         let mut g = self.inner.lock().unwrap();
         g.used = Some(Instant::now());
-        if g.slot.is_none() {
+        if g.slot.is_none() && g.network == network {
             g.slot = Some((carrier, Instant::now()));
         }
     }
@@ -70,10 +79,14 @@ impl Warm {
         self.inner.lock().unwrap().slot.is_some()
     }
 
-    /// Drop the parked carrier (the network path changed). The fill task,
-    /// if running, dials a new one on the new path.
+    /// Drop the parked carrier and any dial in flight (the network path
+    /// changed). The fill task, if running, dials a new one on the new path.
     pub(crate) fn discard(&self) {
-        let parked = self.inner.lock().unwrap().slot.take();
+        let parked = {
+            let mut g = self.inner.lock().unwrap();
+            g.network = g.network.wrapping_add(1);
+            g.slot.take()
+        };
         if parked.is_some() {
             self.taken.notify_one();
         }
@@ -101,11 +114,12 @@ impl Warm {
                 if *off.borrow() {
                     break;
                 }
-                let (expires, wanted) = {
+                let (expires, wanted, network) = {
                     let g = warm.inner.lock().unwrap();
                     (
                         g.slot.as_ref().map(|(_, at)| *at + TTL),
                         g.used.is_some_and(|u| u.elapsed() < WINDOW),
+                        g.network,
                     )
                 };
                 let Some(expires) = expires else {
@@ -115,7 +129,7 @@ impl Warm {
                     match dial().await {
                         Ok(carrier) => {
                             let mut g = warm.inner.lock().unwrap();
-                            if g.slot.is_none() {
+                            if g.slot.is_none() && g.network == network {
                                 g.slot = Some((carrier, Instant::now()));
                             }
                         }
@@ -154,4 +168,46 @@ fn closed(carrier: &mut BoxCarrier) -> bool {
         Pin::new(carrier).poll_read(&mut cx, &mut buf),
         Poll::Pending
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// A dial started on the old network and finishing after `discard` is
+    /// dropped, and the fill task dials again on the new one.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_finishing_after_discard_is_not_parked() {
+        let warm = Arc::new(Warm::default());
+        warm.touch();
+        let dials = Arc::new(AtomicUsize::new(0));
+        let dial: Connector = {
+            let dials = Arc::clone(&dials);
+            Arc::new(move || {
+                let n = dials.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if n == 0 {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    let (carrier, peer) = tokio::io::duplex(64);
+                    std::mem::forget(peer);
+                    Ok(Box::new(carrier) as BoxCarrier)
+                })
+            })
+        };
+        let (_off_tx, off) = watch::channel(false);
+        warm.fill(dial, off);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+        warm.discard();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(warm.parked());
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            2,
+            "the carrier dialed before the network change was parked"
+        );
+    }
 }

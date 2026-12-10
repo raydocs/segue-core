@@ -2562,6 +2562,28 @@ async fn a_new_session_takes_the_carrier_dialed_ahead() {
     roundtrip(second).await;
 }
 
+/// A connect probe dialed on the old network and finishing after a network
+/// change does not park its carrier: the next session would take a carrier
+/// on the dead path.
+#[tokio::test(start_paused = true)]
+async fn a_probe_dialed_before_a_network_change_is_not_parked() {
+    let Lab {
+        d, la_hang_next, ..
+    } = lab();
+    let d = Arc::new(d.with_warm_carrier(true));
+    d.set_exit("la").unwrap();
+    *la_hang_next.lock().unwrap() = Some(Duration::from_secs(1));
+    let probe = tokio::spawn({
+        let d = Arc::clone(&d);
+        // Checked before yielding, ahead of any dial on the new network.
+        async move { d.probe().await.map(|()| d.warm[0].parked()) }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    d.on_network_change();
+    let parked = probe.await.unwrap().unwrap();
+    assert!(!parked, "a carrier from the old network was parked");
+}
+
 /// Both attempts of one race fail: the exit is marked failed once, not
 /// once per attempt.
 #[tokio::test(start_paused = true)]

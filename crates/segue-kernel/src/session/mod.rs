@@ -992,10 +992,11 @@ impl KernelDialer {
                 }
                 (st.pick(), st.choice.is_none())
             };
+            let network = self.warm[i].network();
             match (self.connector(i))().await {
                 Ok(carrier) => {
                     if self.warm_carrier {
-                        self.warm[i].park(carrier);
+                        self.warm[i].park(carrier, network);
                         self.warm[i].fill(self.warm_dial(i), self.off.subscribe());
                     }
                     return Ok(());
