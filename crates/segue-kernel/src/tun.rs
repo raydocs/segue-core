@@ -1050,6 +1050,10 @@ pub enum FlowGone {
 /// Blocks a flow holds for its rings. An empty ring still keeps one block
 /// reserved, so a ring released while idle always comes back without
 /// asking the pool (and the receive window never stays closed).
+/// Longest the netstack sleeps while it has flows: their timeouts and the
+/// UDP sweep are checked at this granularity.
+const TIMER_TICK: Duration = Duration::from_secs(1);
+
 fn ring_blocks(rx: usize, tx: usize) -> usize {
     blocks_for(rx).max(1) + blocks_for(tx).max(1)
 }
@@ -1611,9 +1615,16 @@ impl Netstack {
     }
 
     /// How long until [`Self::poll`] must run again (`None`: only on input).
+    /// While any flow exists, at most a second, for the idle, half-close and
+    /// UDP timeouts; with none, nothing is due, so an idle tunnel does not
+    /// wake every second.
     pub fn poll_delay(&mut self, now: Instant) -> Option<Duration> {
         let ts = self.ts(now);
-        self.iface.poll_delay(ts, &self.sockets).map(Duration::from)
+        let due = self.iface.poll_delay(ts, &self.sockets).map(Duration::from);
+        if self.tcp.is_empty() && self.udp.is_empty() {
+            return due;
+        }
+        Some(due.map_or(TIMER_TICK, |d| d.min(TIMER_TICK)))
     }
 
     pub fn pop_output(&mut self) -> Option<Bytes> {
@@ -2496,10 +2507,7 @@ impl TunStack {
             while let Some(pkt) = stack.pop_output() {
                 io.send(pkt).await?;
             }
-            let delay = stack
-                .poll_delay(now)
-                .unwrap_or(Duration::from_secs(1))
-                .min(Duration::from_secs(1));
+            let delay = stack.poll_delay(now);
             tokio::select! {
                 pkt = io.recv() => {
                     let pkt = pkt?;
@@ -2537,9 +2545,16 @@ impl TunStack {
                 }
                 _ = ctx.notify.notified() => {}
                 _ = ctx.pool.freed(), if starved => {}
-                _ = tokio::time::sleep(delay) => {}
+                _ = sleep_or_pending(delay) => {}
             }
         }
+    }
+}
+
+async fn sleep_or_pending(delay: Option<Duration>) {
+    match delay {
+        Some(d) => tokio::time::sleep(d).await,
+        None => std::future::pending().await,
     }
 }
 

@@ -632,6 +632,24 @@ fn abort_after_accept_sends_rst_and_reaps_flow() {
 }
 
 #[test]
+fn timer_runs_only_while_flows_exist() {
+    let now = Instant::now();
+    let mut empty = Netstack::new(NetstackConfig::default(), now);
+    assert_eq!(empty.poll_delay(now), None, "idle stack with no flows woke");
+    let (mut stack, id, _, _) = handshake(NetstackConfig::default(), CLIENT4, SITE4);
+    let now = Instant::now();
+    let d = stack
+        .poll_delay(now)
+        .expect("a flow needs its timeouts checked");
+    assert!(d <= Duration::from_secs(1), "{d:?}");
+    stack.tcp_abort(id).unwrap();
+    stack.poll(now);
+    drain(&mut stack);
+    assert_eq!(stack.tcp_flows(), 0);
+    assert_eq!(stack.poll_delay(now), None);
+}
+
+#[test]
 fn fin_from_application_is_seen_and_close_completes() {
     let (mut stack, id, cseq, sseq) = handshake(NetstackConfig::default(), CLIENT4, SITE4);
     let now = Instant::now();
