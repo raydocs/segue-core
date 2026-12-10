@@ -73,6 +73,7 @@ use tokio::task::JoinHandle;
 mod choice;
 pub use choice::AutoChoice;
 mod race;
+mod warm;
 
 use crate::dial::{Datagrams, DialError, Dialer};
 
@@ -453,6 +454,10 @@ pub struct KernelDialer {
     /// is dropped. A later change can install a sender to park that stream
     /// as a warm carrier.
     spare: Option<mpsc::Sender<BoxCarrier>>,
+    /// Per exit, same order as `exits`: a carrier dialed ahead
+    /// ([`warm`]). Used only when `warm_carrier` is on.
+    warm: Vec<Arc<warm::Warm>>,
+    warm_carrier: bool,
     /// AI sessions keep a standby carrier. Default on.
     standby_ai: bool,
     /// Standby dials started (one per dial, not per raced attempt).
@@ -568,6 +573,8 @@ impl KernelDialer {
             race_second_started: Arc::new(AtomicU64::new(0)),
             race_second_won: Arc::new(AtomicU64::new(0)),
             spare: None,
+            warm: (0..exits_len).map(|_| Arc::default()).collect(),
+            warm_carrier: false,
             standby_ai: true,
             standby_dials: Arc::new(AtomicU64::new(0)),
             standby_bound: Arc::new(AtomicU64::new(0)),
@@ -599,6 +606,14 @@ impl KernelDialer {
     /// `on`. Default is on. Other sessions never dial one.
     pub fn with_standby_ai(mut self, on: bool) -> Self {
         self.standby_ai = on;
+        self
+    }
+
+    /// Keep one carrier dialed ahead per exit while it is in use, so a new
+    /// session or RESUME skips the carrier's TCP and TLS handshakes. Off by
+    /// default; the kernel binary turns it on.
+    pub fn with_warm_carrier(mut self, on: bool) -> Self {
+        self.warm_carrier = on;
         self
     }
 
@@ -931,6 +946,10 @@ impl KernelDialer {
     /// with `RESUME`. AI exit pinning (`ai_pin`) is preserved.
     pub fn on_network_change(&self) {
         self.engine.on_network_change();
+        // A carrier parked on the old path may not have noticed it is gone.
+        for w in &self.warm {
+            w.discard();
+        }
         {
             let mut st = self.state.lock().unwrap();
             if st.user_off || st.revoked.is_some() {
@@ -974,7 +993,13 @@ impl KernelDialer {
                 (st.pick(), st.choice.is_none())
             };
             match (self.connector(i))().await {
-                Ok(_) => return Ok(()),
+                Ok(carrier) => {
+                    if self.warm_carrier {
+                        self.warm[i].park(carrier);
+                        self.warm[i].fill(self.warm_dial(i), self.off.subscribe());
+                    }
+                    return Ok(());
+                }
                 Err(e) => last = DialError(format!("probe {}: {e}", self.exits[i].name)),
             }
             if !auto {
@@ -1127,6 +1152,13 @@ impl KernelDialer {
                 .unwrap_or_else(|| self.exits[i].carrier.clone())
         };
         let relay = self.exits[i].relay;
+        let warm = (report && self.warm_carrier).then(|| {
+            (
+                self.warm[i].clone(),
+                self.warm_dial(i),
+                self.off.subscribe(),
+            )
+        });
         let second_started = Arc::clone(&self.race_second_started);
         let second_won = Arc::clone(&self.race_second_won);
         let spare = self.spare.clone();
@@ -1135,6 +1167,7 @@ impl KernelDialer {
             let engine = engine.clone();
             let state = state.clone();
             let carrier = carrier.clone();
+            let warm = warm.clone();
             let second_started = Arc::clone(&second_started);
             let second_won = Arc::clone(&second_won);
             let spare = spare.clone();
@@ -1165,6 +1198,12 @@ impl KernelDialer {
                         Ok(Err(e)) => Err(std::io::Error::other(e.0)),
                         Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
                     };
+                }
+                if let Some((warm, dial, off)) = &warm {
+                    if let Some(parked) = warm.take() {
+                        warm.fill(dial.clone(), off.clone());
+                        return Ok(parked);
+                    }
                 }
                 // The exit's smoothed RTT, copied out so the race does not
                 // hold the state lock. Unknown until the first control PING.
@@ -1225,7 +1264,36 @@ impl KernelDialer {
                     }
                 };
                 on_spare(&spare, loser);
+                if let (Ok(_), Some((warm, dial, off))) = (&result, &warm) {
+                    warm.touch();
+                    warm.fill(dial.clone(), off.clone());
+                }
                 result
+            })
+        })
+    }
+
+    /// A plain carrier dial for [`warm::Warm::fill`]: no race, and no
+    /// effect on the exit's health.
+    fn warm_dial(&self, i: usize) -> Connector {
+        let engine = self.engine.clone();
+        let carrier = self.exits[i].carrier.clone();
+        let relay = self.exits[i].relay;
+        Arc::new(move || {
+            let engine = engine.clone();
+            let carrier = carrier.clone();
+            Box::pin(async move {
+                let target = TargetAddr::Ip(relay.ip());
+                match tokio::time::timeout(
+                    CARRIER_TIMEOUT,
+                    engine.dial(Some(&carrier), &target, relay.port()),
+                )
+                .await
+                {
+                    Ok(Ok(stream)) => Ok(Box::new(stream) as BoxCarrier),
+                    Ok(Err(e)) => Err(std::io::Error::other(e.0)),
+                    Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
+                }
             })
         })
     }

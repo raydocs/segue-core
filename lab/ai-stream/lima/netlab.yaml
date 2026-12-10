@@ -1,0 +1,27 @@
+minimumLimaVersion: "2.0.0"
+vmType: vz
+images:
+- location: "https://cloud-images.ubuntu.com/releases/noble/release/ubuntu-24.04-server-cloudimg-arm64.img"
+  arch: "aarch64"
+cpus: 4
+memory: "4GiB"
+disk: "20GiB"
+mounts:
+# Set to $LAB: the VM runs the node from there.
+- location: "/path/to/lab"
+  writable: true
+networks:
+- vzNAT: true
+containerd:
+  system: false
+  user: false
+provision:
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eux
+    apt-get -qq update && apt-get -qq install -y nginx
+    systemctl disable --now nginx
+    v=1.15.0-alpha.13
+    curl -sSL "https://github.com/SagerNet/sing-box/releases/download/v$v/sing-box-$v-linux-arm64.tar.gz" | tar xz -C /tmp
+    install /tmp/sing-box-$v-linux-arm64/sing-box /usr/local/bin/
