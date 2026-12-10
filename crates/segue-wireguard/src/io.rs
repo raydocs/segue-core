@@ -17,13 +17,24 @@ use tokio::{
     net::UdpSocket,
     sync::{mpsc, watch, Notify},
 };
-/// Windows reports a datagram larger than the receive buffer as
-/// `WSAEMSGSIZE` and discards its remainder; the socket stays usable. Other
-/// systems truncate it silently, and WireGuard's authentication drops it.
-fn oversized_datagram(error: &io::Error) -> bool {
-    /// `WSAEMSGSIZE` from winsock2.h.
+/// A receive error that costs one datagram, not the socket. Windows reports
+/// a datagram larger than the receive buffer as `WSAEMSGSIZE` and discards
+/// its remainder (RUSTSEC-2026-0663). It also reports an ICMP error that an
+/// earlier send drew, such as port unreachable while the server restarts,
+/// on the next receive of an unconnected socket: `WSAECONNRESET`, or
+/// `WSAENETRESET` for an expired TTL. Other systems truncate an oversized
+/// datagram silently, and WireGuard's authentication drops it, and they do
+/// not report ICMP errors on an unconnected socket.
+fn dropped_datagram(error: &io::Error) -> bool {
+    /// From winsock2.h.
     const WSAEMSGSIZE: i32 = 10040;
-    cfg!(windows) && error.raw_os_error() == Some(WSAEMSGSIZE)
+    const WSAENETRESET: i32 = 10052;
+    const WSAECONNRESET: i32 = 10054;
+    cfg!(windows)
+        && matches!(
+            error.raw_os_error(),
+            Some(WSAEMSGSIZE | WSAENETRESET | WSAECONNRESET)
+        )
 }
 
 fn closed() -> io::Error {
@@ -352,10 +363,9 @@ impl UdpRecv for Udp {
                     std::task::Poll::Pending
                 }) => match result {
                     Ok(received) => break received,
-                    // One datagram too large for the buffer, not a dead
-                    // socket: returning the error would end the device's
-                    // receive task for good (RUSTSEC-2026-0663).
-                    Err(error) if oversized_datagram(&error) => {
+                    // One lost datagram, not a dead socket: returning the
+                    // error would end the device's receive task for good.
+                    Err(error) if dropped_datagram(&error) => {
                         tokio::task::yield_now().await;
                     }
                     Err(error) => return Err(error),
