@@ -17,6 +17,15 @@ use tokio::{
     net::UdpSocket,
     sync::{mpsc, watch, Notify},
 };
+/// Windows reports a datagram larger than the receive buffer as
+/// `WSAEMSGSIZE` and discards its remainder; the socket stays usable. Other
+/// systems truncate it silently, and WireGuard's authentication drops it.
+fn oversized_datagram(error: &io::Error) -> bool {
+    /// `WSAEMSGSIZE` from winsock2.h.
+    const WSAEMSGSIZE: i32 = 10040;
+    cfg!(windows) && error.raw_os_error() == Some(WSAEMSGSIZE)
+}
+
 fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "WireGuard closed")
 }
@@ -341,7 +350,16 @@ impl UdpRecv for Udp {
                         }
                     }
                     std::task::Poll::Pending
-                }) => break result?,
+                }) => match result {
+                    Ok(received) => break received,
+                    // One datagram too large for the buffer, not a dead
+                    // socket: returning the error would end the device's
+                    // receive task for good (RUSTSEC-2026-0663).
+                    Err(error) if oversized_datagram(&error) => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(error) => return Err(error),
+                },
             }
         };
         packet.truncate(n);
