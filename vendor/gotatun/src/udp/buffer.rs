@@ -148,6 +148,12 @@ pub struct BufferedUdpReceive {
 
 impl BufferedUdpReceive {
     /// Wrap a [`UdpRecv`] into a [`BufferedUdpReceive`] with `capacity`.
+    #[cfg(all(test, target_os = "linux"))]
+    fn new(capacity: usize, udp_rx: impl UdpRecv + 'static, recv_pool: PacketBufPool) -> Self {
+        Self::with_memory(capacity, udp_rx, recv_pool, None)
+    }
+
+    /// Wrap a [`UdpRecv`] into a [`BufferedUdpReceive`] with `capacity`.
     pub(crate) fn with_memory(
         capacity: usize,
         mut udp_rx: impl UdpRecv + 'static,

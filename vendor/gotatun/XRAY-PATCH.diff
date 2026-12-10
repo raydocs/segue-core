@@ -1264,7 +1264,7 @@ diff -ruN a/src/tun/buffer.rs b/src/tun/buffer.rs
              // Channel is closed
 diff -ruN a/src/udp/buffer.rs b/src/udp/buffer.rs
 --- a/src/udp/buffer.rs	2006-07-23 18:21:28
-+++ b/src/udp/buffer.rs	2026-12-10 03:48:41
++++ b/src/udp/buffer.rs	2026-12-10 04:47:10
 @@ -16,6 +16,7 @@
  use futures::{FutureExt, select};
  use tokio::{io, sync::mpsc};
@@ -1332,11 +1332,17 @@ diff -ruN a/src/udp/buffer.rs b/src/udp/buffer.rs
          let tx = match destination {
              SocketAddr::V4(..) => &self.send_tx_v4,
              SocketAddr::V6(..) => &self.send_tx_v6,
-@@ -125,10 +148,11 @@
+@@ -125,10 +148,17 @@
  
  impl BufferedUdpReceive {
      /// Wrap a [`UdpRecv`] into a [`BufferedUdpReceive`] with `capacity`.
 -    pub fn new(
++    #[cfg(all(test, target_os = "linux"))]
++    fn new(capacity: usize, udp_rx: impl UdpRecv + 'static, recv_pool: PacketBufPool) -> Self {
++        Self::with_memory(capacity, udp_rx, recv_pool, None)
++    }
++
++    /// Wrap a [`UdpRecv`] into a [`BufferedUdpReceive`] with `capacity`.
 +    pub(crate) fn with_memory(
          capacity: usize,
          mut udp_rx: impl UdpRecv + 'static,
@@ -1345,7 +1351,7 @@ diff -ruN a/src/udp/buffer.rs b/src/udp/buffer.rs
      ) -> Self {
          let (recv_tx, recv_rx) = mpsc::channel(capacity);
  
-@@ -137,6 +161,25 @@
+@@ -137,6 +167,25 @@
              let mut packet_bufs = vec![];
  
              loop {
