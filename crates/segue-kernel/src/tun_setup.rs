@@ -33,7 +33,9 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use segue_transport::{SocketHandle, SocketProtector};
 use serde_json::Value;
@@ -56,12 +58,25 @@ const HEADER_LEN: usize = 92;
 const RTM_VERSION: u8 = 5;
 const RTM_ADD: u8 = 0x1;
 const RTM_DELETE: u8 = 0x2;
+const RTM_CHANGE: u8 = 0x3;
 const RTM_GET: u8 = 0x4;
+const RTM_REDIRECT: u8 = 0x6;
+const RTM_NEWADDR: u8 = 0xc;
+const RTM_DELADDR: u8 = 0xd;
+const RTM_IFINFO: u8 = 0xe;
+const RTM_IFINFO2: u8 = 0x12;
 const RTF_UP: i32 = 0x1;
 const RTF_GATEWAY: i32 = 0x2;
 const RTF_HOST: i32 = 0x4;
+const RTF_REJECT: i32 = 0x8;
+const RTF_LLINFO: i32 = 0x400;
 const RTF_STATIC: i32 = 0x800;
+const RTF_BLACKHOLE: i32 = 0x1000;
+const RTF_WASCLONED: i32 = 0x2_0000;
+const RTF_MULTICAST: i32 = 0x0080_0000;
 const RTF_IFSCOPE: i32 = 0x0100_0000;
+const RTF_CONDEMNED: i32 = 0x0200_0000;
+const RTF_DEAD: i32 = 0x2000_0000;
 const RTA_DST: i32 = 0x1;
 const RTA_GATEWAY: i32 = 0x2;
 const RTA_NETMASK: i32 = 0x4;
@@ -198,6 +213,9 @@ fn in_v4(ip: Ipv4Addr, net: Ipv4Addr, prefix: u8) -> bool {
     if prefix == 0 {
         return true;
     }
+    if prefix >= 32 {
+        return prefix == 32 && ip == net;
+    }
     let shift = 32 - u32::from(prefix);
     let mask = u32::MAX << shift;
     (u32::from(ip) & mask) == (u32::from(net) & mask)
@@ -206,6 +224,9 @@ fn in_v4(ip: Ipv4Addr, net: Ipv4Addr, prefix: u8) -> bool {
 fn in_v6(ip: Ipv6Addr, net: Ipv6Addr, prefix: u8) -> bool {
     if prefix == 0 {
         return true;
+    }
+    if prefix > 128 {
+        return false;
     }
     let bits = prefix as usize;
     let ip = ip.octets();
@@ -833,11 +854,468 @@ pub fn parse_route(buf: &[u8]) -> Option<ParsedRoute> {
                 }
                 None => {}
             },
-            2 => parsed.prefix = mask_prefix(sa),
+            2 => parsed.prefix = mask_prefix(sa, parsed.destination),
             _ => {}
         }
     }
     Some(parsed)
+}
+
+/// Whether a raw `PF_ROUTE` message may reflect a physical route, address or
+/// interface change that Segue did not write itself.
+pub fn pf_route_event_relevant(buf: &[u8], self_pid: i32) -> bool {
+    if buf.len() < 4 || buf[2] != RTM_VERSION {
+        return false;
+    }
+    let msglen = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+    if msglen < 4 || msglen > buf.len() {
+        return false;
+    }
+    match buf[3] {
+        // `ifa_msghdr` (20 B) and `if_msghdr` / `if_msghdr2` carry no `rtm_pid`.
+        RTM_NEWADDR | RTM_DELADDR | RTM_IFINFO | RTM_IFINFO2 => true,
+        RTM_ADD | RTM_DELETE | RTM_CHANGE | RTM_REDIRECT => {
+            if msglen < HEADER_LEN {
+                return false;
+            }
+            let Ok(flags_bytes) = buf[8..12].try_into() else {
+                return false;
+            };
+            let Ok(pid_bytes) = buf[16..20].try_into() else {
+                return false;
+            };
+            let flags = i32::from_le_bytes(flags_bytes);
+            let pid = i32::from_le_bytes(pid_bytes);
+            if self_pid != 0 && pid == self_pid {
+                return false;
+            }
+            (flags & (RTF_LLINFO | RTF_WASCLONED | RTF_MULTICAST)) == 0
+        }
+        _ => false,
+    }
+}
+
+/// One row from the OS routing table (`NET_RT_DUMP` on macOS,
+/// `GetIpForwardTable2` on Windows), used to find the live physical path while
+/// Segue's `/1` split defaults and earlier exclusion host routes are installed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RibEntry {
+    pub destination: IpAddr,
+    pub prefix: u8,
+    pub gateway: Option<IpAddr>,
+    pub index: u32,
+    pub metric: u32,
+    /// `RTF_IFSCOPE` on Darwin (`false` on Windows).
+    pub ifscope: bool,
+    /// Tunnel, loopback, or down interface: excluded from physical-path picks
+    /// but kept for [`rib_has_route`] presence checks.
+    pub excluded_interface: bool,
+}
+
+/// Converts a Darwin `NET_RT_DUMP` entry into a [`RibEntry`].
+pub fn parsed_to_rib_entry(
+    parsed: &ParsedRoute,
+    utun_index: u32,
+    physical_up_ifs: &BTreeSet<u32>,
+) -> Option<RibEntry> {
+    const REJECT_FLAGS: i32 = RTF_REJECT
+        | RTF_BLACKHOLE
+        | RTF_LLINFO
+        | RTF_WASCLONED
+        | RTF_MULTICAST
+        | RTF_CONDEMNED
+        | RTF_DEAD;
+    if (parsed.flags & RTF_UP) == 0 || (parsed.flags & REJECT_FLAGS) != 0 {
+        return None;
+    }
+    let destination = parsed.destination?;
+    if destination.is_multicast() {
+        return None;
+    }
+    let prefix = match parsed.prefix {
+        Some(p) => p,
+        None if (parsed.flags & RTF_HOST) != 0 => {
+            if destination.is_ipv4() {
+                32
+            } else {
+                128
+            }
+        }
+        None => return None,
+    };
+    let max_bits = if destination.is_ipv4() { 32 } else { 128 };
+    if prefix > max_bits {
+        return None;
+    }
+    let index = if parsed.index != 0 {
+        u32::from(parsed.index)
+    } else {
+        u32::from(parsed.link_index.unwrap_or(0))
+    };
+    if index == 0 {
+        return None;
+    }
+    let gateway = if (parsed.flags & RTF_GATEWAY) != 0 {
+        Some(parsed.gateway.filter(|ip| !ip.is_unspecified())?)
+    } else {
+        None
+    };
+    let ifscope = (parsed.flags & RTF_IFSCOPE) != 0;
+    let excluded_interface = index == utun_index || !physical_up_ifs.contains(&index);
+    Some(RibEntry {
+        destination: network_of(destination, prefix),
+        prefix,
+        gateway,
+        index,
+        metric: 0,
+        ifscope,
+        excluded_interface,
+    })
+}
+
+fn prefix_matches(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
+    match (ip, net) {
+        (IpAddr::V4(ip), IpAddr::V4(net)) => in_v4(ip, net, prefix),
+        (IpAddr::V6(ip), IpAddr::V6(net)) => in_v6(ip, net, prefix),
+        _ => false,
+    }
+}
+
+fn owned_exclusion_matches(owned: &[RouteSpec], entry: &RibEntry) -> bool {
+    owned.iter().any(|spec| {
+        spec.prefix == entry.prefix
+            && hop_index(&spec.hop) == entry.index
+            && network_of(spec.destination, spec.prefix)
+                == network_of(entry.destination, entry.prefix)
+    })
+}
+
+/// Best physical route for `dest` in `rib`, ignoring tunnel/down interfaces,
+/// Darwin `RTF_IFSCOPE` secondary routes, and Segue's own `owned_exclusions`.
+pub fn select_physical_path(
+    dest: IpAddr,
+    rib: &[RibEntry],
+    owned_exclusions: &[RouteSpec],
+) -> Option<PhysicalPath> {
+    let mut best: Option<&RibEntry> = None;
+    for entry in rib {
+        if entry.excluded_interface || entry.ifscope || entry.index == 0 {
+            continue;
+        }
+        if entry.destination.is_ipv4() != dest.is_ipv4() {
+            continue;
+        }
+        if let Some(gw) = entry.gateway {
+            if gw.is_ipv4() != dest.is_ipv4() {
+                continue;
+            }
+        }
+        if !prefix_matches(dest, entry.destination, entry.prefix) {
+            continue;
+        }
+        if owned_exclusion_matches(owned_exclusions, entry) {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some(cur) => {
+                entry.prefix > cur.prefix
+                    || (entry.prefix == cur.prefix && entry.metric < cur.metric)
+            }
+        };
+        if better {
+            best = Some(entry);
+        }
+    }
+    let win = best?;
+    let (gateway, on_link) = match win.gateway {
+        Some(gw) if !gw.is_unspecified() => (gw, false),
+        _ => (dest, true),
+    };
+    Some(PhysicalPath {
+        gateway,
+        index: win.index,
+        on_link,
+    })
+}
+
+/// Whether `spec` is currently present in `rib`.
+pub fn rib_has_route(rib: &[RibEntry], spec: &RouteSpec) -> bool {
+    let want_dest = network_of(spec.destination, spec.prefix);
+    rib.iter().any(|entry| {
+        entry.prefix == spec.prefix
+            && network_of(entry.destination, entry.prefix) == want_dest
+            && match &spec.hop {
+                NextHop::Gateway { addr, index, .. } => {
+                    entry.index == *index && entry.gateway == Some(*addr)
+                }
+                NextHop::Interface { index } => entry.index == *index && entry.gateway.is_none(),
+            }
+    })
+}
+
+/// Whether a periodic tick saw a clock jump indicating the machine slept.
+///
+/// On macOS `Instant` (`CLOCK_UPTIME_RAW`) pauses during system sleep while
+/// `SystemTime` advances; on Windows `Instant` (`QueryPerformanceCounter`)
+/// advances across S3/Modern Standby while the timer task was suspended.
+pub fn woke_from_sleep(
+    tick: Duration,
+    mono_elapsed: Duration,
+    wall_elapsed: Option<Duration>,
+) -> bool {
+    mono_elapsed > tick + Duration::from_secs(4)
+        || wall_elapsed.is_some_and(|w| w > mono_elapsed + Duration::from_secs(3))
+}
+
+fn first_exclusion_probe(
+    ips: &[IpAddr],
+    v4: bool,
+    tun: &TunAddress,
+    local: &BTreeSet<IpAddr>,
+) -> Option<IpAddr> {
+    ips.iter()
+        .copied()
+        .find(|ip| ip.is_ipv4() == v4 && exit_needs_exclusion(*ip, tun, local))
+}
+
+fn v4_locals_of(local: &BTreeSet<IpAddr>) -> BTreeSet<Ipv4Addr> {
+    local
+        .iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(*v4),
+            _ => None,
+        })
+        .collect()
+}
+
+fn exclusion_spec(ip: IpAddr, path: &PhysicalPath) -> Option<RouteSpec> {
+    if path.index == 0 {
+        return None;
+    }
+    let prefix = if ip.is_ipv4() { 32 } else { 128 };
+    let hop = if path.on_link {
+        NextHop::Interface { index: path.index }
+    } else {
+        if path.gateway.is_ipv4() != ip.is_ipv4() {
+            return None;
+        }
+        NextHop::Gateway {
+            addr: path.gateway,
+            index: path.index,
+            scope: true,
+        }
+    };
+    Some(RouteSpec {
+        destination: ip,
+        prefix,
+        hop,
+    })
+}
+
+/// Result of re-evaluating the physical route table while a TUN session lives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    /// Physical paths and local IPv4 addresses are unchanged and all routes are
+    /// present in the RIB.
+    Unchanged,
+    /// No physical default or exit route is up right now. Split defaults stay
+    /// on the TUN and [`InterfaceBind`] stays on the previous physical NIC.
+    Offline,
+    /// Moved to a new physical interface/gateway, recovered from
+    /// [`Self::Offline`], repaired missing RIB routes, or woke from sleep onto
+    /// an active path.
+    Rebound {
+        v4_index: u32,
+        v6_index: u32,
+        note: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteMutation {
+    pub remove_exclusions: Vec<RouteSpec>,
+    pub add_exclusions: Vec<RouteSpec>,
+    pub repair_splits: Vec<RouteSpec>,
+    pub desired_exclusions: Vec<RouteSpec>,
+    pub v4: Option<PhysicalPath>,
+    pub v6: Option<PhysicalPath>,
+    pub new_v4_locals: BTreeSet<Ipv4Addr>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum RoutePlan {
+    Unchanged,
+    Offline,
+    Apply(RouteMutation),
+}
+
+/// Pure route-following state shared by macOS (`utun`) and Windows (`WinTun`).
+pub struct RouteTracker {
+    addr: TunAddress,
+    target_ips: Vec<IpAddr>,
+    protector: Arc<InterfaceBind>,
+    splits: Vec<RouteSpec>,
+    exclusions: Vec<RouteSpec>,
+    current_v4: Option<PhysicalPath>,
+    current_v6: Option<PhysicalPath>,
+    current_v4_locals: BTreeSet<Ipv4Addr>,
+}
+
+impl RouteTracker {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        addr: TunAddress,
+        target_ips: Vec<IpAddr>,
+        protector: Arc<InterfaceBind>,
+        splits: Vec<RouteSpec>,
+        exclusions: Vec<RouteSpec>,
+        v4: Option<PhysicalPath>,
+        v6: Option<PhysicalPath>,
+        local: &BTreeSet<IpAddr>,
+    ) -> Self {
+        Self {
+            addr,
+            target_ips,
+            protector,
+            splits,
+            exclusions,
+            current_v4: v4,
+            current_v6: v6,
+            current_v4_locals: v4_locals_of(local),
+        }
+    }
+
+    pub fn exclusions(&self) -> &[RouteSpec] {
+        &self.exclusions
+    }
+
+    pub fn record_removed(&mut self, spec: &RouteSpec) {
+        self.exclusions.retain(|s| s != spec);
+    }
+
+    pub fn record_added(&mut self, spec: &RouteSpec) {
+        if !self.exclusions.contains(spec) {
+            self.exclusions.push(spec.clone());
+        }
+    }
+
+    pub fn owned_routes(&self) -> Vec<RouteSpec> {
+        let mut all = self.exclusions.clone();
+        all.extend(self.splits.iter().cloned());
+        all
+    }
+
+    pub fn plan(
+        &mut self,
+        local: &BTreeSet<IpAddr>,
+        rib: &[RibEntry],
+        force_rebind: bool,
+    ) -> RoutePlan {
+        let v4_probe = first_exclusion_probe(&self.target_ips, true, &self.addr, local)
+            .unwrap_or(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
+        let v4 = select_physical_path(v4_probe, rib, &self.exclusions);
+        let v6_probe = first_exclusion_probe(&self.target_ips, false, &self.addr, local).unwrap_or(
+            IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)),
+        );
+        let v6 = select_physical_path(v6_probe, rib, &self.exclusions);
+        if v4.is_none() && v6.is_none() {
+            self.current_v4 = None;
+            self.current_v6 = None;
+            return RoutePlan::Offline;
+        }
+        let mut seen = BTreeSet::new();
+        let mut desired_exclusions = Vec::new();
+        for &ip in &self.target_ips {
+            if !seen.insert(ip) || !exit_needs_exclusion(ip, &self.addr, local) {
+                continue;
+            }
+            let fallback = if ip.is_ipv4() {
+                v4.as_ref()
+            } else {
+                v6.as_ref()
+            };
+            let picked = select_physical_path(ip, rib, &self.exclusions);
+            if let Some(path) = picked.as_ref().or(fallback) {
+                if let Some(spec) = exclusion_spec(ip, path) {
+                    desired_exclusions.push(spec);
+                }
+            }
+        }
+        let remove_exclusions: Vec<RouteSpec> = self
+            .exclusions
+            .iter()
+            .filter(|old| !desired_exclusions.contains(old))
+            .cloned()
+            .collect();
+        let add_exclusions: Vec<RouteSpec> = desired_exclusions
+            .iter()
+            .filter(|want| !self.exclusions.contains(want) || !rib_has_route(rib, want))
+            .cloned()
+            .collect();
+        let repair_splits: Vec<RouteSpec> = self
+            .splits
+            .iter()
+            .filter(|split| !rib_has_route(rib, split))
+            .cloned()
+            .collect();
+        let new_v4_locals = v4_locals_of(local);
+        let path_changed = self.current_v4 != v4 || self.current_v6 != v6;
+        let locals_changed = self.current_v4_locals != new_v4_locals;
+        if !path_changed
+            && !locals_changed
+            && remove_exclusions.is_empty()
+            && add_exclusions.is_empty()
+            && repair_splits.is_empty()
+            && !force_rebind
+        {
+            return RoutePlan::Unchanged;
+        }
+        RoutePlan::Apply(RouteMutation {
+            remove_exclusions,
+            add_exclusions,
+            repair_splits,
+            desired_exclusions,
+            v4,
+            v6,
+            new_v4_locals,
+        })
+    }
+
+    pub fn commit(&mut self, mutation: RouteMutation) -> RefreshOutcome {
+        self.exclusions = mutation.desired_exclusions;
+        let v4_index = mutation
+            .v4
+            .as_ref()
+            .map(|p| p.index)
+            .or_else(|| mutation.v6.as_ref().map(|p| p.index))
+            .unwrap_or_else(|| self.protector.index());
+        let v6_index = mutation.v6.as_ref().map(|p| p.index).unwrap_or(v4_index);
+        if v4_index != 0 {
+            self.protector.set_families(v4_index, v6_index);
+        }
+        let desc_v4 = match &mutation.v4 {
+            Some(p) => format!("v4 if {} via {}", p.index, p.gateway),
+            None => "v4 none".to_string(),
+        };
+        let desc_v6 = match &mutation.v6 {
+            Some(p) => format!(", v6 if {} via {}", p.index, p.gateway),
+            None => String::new(),
+        };
+        let note = format!(
+            "physical route updated: {desc_v4}{desc_v6} ({} exclusions)",
+            self.exclusions.len()
+        );
+        self.current_v4 = mutation.v4;
+        self.current_v6 = mutation.v6;
+        self.current_v4_locals = mutation.new_v4_locals;
+        RefreshOutcome::Rebound {
+            v4_index,
+            v6_index,
+            note,
+        }
+    }
 }
 
 fn take_sockaddr(buf: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -867,14 +1345,27 @@ fn ip_of(sa: &[u8]) -> Option<IpAddr> {
     None
 }
 
-fn mask_prefix(sa: &[u8]) -> Option<u8> {
-    let octets: &[u8] = if sa.len() >= 8 && sa[1] == AF_INET {
-        &sa[4..8]
-    } else if sa.len() >= 24 && sa[1] == AF_INET6 {
-        &sa[8..24]
-    } else {
+fn mask_prefix(sa: &[u8], dest: Option<IpAddr>) -> Option<u8> {
+    if sa.is_empty() {
         return None;
+    }
+    if sa[0] == 0 {
+        return Some(0);
+    }
+    let (offset, max_len) = if sa.len() >= 2 && sa[1] == AF_INET {
+        (4, 4)
+    } else if sa.len() >= 2 && sa[1] == AF_INET6 {
+        (8, 16)
+    } else {
+        match dest? {
+            IpAddr::V4(_) => (4, 4),
+            IpAddr::V6(_) => (8, 16),
+        }
     };
+    if sa.len() <= offset {
+        return Some(0);
+    }
+    let octets = &sa[offset..sa.len().min(offset + max_len)];
     let mut bits = 0u8;
     for byte in octets {
         if *byte == 0xff {
@@ -898,12 +1389,19 @@ pub fn ioc_in(group: u8, num: u8, len: usize) -> u64 {
 /// index: a silent no-op would route the carrier back into the utun.
 #[cfg(unix)]
 pub fn bind_fd_to_interface(fd: RawFd, index: u32) -> io::Result<()> {
-    if index == 0 {
+    bind_fd_to_interfaces(fd, index, index)
+}
+
+/// Like [`bind_fd_to_interface`], choosing `v6_index` for an `AF_INET6` socket
+/// and `v4_index` otherwise.
+#[cfg(unix)]
+pub fn bind_fd_to_interfaces(fd: RawFd, v4_index: u32, v6_index: u32) -> io::Result<()> {
+    if v4_index == 0 && v6_index == 0 {
         return Ok(());
     }
     #[cfg(target_os = "macos")]
     {
-        sys::bind_fd(fd, index)
+        sys::bind_fd_families(fd, v4_index, v6_index)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -915,15 +1413,17 @@ pub fn bind_fd_to_interface(fd: RawFd, index: u32) -> io::Result<()> {
     }
 }
 
-/// Socket protector that pins every dial the transport opens to one interface.
+/// Socket protector that pins every dial the transport opens to the active
+/// physical interface.
 ///
-/// Loopback next hops are left unbound. `IP_BOUND_IF` on the physical NIC
-/// has no route to `127.0.0.0/8` or `::1`, so a local exit (a SOCKS server
-/// on `127.0.0.1`) would never complete its handshake. Every other
-/// destination stays pinned, which is what keeps the tunnel's own traffic
-/// out of the utun.
+/// The indices are atomic so route changes can re-pin live `TransportDialer`,
+/// QUIC, Hysteria and WireGuard instances in place without rebuilding the
+/// engine. Loopback next hops are left unbound: `IP_BOUND_IF` on the physical
+/// NIC has no route to `127.0.0.0/8` or `::1`, so a local exit (a SOCKS server
+/// on `127.0.0.1`) would never complete its handshake.
 pub struct InterfaceBind {
-    index: u32,
+    v4_index: AtomicU32,
+    v6_index: AtomicU32,
 }
 
 /// `127.0.0.0/8`, `::1`, and an IPv4-mapped loopback.
@@ -938,30 +1438,67 @@ pub(crate) fn destination_is_loopback(ip: IpAddr) -> bool {
 
 impl InterfaceBind {
     pub fn new(index: u32) -> Self {
-        Self { index }
+        Self::with_families(index, index)
+    }
+
+    pub fn with_families(v4_index: u32, v6_index: u32) -> Self {
+        let v6 = if v6_index != 0 { v6_index } else { v4_index };
+        let v4 = if v4_index != 0 { v4_index } else { v6 };
+        Self {
+            v4_index: AtomicU32::new(v4),
+            v6_index: AtomicU32::new(v6),
+        }
     }
 
     pub fn index(&self) -> u32 {
-        self.index
+        let v4 = self.v4_index.load(Ordering::Acquire);
+        if v4 != 0 {
+            v4
+        } else {
+            self.v6_index.load(Ordering::Acquire)
+        }
+    }
+
+    pub fn v6_index(&self) -> u32 {
+        let v6 = self.v6_index.load(Ordering::Acquire);
+        if v6 != 0 {
+            v6
+        } else {
+            self.v4_index.load(Ordering::Acquire)
+        }
+    }
+
+    pub fn set_index(&self, index: u32) {
+        self.set_families(index, index);
+    }
+
+    pub fn set_families(&self, v4_index: u32, v6_index: u32) {
+        let v6 = if v6_index != 0 { v6_index } else { v4_index };
+        let v4 = if v4_index != 0 { v4_index } else { v6 };
+        self.v4_index.store(v4, Ordering::Release);
+        self.v6_index.store(v6, Ordering::Release);
     }
 }
 
 impl SocketProtector for InterfaceBind {
     fn protect(&self, socket: SocketHandle) -> io::Result<()> {
+        let v4 = self.index();
+        let v6 = self.v6_index();
         #[cfg(unix)]
         {
-            bind_fd_to_interface(socket.raw() as RawFd, self.index)
+            bind_fd_to_interfaces(socket.raw() as RawFd, v4, v6)
         }
         #[cfg(windows)]
         {
-            segue_transport::bind_socket_to_interface(
+            segue_transport::bind_socket_to_interfaces(
                 socket.raw() as std::os::windows::io::RawSocket,
-                self.index,
+                v4,
+                v6,
             )
         }
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = socket;
+            let _ = (socket, v4, v6);
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "interface binding needs macOS or Windows",
@@ -971,6 +1508,35 @@ impl SocketProtector for InterfaceBind {
 
     fn protects_destination(&self, dest: IpAddr) -> bool {
         !destination_is_loopback(dest)
+    }
+}
+
+/// Async subscription to OS route, address and interface changes (`PF_ROUTE` on
+/// macOS, `NotifyRouteChange2` + `NotifyIpInterfaceChange` on Windows).
+pub struct RouteWatch {
+    #[cfg(target_os = "macos")]
+    inner: sys::RouteWatcher,
+    #[cfg(windows)]
+    inner: win::RouteWatcher,
+    #[cfg(not(any(target_os = "macos", windows)))]
+    _priv: (),
+}
+
+impl RouteWatch {
+    pub async fn changed(&mut self) -> io::Result<()> {
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            self.inner.changed().await
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            std::future::pending::<io::Result<()>>().await
+        }
+    }
+
+    pub fn drain(&mut self) {
+        #[cfg(any(target_os = "macos", windows))]
+        self.inner.drain();
     }
 }
 
@@ -1027,10 +1593,16 @@ impl TunSession {
         self.name.as_deref()
     }
 
-    /// Interface index for `IP_BOUND_IF`: the physical NIC, never the utun.
-    /// Zero when tun mode is off.
+    /// Interface index for `IP_BOUND_IF` / `IP_UNICAST_IF`: the active physical
+    /// NIC, never the utun. Zero when tun mode is off.
     pub fn interface_index(&self) -> u32 {
-        self.index
+        self.protector.as_ref().map_or(self.index, |p| p.index())
+    }
+
+    /// Interface index for `IPV6_BOUND_IF` / `IPV6_UNICAST_IF`. Zero when tun
+    /// mode is off.
+    pub fn v6_interface_index(&self) -> u32 {
+        self.protector.as_ref().map_or(self.index, |p| p.v6_index())
     }
 
     pub fn protector(&self) -> Option<Arc<dyn SocketProtector>> {
@@ -1074,6 +1646,53 @@ impl TunSession {
         }
     }
 
+    /// Opens an OS route/interface watcher when tun mode is active.
+    pub fn watch(&self) -> io::Result<Option<RouteWatch>> {
+        #[cfg(target_os = "macos")]
+        {
+            match &self.live {
+                Some(live) if live.tracks_routes() => Ok(Some(RouteWatch {
+                    inner: sys::RouteWatcher::open()?,
+                })),
+                _ => Ok(None),
+            }
+        }
+        #[cfg(windows)]
+        {
+            match &self.live {
+                Some(live) => match live.watch()? {
+                    Some(inner) => Ok(Some(RouteWatch { inner })),
+                    None => Ok(None),
+                },
+                None => Ok(None),
+            }
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            Ok(None)
+        }
+    }
+
+    /// Re-evaluates the OS routing table and moves exit exclusions plus
+    /// [`InterfaceBind`] if the physical interface or gateway changed, or if
+    /// `force_rebind` (wake from sleep) was requested.
+    pub fn refresh(&mut self, force_rebind: bool) -> io::Result<RefreshOutcome> {
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            if let Some(live) = self.live.as_mut() {
+                let outcome = live.refresh(force_rebind)?;
+                if let RefreshOutcome::Rebound { v4_index, .. } = &outcome {
+                    if *v4_index != 0 {
+                        self.index = *v4_index;
+                    }
+                }
+                return Ok(outcome);
+            }
+        }
+        let _ = force_rebind;
+        Ok(RefreshOutcome::Unchanged)
+    }
+
     /// Delete routes, then close the utun (macOS) or end the WinTun session
     /// and close the adapter (Windows). Safe to call more than once.
     pub fn shutdown(&mut self) {
@@ -1097,16 +1716,20 @@ mod win;
 #[cfg(target_os = "macos")]
 mod sys {
     use std::collections::BTreeSet;
-    use std::ffi::CString;
+    use std::ffi::{CStr, CString};
     use std::io::{self, ErrorKind};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::sync::Arc;
     use std::time::Duration;
 
+    use tokio::io::unix::AsyncFd;
+
     use super::{
         encode_get, encode_route, exclusion_routes, exit_targets, ioc_in, parse_route,
-        split_defaults, ExitTargets, InterfaceBind, PhysicalPath, RouteOp, TunAddress, TunSession,
+        parsed_to_rib_entry, pf_route_event_relevant, split_defaults, ExitTargets, InterfaceBind,
+        PhysicalPath, RefreshOutcome, RibEntry, RouteOp, RoutePlan, RouteSpec, RouteTracker,
+        TunAddress, TunSession,
     };
 
     const UTUN_CONTROL: &[u8] = b"com.apple.net.utun_control";
@@ -1118,11 +1741,98 @@ mod sys {
     const IN6_IFF_NODAD: u32 = 0x0020;
     const IN6_IFF_SECURED: u32 = 0x0400;
 
+    pub struct RouteWatcher {
+        fd: AsyncFd<OwnedFd>,
+        pid: i32,
+    }
+
+    impl RouteWatcher {
+        pub fn open() -> io::Result<Self> {
+            let sock = route_socket()?;
+            set_nonblocking(sock.as_raw_fd())?;
+            let off: libc::c_int = 0;
+            // SAFETY: `off` is a valid c_int; failure is non-fatal (own-PID
+            // filtering below still ignores Segue's own route writes).
+            unsafe {
+                let _ = libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_USELOOPBACK,
+                    (&off as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+            // SAFETY: getpid is a pure read of this process's ID.
+            let pid = unsafe { libc::getpid() };
+            // SAFETY: `OwnedFd` owns the route socket exclusively and closes it
+            // only after `AsyncFd` deregisters it on drop.
+            let fd = unsafe { AsyncFd::register(sock) }?;
+            Ok(Self { fd, pid })
+        }
+
+        pub async fn changed(&mut self) -> io::Result<()> {
+            let pid = self.pid;
+            loop {
+                let mut guard = self.fd.readable().await?;
+                match guard.try_io(|inner| drain_route_socket(inner.get_ref().as_raw_fd(), pid)) {
+                    Ok(Ok(true)) => return Ok(()),
+                    Ok(Ok(false)) => continue,
+                    Ok(Err(e)) => return Err(e),
+                    Err(_would_block) => continue,
+                }
+            }
+        }
+
+        pub fn drain(&mut self) {
+            let _ = drain_route_socket(self.fd.get_ref().as_raw_fd(), self.pid);
+        }
+    }
+
+    fn drain_route_socket(fd: RawFd, self_pid: i32) -> io::Result<bool> {
+        let mut buf = [0u8; 2048];
+        let mut relevant = false;
+        let mut read_any = false;
+        loop {
+            // SAFETY: `buf` is writable for its full length.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                read_any = true;
+                if pf_route_event_relevant(&buf[..n as usize], self_pid) {
+                    relevant = true;
+                }
+                continue;
+            }
+            if n == 0 {
+                return Ok(relevant);
+            }
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                // Overflowed kernel route-socket buffer: messages were dropped,
+                // so force a full RIB rescan after draining what remains.
+                Some(libc::ENOBUFS) => {
+                    read_any = true;
+                    relevant = true;
+                    continue;
+                }
+                Some(c) if c == libc::EAGAIN || c == libc::EWOULDBLOCK => {
+                    if !read_any {
+                        return Err(io::Error::from(ErrorKind::WouldBlock));
+                    }
+                    return Ok(relevant);
+                }
+                _ => return Err(err),
+            }
+        }
+    }
+
     pub struct LiveTun {
         fd: Option<OwnedFd>,
         /// utun name for `SIOCIFDESTROY`. Empty for a test fd that is not a utun.
         name: String,
-        routes: Vec<super::RouteSpec>,
+        utun_index: u32,
+        routes: Vec<RouteSpec>,
+        tracker: Option<RouteTracker>,
     }
 
     impl LiveTun {
@@ -1130,7 +1840,75 @@ mod sys {
             self.fd.as_ref().map(|fd| fd.as_raw_fd())
         }
 
+        pub fn tracks_routes(&self) -> bool {
+            self.tracker.is_some()
+        }
+
+        pub fn refresh(&mut self, force_rebind: bool) -> io::Result<RefreshOutcome> {
+            let Some(tracker) = self.tracker.as_mut() else {
+                return Ok(RefreshOutcome::Unchanged);
+            };
+            let (local, physical_up) = interface_state(self.utun_index)?;
+            let rib = dump_rib(self.utun_index, &physical_up)?;
+            match tracker.plan(&local, &rib, force_rebind) {
+                RoutePlan::Unchanged => Ok(RefreshOutcome::Unchanged),
+                RoutePlan::Offline => Ok(RefreshOutcome::Offline),
+                RoutePlan::Apply(mutation) => {
+                    // Delete superseded exclusions before adding replacements so
+                    // a gateway change on the same interface does not hit EEXIST.
+                    for old in &mutation.remove_exclusions {
+                        match write_route(old, RouteOp::Delete) {
+                            Ok(()) => tracker.record_removed(old),
+                            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {
+                                tracker.record_removed(old);
+                            }
+                            Err(e) => {
+                                self.routes = tracker.owned_routes();
+                                return Err(io_fail(
+                                    "route",
+                                    &format!("write RTM_DELETE {old}"),
+                                    e,
+                                ));
+                            }
+                        }
+                    }
+                    for add in &mutation.add_exclusions {
+                        match write_route(add, RouteOp::Add) {
+                            Ok(()) => tracker.record_added(add),
+                            Err(e) if super::route_add_already_present(&e) => {
+                                tracker.record_added(add);
+                            }
+                            Err(e) => {
+                                self.routes = tracker.owned_routes();
+                                if e.raw_os_error().is_none() {
+                                    return Err(e);
+                                }
+                                return Err(io_fail("route", &format!("write RTM_ADD {add}"), e));
+                            }
+                        }
+                    }
+                    for split in &mutation.repair_splits {
+                        match write_route(split, RouteOp::Add) {
+                            Ok(()) => {}
+                            Err(e) if super::route_add_already_present(&e) => {}
+                            Err(e) => {
+                                self.routes = tracker.owned_routes();
+                                if e.raw_os_error().is_none() {
+                                    return Err(e);
+                                }
+                                return Err(io_fail("route", &format!("write RTM_ADD {split}"), e));
+                            }
+                        }
+                    }
+                    let outcome = tracker.commit(mutation);
+                    self.routes = tracker.owned_routes();
+                    Ok(outcome)
+                }
+            }
+        }
+
         pub fn shutdown(&mut self) {
+            self.tracker = None;
             // Routes first. They point at this utun; a split default left
             // behind blackholes the host until something else deletes it.
             let routes = std::mem::take(&mut self.routes);
@@ -1207,14 +1985,16 @@ mod sys {
         io_fail(step, command, io::Error::last_os_error())
     }
 
-    /// Unicast addresses assigned to a local interface, including aliases.
-    fn interface_addresses() -> io::Result<BTreeSet<IpAddr>> {
+    /// Unicast addresses assigned to local interfaces, plus indices of non-tunnel
+    /// interfaces that are currently `IFF_UP`.
+    fn interface_state(utun_index: u32) -> io::Result<(BTreeSet<IpAddr>, BTreeSet<u32>)> {
         let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
         // SAFETY: `head` is a local out-pointer. `freeifaddrs` releases the list.
         if unsafe { libc::getifaddrs(&mut head) } != 0 {
             return Err(last_fail("local addresses", "getifaddrs"));
         }
-        let mut out = BTreeSet::new();
+        let mut addrs = BTreeSet::new();
+        let mut up_ifs = BTreeSet::new();
         let mut cur = head;
         while !cur.is_null() {
             // SAFETY: this node came from getifaddrs and the list is not freed yet.
@@ -1222,18 +2002,40 @@ mod sys {
             if !ifa.ifa_addr.is_null() {
                 // SAFETY: `ifa_addr` is non-null. The family is read before any
                 // wider view of the sockaddr.
-                let family = unsafe { (*ifa.ifa_addr).sa_family };
+                let sa = unsafe { &*ifa.ifa_addr };
+                let family = sa.sa_family;
                 if family == libc::AF_INET as libc::sa_family_t {
                     let sin = unsafe { &*(ifa.ifa_addr.cast::<libc::sockaddr_in>()) };
                     let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
                     if !ip.is_unspecified() {
-                        out.insert(IpAddr::V4(ip));
+                        addrs.insert(IpAddr::V4(ip));
                     }
                 } else if family == libc::AF_INET6 as libc::sa_family_t {
                     let sin6 = unsafe { &*(ifa.ifa_addr.cast::<libc::sockaddr_in6>()) };
                     let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
                     if !ip.is_unspecified() {
-                        out.insert(IpAddr::V6(ip));
+                        addrs.insert(IpAddr::V6(ip));
+                    }
+                } else if family == libc::AF_LINK as libc::sa_family_t
+                    && (ifa.ifa_flags & libc::IFF_UP as u32) != 0
+                    && (ifa.ifa_flags & libc::IFF_LOOPBACK as u32) == 0
+                    && !ifa.ifa_name.is_null()
+                {
+                    // SAFETY: `ifa_name` on a getifaddrs node is a valid C string.
+                    let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
+                    if !tunnel_name(&name) {
+                        let idx = if sa.sa_len >= 4 {
+                            // SAFETY: `sa_len >= 4` covers `sdl_index` at bytes 2..4.
+                            let raw =
+                                unsafe { std::slice::from_raw_parts(ifa.ifa_addr.cast::<u8>(), 4) };
+                            u32::from(u16::from_le_bytes([raw[2], raw[3]]))
+                        } else {
+                            // SAFETY: `ifa_name` is a NUL-terminated string.
+                            unsafe { libc::if_nametoindex(ifa.ifa_name) }
+                        };
+                        if idx != 0 && idx != utun_index {
+                            up_ifs.insert(idx);
+                        }
                     }
                 }
             }
@@ -1241,7 +2043,82 @@ mod sys {
         }
         // SAFETY: `head` is the list getifaddrs returned above.
         unsafe { libc::freeifaddrs(head) };
-        Ok(out)
+        Ok((addrs, up_ifs))
+    }
+
+    fn interface_addresses() -> io::Result<BTreeSet<IpAddr>> {
+        interface_state(0).map(|(addrs, _)| addrs)
+    }
+
+    fn dump_rib(utun_index: u32, physical_up_ifs: &BTreeSet<u32>) -> io::Result<Vec<RibEntry>> {
+        let mut mib = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_DUMP, 0];
+        let mut raw = Vec::new();
+        for attempt in 0..3 {
+            let mut needed: libc::size_t = 0;
+            // SAFETY: null oldp queries the current RIB byte size into `needed`.
+            let rc = unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    mib.len() as libc::c_uint,
+                    std::ptr::null_mut(),
+                    &mut needed,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc < 0 {
+                return Err(last_fail("rib dump", "sysctl NET_RT_DUMP size"));
+            }
+            let alloc = needed.saturating_add(needed / 4).saturating_add(4096);
+            raw.resize(alloc, 0u8);
+            let mut len = raw.len() as libc::size_t;
+            // SAFETY: `raw` is writable for `len` bytes.
+            let rc = unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    mib.len() as libc::c_uint,
+                    raw.as_mut_ptr().cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc == 0 {
+                raw.truncate(len);
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOMEM) && attempt < 2 {
+                continue;
+            }
+            return Err(io_fail("rib dump", "sysctl NET_RT_DUMP", err));
+        }
+        let mut entries = Vec::new();
+        let mut offset = 0usize;
+        while offset + super::HEADER_LEN <= raw.len() {
+            let msglen = u16::from_le_bytes([raw[offset], raw[offset + 1]]) as usize;
+            if msglen < super::HEADER_LEN || offset + msglen > raw.len() {
+                break;
+            }
+            if let Some(parsed) = parse_route(&raw[offset..offset + msglen]) {
+                if let Some(entry) = parsed_to_rib_entry(&parsed, utun_index, physical_up_ifs) {
+                    entries.push(entry);
+                }
+            }
+            offset += msglen;
+        }
+        Ok(entries)
+    }
+
+    struct Configured {
+        routes: Vec<RouteSpec>,
+        notes: Vec<String>,
+        v4_path: PhysicalPath,
+        v6_path: Option<PhysicalPath>,
+        target_ips: Vec<IpAddr>,
+        exclusions: Vec<RouteSpec>,
+        splits: Vec<RouteSpec>,
+        local: BTreeSet<IpAddr>,
     }
 
     pub fn bring_up(
@@ -1252,18 +2129,35 @@ mod sys {
         let (fd, name, index) = open_utun().map_err(|e| e.to_string())?;
         let result = configure(&fd, &name, index, addr, outbounds, relays);
         match result {
-            Ok((routes, notes, physical)) => Ok(TunSession {
-                name: Some(name.clone()),
-                // The index callers bind to is the physical NIC, not the utun.
-                index: physical,
-                protector: Some(Arc::new(InterfaceBind::new(physical))),
-                notes,
-                live: Some(LiveTun {
-                    fd: Some(fd),
-                    name,
-                    routes,
-                }),
-            }),
+            Ok(cfg) => {
+                let physical = cfg.v4_path.index;
+                let v6_physical = cfg.v6_path.as_ref().map_or(physical, |p| p.index);
+                let protector = Arc::new(InterfaceBind::with_families(physical, v6_physical));
+                let tracker = RouteTracker::new(
+                    addr.clone(),
+                    cfg.target_ips,
+                    protector.clone(),
+                    cfg.splits,
+                    cfg.exclusions,
+                    Some(cfg.v4_path),
+                    cfg.v6_path,
+                    &cfg.local,
+                );
+                Ok(TunSession {
+                    name: Some(name.clone()),
+                    // The index callers bind to is the physical NIC, not the utun.
+                    index: physical,
+                    protector: Some(protector),
+                    notes: cfg.notes,
+                    live: Some(LiveTun {
+                        fd: Some(fd),
+                        name,
+                        utun_index: index,
+                        routes: cfg.routes,
+                        tracker: Some(tracker),
+                    }),
+                })
+            }
             Err(e) => {
                 drop(fd);
                 Err(e)
@@ -1278,7 +2172,7 @@ mod sys {
         addr: &TunAddress,
         outbounds: &std::collections::BTreeMap<String, serde_json::Value>,
         relays: &[IpAddr],
-    ) -> Result<(Vec<super::RouteSpec>, Vec<String>, u32), String> {
+    ) -> Result<Configured, String> {
         set_mtu(name, addr.mtu).map_err(|e| e.to_string())?;
         set_v4(name, addr).map_err(|e| e.to_string())?;
         if let Some(v6) = &addr.v6 {
@@ -1349,11 +2243,21 @@ mod sys {
             addr,
             &local,
         )?;
-        let mut specs = exclusions;
-        specs.extend(split_defaults(addr, index));
+        let splits = split_defaults(addr, index);
+        let mut specs = exclusions.clone();
+        specs.extend(splits.iter().cloned());
         let installed = install(&specs, &mut notes).map_err(|e| e.to_string())?;
         notes.push(format!("installed {} routes", installed.len()));
-        Ok((installed, notes, v4.path.index))
+        Ok(Configured {
+            routes: installed,
+            notes,
+            v4_path: v4.path,
+            v6_path: v6.map(|p| p.path),
+            target_ips: targets.ips,
+            exclusions,
+            splits,
+            local,
+        })
     }
 
     /// First address of `v4`'s family that still needs an exclusion route.
@@ -1677,19 +2581,22 @@ mod sys {
         Ipv4Addr::from(o)
     }
 
-    pub fn bind_fd(fd: RawFd, index: u32) -> io::Result<()> {
-        let v = index as libc::c_int;
+    pub fn bind_fd_families(fd: RawFd, v4_index: u32, v6_index: u32) -> io::Result<()> {
         let domain = socket_domain(fd);
-        let attempts: &[(libc::c_int, libc::c_int)] = match domain {
-            Some(d) if d == libc::AF_INET6 => &[(libc::IPPROTO_IPV6, IPV6_BOUND_IF)],
-            Some(_) => &[(libc::IPPROTO_IP, IP_BOUND_IF)],
+        let attempts: &[(libc::c_int, libc::c_int, u32)] = match domain {
+            Some(d) if d == libc::AF_INET6 => &[(libc::IPPROTO_IPV6, IPV6_BOUND_IF, v6_index)],
+            Some(_) => &[(libc::IPPROTO_IP, IP_BOUND_IF, v4_index)],
             None => &[
-                (libc::IPPROTO_IP, IP_BOUND_IF),
-                (libc::IPPROTO_IPV6, IPV6_BOUND_IF),
+                (libc::IPPROTO_IP, IP_BOUND_IF, v4_index),
+                (libc::IPPROTO_IPV6, IPV6_BOUND_IF, v6_index),
             ],
         };
         let mut last = io::Error::other("IP_BOUND_IF");
-        for &(level, name) in attempts {
+        for &(level, name, index) in attempts {
+            if index == 0 {
+                return Ok(());
+            }
+            let v = index as libc::c_int;
             // SAFETY: `v` is a live c_int and `fd` is a caller-owned socket.
             let rc = unsafe {
                 libc::setsockopt(
@@ -1777,6 +2684,17 @@ mod sys {
             return Err(io::Error::last_os_error());
         }
         if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -1877,7 +2795,9 @@ mod sys {
                 live: Some(LiveTun {
                     fd: Some(fd),
                     name: String::new(),
+                    utun_index: 0,
                     routes: Vec::new(),
+                    tracker: None,
                 }),
             }
         }
@@ -2245,12 +3165,25 @@ mod tests {
         assert_eq!(AF_LINK as i32, libc::AF_LINK);
         assert_eq!(RTM_ADD as i32, libc::RTM_ADD);
         assert_eq!(RTM_DELETE as i32, libc::RTM_DELETE);
+        assert_eq!(RTM_CHANGE as i32, libc::RTM_CHANGE);
         assert_eq!(RTM_GET as i32, libc::RTM_GET);
+        assert_eq!(RTM_REDIRECT as i32, libc::RTM_REDIRECT);
+        assert_eq!(RTM_NEWADDR as i32, libc::RTM_NEWADDR);
+        assert_eq!(RTM_DELADDR as i32, libc::RTM_DELADDR);
+        assert_eq!(RTM_IFINFO as i32, libc::RTM_IFINFO);
+        assert_eq!(RTM_IFINFO2 as i32, libc::RTM_IFINFO2);
         assert_eq!(RTF_UP, libc::RTF_UP);
         assert_eq!(RTF_GATEWAY, libc::RTF_GATEWAY);
         assert_eq!(RTF_HOST, libc::RTF_HOST);
+        assert_eq!(RTF_REJECT, libc::RTF_REJECT);
+        assert_eq!(RTF_LLINFO, libc::RTF_LLINFO);
         assert_eq!(RTF_STATIC, libc::RTF_STATIC);
+        assert_eq!(RTF_BLACKHOLE, libc::RTF_BLACKHOLE);
+        assert_eq!(RTF_WASCLONED, libc::RTF_WASCLONED);
+        assert_eq!(RTF_MULTICAST, libc::RTF_MULTICAST);
         assert_eq!(RTF_IFSCOPE, libc::RTF_IFSCOPE);
+        assert_eq!(RTF_CONDEMNED, libc::RTF_CONDEMNED);
+        assert_eq!(RTF_DEAD, libc::RTF_DEAD);
         assert_eq!(
             std::mem::size_of::<libc::sockaddr>(),
             std::mem::size_of::<libc::sockaddr_in>()
@@ -2571,5 +3504,373 @@ mod tests {
         let (mut accepted, _) = v6.accept().await.unwrap();
         accepted.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"v6");
+    }
+
+    #[test]
+    fn compact_bsd_radix_netmasks_and_host_routes_parse_for_rib_dumps() {
+        // Darwin NET_RT_DUMP encodes a /0 default-route netmask as a 0-length
+        // sockaddr padded to 4 zero bytes, and trims trailing zero bytes on
+        // non-zero masks (for example 5 bytes `[5, 0, 0, 0, 0x80]` for /1).
+        let mut body = Vec::new();
+        push_ip(&mut body, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        push_ip(&mut body, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)));
+        body.extend_from_slice(&[0, 0, 0, 0]);
+        let default_msg = finish(
+            RTM_ADD,
+            6,
+            RTF_UP | RTF_GATEWAY | RTF_STATIC,
+            RTA_DST | RTA_GATEWAY | RTA_NETMASK,
+            1,
+            body,
+        );
+        let parsed = parse_route(&default_msg).unwrap();
+        assert_eq!(parsed.prefix, Some(0));
+        let up = BTreeSet::from([6u32]);
+        let rib = parsed_to_rib_entry(&parsed, 12, &up).unwrap();
+        assert_eq!(rib.prefix, 0);
+        assert_eq!(rib.gateway, Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+        assert!(!rib.excluded_interface);
+
+        // Trimmed /1 IPv4 mask (`sa_len = 5`, `sa_family = 0`, padded to 8 B).
+        let mut body = Vec::new();
+        push_ip(&mut body, IpAddr::V4(Ipv4Addr::new(128, 0, 0, 0)));
+        push_ip(&mut body, IpAddr::V4(Ipv4Addr::new(172, 19, 0, 2)));
+        body.extend_from_slice(&[5, 0, 0, 0, 0x80, 0, 0, 0]);
+        let half_msg = finish(
+            RTM_ADD,
+            12,
+            RTF_UP | RTF_GATEWAY | RTF_STATIC,
+            RTA_DST | RTA_GATEWAY | RTA_NETMASK,
+            2,
+            body,
+        );
+        let parsed_half = parse_route(&half_msg).unwrap();
+        assert_eq!(parsed_half.prefix, Some(1));
+        let half_rib = parsed_to_rib_entry(&parsed_half, 12, &up).unwrap();
+        assert!(
+            half_rib.excluded_interface,
+            "utun split routes must be excluded from physical-path picks"
+        );
+
+        // Trimmed /24 IPv4 mask (`sa_len = 7`, `[7, 0, 0, 0, 255, 255, 255]`).
+        let mut body = Vec::new();
+        push_ip(&mut body, IpAddr::V4(Ipv4Addr::new(10, 20, 30, 0)));
+        push_link(&mut body, 6);
+        body.extend_from_slice(&[7, 0, 0, 0, 255, 255, 255, 0]);
+        let subnet_msg = finish(
+            RTM_ADD,
+            6,
+            RTF_UP,
+            RTA_DST | RTA_GATEWAY | RTA_NETMASK,
+            3,
+            body,
+        );
+        let parsed_subnet = parse_route(&subnet_msg).unwrap();
+        assert_eq!(parsed_subnet.prefix, Some(24));
+
+        // Trimmed /1 IPv6 mask (`sa_len = 9`, `[9, 0, ..., 0x80]`, padded to 12 B).
+        let mut body = Vec::new();
+        push_ip(&mut body, "8000::".parse().unwrap());
+        push_ip(&mut body, "fd00:5e9e::2".parse().unwrap());
+        body.extend_from_slice(&[9, 0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0]);
+        let v6_half_msg = finish(
+            RTM_ADD,
+            12,
+            RTF_UP | RTF_GATEWAY | RTF_STATIC,
+            RTA_DST | RTA_GATEWAY | RTA_NETMASK,
+            4,
+            body,
+        );
+        assert_eq!(parse_route(&v6_half_msg).unwrap().prefix, Some(1));
+
+        // Host route without RTA_NETMASK (`RTF_HOST`) gets /32 in the RIB.
+        let mut body = Vec::new();
+        push_ip(&mut body, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)));
+        push_ip(&mut body, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)));
+        let host_no_mask = finish(
+            RTM_ADD,
+            6,
+            RTF_UP | RTF_GATEWAY | RTF_HOST | RTF_IFSCOPE,
+            RTA_DST | RTA_GATEWAY,
+            5,
+            body,
+        );
+        let parsed_host = parse_route(&host_no_mask).unwrap();
+        let host_rib = parsed_to_rib_entry(&parsed_host, 12, &up).unwrap();
+        assert_eq!(host_rib.prefix, 32);
+        assert!(host_rib.ifscope);
+    }
+
+    #[test]
+    fn pf_route_filter_accepts_ifa_ifinfo_and_foreign_routes_but_skips_own_and_clones() {
+        // 20-byte `ifa_msghdr` (`RTM_NEWADDR` / `RTM_DELADDR`) has no `rtm_pid`.
+        let mut ifa = [0u8; 20];
+        ifa[0..2].copy_from_slice(&20u16.to_le_bytes());
+        ifa[2] = RTM_VERSION;
+        ifa[3] = RTM_NEWADDR;
+        // Put self_pid at bytes 16..20 where `rt_msghdr.rtm_pid` sits to prove
+        // `ifa_msghdr` never misreads `ifa_metric` as a PID.
+        ifa[16..20].copy_from_slice(&4242i32.to_le_bytes());
+        assert!(pf_route_event_relevant(&ifa, 4242));
+
+        ifa[3] = RTM_IFINFO2;
+        assert!(pf_route_event_relevant(&ifa, 4242));
+
+        let spec = RouteSpec {
+            destination: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            prefix: 0,
+            hop: NextHop::Gateway {
+                addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                index: 7,
+                scope: false,
+            },
+        };
+        let mut rtm = encode_route(&spec, RouteOp::Add, 1).unwrap();
+        rtm[16..20].copy_from_slice(&999i32.to_le_bytes());
+        assert!(pf_route_event_relevant(&rtm, 4242));
+        // Own PID is ignored so Segue's own exclusion updates do not self-trigger.
+        rtm[16..20].copy_from_slice(&4242i32.to_le_bytes());
+        assert!(!pf_route_event_relevant(&rtm, 4242));
+
+        // ARP/NDP (`RTF_LLINFO`) and cloned (`RTF_WASCLONED`) churn are ignored.
+        rtm[16..20].copy_from_slice(&999i32.to_le_bytes());
+        let flags = RTF_UP | RTF_LLINFO;
+        rtm[8..12].copy_from_slice(&flags.to_le_bytes());
+        assert!(!pf_route_event_relevant(&rtm, 4242));
+
+        let get = encode_get(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 1);
+        assert!(!pf_route_event_relevant(&get, 4242));
+    }
+
+    #[test]
+    fn route_tracker_moves_across_interfaces_gateways_metrics_and_offline_gaps() {
+        let addr = tun();
+        let exit_v4: IpAddr = "203.0.113.10".parse().unwrap();
+        let exit_v6: IpAddr = "2001:db8::10".parse().unwrap();
+        let targets = vec![exit_v4, exit_v6];
+        let wifi_v4 = PhysicalPath {
+            gateway: "192.168.1.1".parse().unwrap(),
+            index: 5,
+            on_link: false,
+        };
+        let wifi_v6 = PhysicalPath {
+            gateway: "fe80::1".parse().unwrap(),
+            index: 5,
+            on_link: false,
+        };
+        let local_wifi = BTreeSet::from([
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "192.168.1.105".parse().unwrap(),
+        ]);
+        let splits = split_defaults(&addr, 12);
+        let init_excl =
+            exclusion_routes(&targets, Some(&wifi_v4), Some(&wifi_v6), &addr, &local_wifi).unwrap();
+        let bind = Arc::new(InterfaceBind::with_families(5, 5));
+        let mut tracker = RouteTracker::new(
+            addr.clone(),
+            targets.clone(),
+            bind.clone(),
+            splits.clone(),
+            init_excl.clone(),
+            Some(wifi_v4),
+            Some(wifi_v6),
+            &local_wifi,
+        );
+        assert_eq!(tracker.exclusions().len(), 2);
+
+        let rib_from_specs = |specs: &[RouteSpec], utun: u32| -> Vec<RibEntry> {
+            specs
+                .iter()
+                .map(|s| RibEntry {
+                    destination: network_of(s.destination, s.prefix),
+                    prefix: s.prefix,
+                    gateway: match &s.hop {
+                        NextHop::Gateway { addr, .. } => Some(*addr),
+                        NextHop::Interface { .. } => None,
+                    },
+                    index: hop_index(&s.hop),
+                    metric: 0,
+                    ifscope: matches!(s.hop, NextHop::Gateway { scope: true, .. }),
+                    excluded_interface: hop_index(&s.hop) == utun,
+                })
+                .collect()
+        };
+
+        // Steady state with split defaults + Wi-Fi /0 + owned exclusions -> Unchanged.
+        let mut rib = rib_from_specs(&splits, 12);
+        rib.extend(rib_from_specs(&init_excl, 12));
+        rib.push(RibEntry {
+            destination: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            prefix: 0,
+            gateway: Some("192.168.1.1".parse().unwrap()),
+            index: 5,
+            metric: 50,
+            ifscope: false,
+            excluded_interface: false,
+        });
+        rib.push(RibEntry {
+            destination: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            prefix: 0,
+            gateway: Some("fe80::1".parse().unwrap()),
+            index: 5,
+            metric: 50,
+            ifscope: false,
+            excluded_interface: false,
+        });
+        assert_eq!(tracker.plan(&local_wifi, &rib, false), RoutePlan::Unchanged);
+
+        // Ethernet (if 8, metric 25, IPv4-only) plugs in alongside Wi-Fi (if 5,
+        // metric 50, still holding Segue's /32 exclusion on Windows where
+        // `ifscope` is false): Ethernet wins on metric, old Wi-Fi /32 is
+        // ignored and scheduled for removal, and `InterfaceBind` keeps IPv6
+        // pinned to if 8 (never 0) when switching to IPv4-only.
+        let mut win_rib = rib_from_specs(&windows_split_defaults(&addr, 12), 12);
+        for mut e in rib_from_specs(&init_excl, 12) {
+            e.ifscope = false;
+            win_rib.push(e);
+        }
+        win_rib.push(RibEntry {
+            destination: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            prefix: 0,
+            gateway: Some("192.168.1.1".parse().unwrap()),
+            index: 5,
+            metric: 50,
+            ifscope: false,
+            excluded_interface: false,
+        });
+        win_rib.push(RibEntry {
+            destination: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            prefix: 0,
+            gateway: Some("10.0.0.1".parse().unwrap()),
+            index: 8,
+            metric: 25,
+            ifscope: false,
+            excluded_interface: false,
+        });
+        let local_both = BTreeSet::from([
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "192.168.1.105".parse().unwrap(),
+            "10.0.0.20".parse().unwrap(),
+        ]);
+        let mut win_tracker = RouteTracker::new(
+            addr.clone(),
+            targets.clone(),
+            bind.clone(),
+            windows_split_defaults(&addr, 12),
+            init_excl,
+            Some(PhysicalPath {
+                gateway: "192.168.1.1".parse().unwrap(),
+                index: 5,
+                on_link: false,
+            }),
+            Some(PhysicalPath {
+                gateway: "fe80::1".parse().unwrap(),
+                index: 5,
+                on_link: false,
+            }),
+            &local_wifi,
+        );
+        let RoutePlan::Apply(m) = win_tracker.plan(&local_both, &win_rib, false) else {
+            panic!("expected move to Ethernet");
+        };
+        assert_eq!(m.remove_exclusions.len(), 2);
+        assert_eq!(m.add_exclusions.len(), 1);
+        assert_eq!(m.add_exclusions[0].destination, exit_v4);
+        assert_eq!(
+            m.add_exclusions[0].hop,
+            NextHop::Gateway {
+                addr: "10.0.0.1".parse().unwrap(),
+                index: 8,
+                scope: true,
+            }
+        );
+        let outcome = win_tracker.commit(m);
+        assert!(matches!(
+            outcome,
+            RefreshOutcome::Rebound {
+                v4_index: 8,
+                v6_index: 8,
+                ..
+            }
+        ));
+        assert_eq!(bind.index(), 8);
+        assert_eq!(bind.v6_index(), 8);
+
+        // Offline gap: no physical routes at all -> `Offline`, `InterfaceBind`
+        // stays pinned to 8 (never 0, which would loop into the TUN), then
+        // recovering onto a new gateway on the same NIC (`10.0.9.1` on if 8)
+        // triggers `Rebound`.
+        let only_splits = rib_from_specs(&windows_split_defaults(&addr, 12), 12);
+        assert_eq!(
+            win_tracker.plan(&local_both, &only_splits, false),
+            RoutePlan::Offline
+        );
+        assert_eq!(bind.index(), 8);
+        let mut recovered_rib = only_splits;
+        recovered_rib.push(RibEntry {
+            destination: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            prefix: 0,
+            gateway: Some("10.0.9.1".parse().unwrap()),
+            index: 8,
+            metric: 25,
+            ifscope: false,
+            excluded_interface: false,
+        });
+        let local_hotspot = BTreeSet::from(["10.0.9.42".parse().unwrap()]);
+        let RoutePlan::Apply(m2) = win_tracker.plan(&local_hotspot, &recovered_rib, false) else {
+            panic!("expected recovery onto new gateway");
+        };
+        assert_eq!(m2.remove_exclusions.len(), 1);
+        assert_eq!(m2.add_exclusions.len(), 1);
+        let _ = win_tracker.commit(m2);
+
+        // Wake from sleep (`force_rebind = true`) with routes intact still
+        // emits `Apply` so stale NAT carrier sockets rebind.
+        let mut steady = rib_from_specs(&windows_split_defaults(&addr, 12), 12);
+        steady.extend(rib_from_specs(win_tracker.exclusions(), 12));
+        steady.push(RibEntry {
+            destination: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            prefix: 0,
+            gateway: Some("10.0.9.1".parse().unwrap()),
+            index: 8,
+            metric: 25,
+            ifscope: false,
+            excluded_interface: false,
+        });
+        assert_eq!(
+            win_tracker.plan(&local_hotspot, &steady, false),
+            RoutePlan::Unchanged
+        );
+        assert!(matches!(
+            win_tracker.plan(&local_hotspot, &steady, true),
+            RoutePlan::Apply(_)
+        ));
+    }
+
+    #[test]
+    fn sleep_wake_clock_jump_detects_macos_and_windows_suspends() {
+        let tick = Duration::from_secs(2);
+        // Normal awake tick.
+        assert!(!woke_from_sleep(
+            tick,
+            Duration::from_millis(2050),
+            Some(Duration::from_millis(2055))
+        ));
+        // Backward NTP wall-clock adjustment (`wall_elapsed = None`).
+        assert!(!woke_from_sleep(tick, Duration::from_secs(2), None));
+        // macOS sleep: `Instant` (`CLOCK_UPTIME_RAW`) paused while wall clock
+        // jumped by 45 s.
+        assert!(woke_from_sleep(
+            tick,
+            Duration::from_millis(20),
+            Some(Duration::from_secs(45))
+        ));
+        // Windows S3 / Modern Standby: both monotonic QPC and wall clock jumped
+        // across the 2 s timer tick.
+        assert!(woke_from_sleep(
+            tick,
+            Duration::from_secs(30),
+            Some(Duration::from_secs(30))
+        ));
     }
 }

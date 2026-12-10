@@ -840,3 +840,320 @@ async fn protected_session_reaches_a_loopback_relay() {
     );
     let _ = stop.send(true);
 }
+
+/// Byte pipe that silently blackholes (drops bytes in both directions without
+/// closing or sending TCP RST, as a dead Wi-Fi link does before the OS moves
+/// the default route).
+struct BlackholePipe {
+    addr: SocketAddr,
+    frozen: Arc<std::sync::atomic::AtomicBool>,
+    dials: Arc<AtomicUsize>,
+}
+
+impl BlackholePipe {
+    async fn start(backend: SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let frozen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dials = Arc::new(AtomicUsize::new(0));
+        let frozen_loop = frozen.clone();
+        let dials_loop = dials.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let Ok((client, _)) = listener.accept().await else {
+                    break;
+                };
+                dials_loop.fetch_add(1, Ordering::SeqCst);
+                if frozen_loop.load(Ordering::SeqCst) {
+                    held.push(client);
+                    continue;
+                }
+                let Ok(server) = TcpStream::connect(backend).await else {
+                    continue;
+                };
+                let _ = client.set_nodelay(true);
+                let _ = server.set_nodelay(true);
+                let (mut cr, mut cw) = client.into_split();
+                let (mut sr, mut sw) = server.into_split();
+                let f1 = frozen_loop.clone();
+                let f2 = frozen_loop.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = cr.read(&mut buf).await {
+                        if n == 0 {
+                            let _ = sw.shutdown().await;
+                            break;
+                        }
+                        if f1.load(Ordering::SeqCst) {
+                            std::future::pending::<()>().await;
+                        }
+                        if sw.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = sr.read(&mut buf).await {
+                        if n == 0 {
+                            let _ = cw.shutdown().await;
+                            break;
+                        }
+                        if f2.load(Ordering::SeqCst) {
+                            std::future::pending::<()>().await;
+                        }
+                        if cw.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            frozen,
+            dials,
+        }
+    }
+}
+
+/// Carrier dialer driven by [`InterfaceBind::index`]: interface `1` routes via
+/// `nic1` (old Wi-Fi), interface `2` routes via `nic2` (new Ethernet/Wi-Fi).
+/// Direct (`tag == None`) dials record any leak attempt.
+struct TwoNicCarrier {
+    bind: Arc<InterfaceBind>,
+    nic1: SocketAddr,
+    nic2: SocketAddr,
+    direct_dials: Arc<AtomicUsize>,
+    network_notifications: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Dialer for TwoNicCarrier {
+    async fn dial(
+        &self,
+        tag: Option<&str>,
+        _addr: &segue_routing::TargetAddr,
+        _port: u16,
+    ) -> Result<Stream, DialError> {
+        if tag.is_none() {
+            self.direct_dials.fetch_add(1, Ordering::SeqCst);
+            return Err(DialError("unexpected direct dial".into()));
+        }
+        let hop = match self.bind.index() {
+            1 => self.nic1,
+            2 => self.nic2,
+            other => return Err(DialError(format!("unexpected interface {other}"))),
+        };
+        let stream = TcpStream::connect(hop)
+            .await
+            .map_err(|e| DialError(e.to_string()))?;
+        let _ = stream.set_nodelay(true);
+        Ok(Box::new(stream))
+    }
+
+    fn on_network_change(&self) {
+        self.network_notifications.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_network_switch_reattaches_stream_and_keeps_ai_cidr_locked() {
+    use segue_kernel::policy::{PolicyStore, Verifier};
+
+    let origin = serve_origin().await;
+    let env = relay_env();
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let (stop, stop_rx) = watch::channel(false);
+    let relay = env.relay.clone();
+    tokio::spawn(async move {
+        serve_relay(relay, relay_listener, stop_rx).await;
+    });
+
+    let nic1 = BlackholePipe::start(relay_addr).await;
+    let nic2 = BlackholePipe::start(relay_addr).await;
+    let bind = Arc::new(InterfaceBind::new(1));
+    let direct_dials = Arc::new(AtomicUsize::new(0));
+    let notifications = Arc::new(AtomicUsize::new(0));
+    let engine: Arc<dyn Dialer> = Arc::new(TwoNicCarrier {
+        bind: bind.clone(),
+        nic1: nic1.addr,
+        nic2: nic2.addr,
+        direct_dials: direct_dials.clone(),
+        network_notifications: notifications.clone(),
+    });
+
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "ov".into(),
+        SegueRoute {
+            ticket: ticket(&env),
+            exit_class: segue_kernel::session::EXIT_OVERSEAS,
+        },
+    );
+    routes.insert(
+        "ai-home".into(),
+        SegueRoute {
+            ticket: ticket(&env),
+            exit_class: segue_kernel::session::EXIT_AI,
+        },
+    );
+    let dialer = Arc::new(
+        KernelDialer::new(
+            engine,
+            vec![Exit {
+                name: "la".into(),
+                carrier: "tcp".into(),
+                redundant_carrier: None,
+                dgram_carriers: Vec::new(),
+                dgram_relay: None,
+                relay: relay_addr,
+                node_id: 1,
+                egress_group: String::new(),
+            }],
+            routes,
+            BTreeSet::from(["ai-home".to_string()]),
+        )
+        .with_pool(Pool::new(8 << 20)),
+    );
+
+    // Policy: default is direct, while AI domains and built-in AI CIDRs
+    // (`160.79.104.0/23`, Anthropic) are locked to `ai-home` (`Strict`), and
+    // `echo.test` takes `ov`.
+    let (pkey, ppub) = segue_policy::generate_key();
+    let body = json!({
+        "version": 1,
+        "expires_at": now_unix() + 3600,
+        "ai_domains": ["ai.test"],
+        "ai_cidrs": ["160.79.104.0/23"],
+        "rules": [
+            {"domain": "echo.test", "action": {"type": "proxy", "outbound": "ov"}}
+        ],
+        "default": {"type": "direct"}
+    });
+    let signed = segue_policy::sign(&pkey, 1, body.to_string().as_bytes()).unwrap();
+    let pub_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&ppub)
+        .unwrap();
+    let verifier = Verifier::new(
+        BTreeMap::from([(1, pub_bytes)]),
+        "ai-home".into(),
+        BTreeSet::from(["ov".to_string(), "ai-home".to_string()]),
+        BTreeSet::from(["ai-home".to_string()]),
+    )
+    .unwrap();
+    let policy = Arc::new(PolicyStore::signed(verifier, None));
+    policy.install(signed.as_bytes()).unwrap();
+
+    let flows: Arc<dyn segue_kernel::killswitch::FlowPosture> = dialer.clone();
+    let kernel = Arc::new(Kernel {
+        policy,
+        dialer: dialer.clone(),
+        fake_ip: None,
+        sniff: Default::default(),
+        udp: None,
+        hidden: Default::default(),
+        flows: Some(flows),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks = listener.local_addr().unwrap();
+    tokio::spawn(serve(listener, kernel));
+
+    dialer.probe().await.unwrap();
+    let mut sock = socks_connect(socks, "echo.test", origin.port()).await;
+    sock.write_all(b"GET /v1/chat HTTP/1.1\r\nHost: echo.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    sock.shutdown().await.unwrap();
+
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    let mut header = false;
+    let mut next = 0u32;
+    let mut switched = false;
+    let mut switch_stall = Duration::ZERO;
+    let mut switch_at = Instant::now();
+
+    tokio::time::timeout(Duration::from_secs(40), async {
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if !header {
+                if let Some(i) = find_sub(&buf, b"\r\n\r\n") {
+                    buf.drain(..i + 4);
+                    header = true;
+                } else {
+                    continue;
+                }
+            }
+            while let Some(i) = find_sub(&buf, b"\n\n") {
+                let frame: Vec<u8> = buf.drain(..i).collect();
+                buf.drain(..2);
+                let seq = parse_event(&frame).unwrap();
+                assert_eq!(seq, next);
+                next += 1;
+                if switched && switch_stall.is_zero() {
+                    switch_stall = switch_at.elapsed();
+                }
+                if next == CUT_AT && !switched {
+                    switched = true;
+                    // Silently freeze NIC 1 (no TCP FIN/RST). While NIC 1 is
+                    // frozen and NIC 2 is ALSO temporarily frozen (mid-roam),
+                    // verify an armed AI CIDR (`160.79.104.10`) never leaks to
+                    // the direct default action.
+                    nic1.frozen.store(true, Ordering::SeqCst);
+                    nic2.frozen.store(true, Ordering::SeqCst);
+                    let mut ai_probe = TcpStream::connect(socks).await.unwrap();
+                    ai_probe.write_all(&[5, 1, 0]).await.unwrap();
+                    let mut m = [0u8; 2];
+                    ai_probe.read_exact(&mut m).await.unwrap();
+                    // SOCKS CONNECT to IPv4 literal 160.79.104.10:443 (in AI CIDR).
+                    ai_probe
+                        .write_all(&[5, 1, 0, 1, 160, 79, 104, 10, 0x01, 0xbb])
+                        .await
+                        .unwrap();
+                    // Unfreeze NIC 2 and fire the OS route switch (`1 -> 2`).
+                    nic2.frozen.store(false, Ordering::SeqCst);
+                    switch_at = Instant::now();
+                    bind.set_index(2);
+                    dialer.on_network_change();
+                    let mut ai_rep = [0u8; 10];
+                    ai_probe.read_exact(&mut ai_rep).await.unwrap();
+                    assert_ne!(
+                        ai_rep[1], REP_OK,
+                        "AI CIDR 160.79.104.10 must be refused by relay/policy, never sent direct"
+                    );
+                    assert_eq!(
+                        direct_dials.load(Ordering::SeqCst),
+                        0,
+                        "AI CIDR leaked to the direct outbound during route switch"
+                    );
+                }
+            }
+        }
+    })
+    .await
+    .expect("download stream did not recover promptly after silent network switch");
+
+    assert_eq!(next, EVENTS);
+    assert!(switched);
+    assert!(
+        nic2.dials.load(Ordering::SeqCst) >= 1,
+        "did not move to NIC 2"
+    );
+    assert_eq!(notifications.load(Ordering::SeqCst), 1);
+    assert_eq!(direct_dials.load(Ordering::SeqCst), 0);
+    // Without `on_network_change`, a silently frozen download stream would wait
+    // for the 30 s control `dead_after` timeout; with route notification it
+    // recovers in well under 2 s.
+    assert!(
+        switch_stall < Duration::from_secs(2),
+        "switch recovery took {switch_stall:?}"
+    );
+    let _ = stop.send(true);
+}

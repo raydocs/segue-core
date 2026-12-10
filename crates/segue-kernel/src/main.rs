@@ -16,7 +16,8 @@
 use std::io;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(unix)]
 use segue_engine::{TunFdClosePolicy, TunFdConfig, TunFdPacketFormat, TunFdRuntime};
@@ -31,7 +32,9 @@ use segue_kernel::process::{self, Args, ExitCode as Code, Log, RunArgs, RunFailu
 use segue_kernel::session::KernelDialer;
 use segue_kernel::socks::{serve, Kernel};
 use segue_kernel::tun::TunStack;
-use segue_kernel::tun_setup::{TunAddress, TunSession};
+use segue_kernel::tun_setup::{
+    woke_from_sleep, RefreshOutcome, RouteWatch, TunAddress, TunSession,
+};
 use segue_kernel::udp::Udp;
 use segue_transport::TransportDialer;
 use segue_tun::{TunConfig, TunEndpoint};
@@ -119,10 +122,10 @@ fn run_kernel(args: &RunArgs) -> Result<Code, RunFailure> {
         process::create_state_dir(dir)
             .map_err(|e| RunFailure::config(format!("state dir {}: {e}", dir.display())))?;
     }
-    let log = Log::open(args.log.as_deref()).map_err(|e| {
+    let log = Arc::new(Log::open(args.log.as_deref()).map_err(|e| {
         let path = args.log.as_deref().unwrap_or(Path::new("-"));
         RunFailure::config(format!("log {}: {e}", path.display()))
-    })?;
+    })?);
     let result = run_loaded(args, &log);
     if let Err(failure) = &result {
         // stderr still comes from main. --log used to miss this: tun setup
@@ -132,7 +135,7 @@ fn run_kernel(args: &RunArgs) -> Result<Code, RunFailure> {
     result
 }
 
-fn run_loaded(args: &RunArgs, log: &Log) -> Result<Code, RunFailure> {
+fn run_loaded(args: &RunArgs, log: &Arc<Log>) -> Result<Code, RunFailure> {
     let text = std::fs::read_to_string(&args.config)
         .map_err(|e| RunFailure::config(format!("{}: {e}", args.config.display())))?;
     let base = args.config.parent().unwrap_or(Path::new("."));
@@ -149,12 +152,12 @@ fn run_loaded(args: &RunArgs, log: &Log) -> Result<Code, RunFailure> {
     runtime.block_on(run_session(&config, log))
 }
 
-async fn run_session(config: &KernelConfig, log: &Log) -> Result<Code, RunFailure> {
+async fn run_session(config: &KernelConfig, log: &Arc<Log>) -> Result<Code, RunFailure> {
     let relays: Vec<_> = config.exits.iter().map(|e| e.relay.ip()).collect();
     // Route install is synchronous and must finish before any dial, while the
     // system default route is still the physical one. Nothing else is running
     // on this thread yet.
-    let mut tun = TunSession::prepare(config.tun.as_ref(), &config.outbounds, &relays)
+    let tun = TunSession::prepare(config.tun.as_ref(), &config.outbounds, &relays)
         .map_err(RunFailure::tun)?;
     for note in tun.notes() {
         log.line(note);
@@ -243,7 +246,7 @@ async fn run_session(config: &KernelConfig, log: &Log) -> Result<Code, RunFailur
             d.settings.clone(),
         ));
         if tun.interface_index() != 0 {
-            dns.set_upstream_interface(tun.interface_index());
+            dns.set_upstream_interfaces(tun.interface_index(), tun.v6_interface_index());
         }
         smart = Some(dns.clone());
         let udp = tokio::net::UdpSocket::bind(d.listen)
@@ -263,7 +266,7 @@ async fn run_session(config: &KernelConfig, log: &Log) -> Result<Code, RunFailur
     let flows: Arc<dyn FlowPosture> = dialer.clone();
     let kernel = Arc::new(Kernel {
         policy: config.policy.clone(),
-        dialer,
+        dialer: dialer.clone(),
         fake_ip: fake_ip.clone(),
         sniff: config.sniff,
         udp: config.udp.clone().map(|u| Arc::new(Udp::new(u))),
@@ -272,26 +275,46 @@ async fn run_session(config: &KernelConfig, log: &Log) -> Result<Code, RunFailur
     });
     #[cfg(unix)]
     let mut tun_task = match (tun.raw_fd(), config.tun.as_ref()) {
-        (Some(fd), Some(addr)) => Some(drive_tun(fd, addr, kernel.clone(), smart)?),
+        (Some(fd), Some(addr)) => Some(drive_tun(fd, addr, kernel.clone(), smart.clone())?),
         (Some(_), None) => return Err(RunFailure::tun("utun fd without a tun address")),
         _ => None,
     };
     #[cfg(windows)]
     let mut tun_task = match (tun.wintun(), config.tun.as_ref()) {
-        (Some(session), Some(addr)) => Some(drive_tun(session, addr, kernel.clone(), smart)?),
+        (Some(session), Some(addr)) => {
+            Some(drive_tun(session, addr, kernel.clone(), smart.clone())?)
+        }
         (Some(_), None) => return Err(RunFailure::tun("wintun session without a tun address")),
         _ => None,
     };
     #[cfg(not(any(unix, windows)))]
-    let mut tun_task: Option<TunDrive> = {
-        let _ = smart;
-        None
+    let mut tun_task: Option<TunDrive> = None;
+    let route_watch = match tun.watch() {
+        Ok(w) => w,
+        Err(e) => {
+            log.line(format!("route watcher unavailable: {e}"));
+            None
+        }
     };
+    let tun = Arc::new(Mutex::new(tun));
+    let route_task = route_watch.map(|watch| {
+        tokio::spawn(follow_routes(
+            watch,
+            tun.clone(),
+            dialer,
+            smart,
+            log.clone(),
+        ))
+    });
     let stopped = tokio::select! {
         r = serve(listener, kernel) => Stop::Serve(r),
         r = wait_tun(tun_task.as_mut()) => Stop::Tun(r),
         name = wait_for_stop() => Stop::Signal(name),
     };
+    if let Some(task) = route_task {
+        task.abort();
+        let _ = task.await;
+    }
     // Stop the pump before closing the control fd so its duplicate is gone.
     // shutdown() then removes the split routes and closes the utun fd.
     // SIGKILL skips this; the kernel closes the process's fds instead.
@@ -302,7 +325,7 @@ async fn run_session(config: &KernelConfig, log: &Log) -> Result<Code, RunFailur
             let _ = drive.handle.await;
         }
     }
-    tun.shutdown();
+    tun.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
     if let Some(pool) = fake_ip {
         if let Err(e) = pool.save_durable().await {
             log.line(format!("fake-ip state: {e}"));
@@ -474,4 +497,138 @@ async fn wait_sigterm() -> &'static str {
 #[cfg(not(unix))]
 async fn wait_sigterm() -> &'static str {
     std::future::pending::<&'static str>().await
+}
+
+const ROUTE_SETTLE: Duration = Duration::from_millis(40);
+const WAKE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const RECOVERY_PROBES: u8 = 6;
+
+struct AbortTask(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortTask {
+    fn is_running(&self) -> bool {
+        self.0.as_ref().is_some_and(|h| !h.is_finished())
+    }
+
+    fn replace(&mut self, handle: tokio::task::JoinHandle<()>) {
+        if let Some(old) = self.0.replace(handle) {
+            old.abort();
+        }
+    }
+}
+
+impl Drop for AbortTask {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
+async fn follow_routes(
+    mut watch: RouteWatch,
+    tun: Arc<Mutex<TunSession>>,
+    dialer: Arc<KernelDialer>,
+    smart: Option<Arc<SmartDns>>,
+    log: Arc<Log>,
+) {
+    let mut tick = tokio::time::interval(WAKE_CHECK_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
+    let mut last_mono = Instant::now();
+    let mut last_wall = SystemTime::now();
+    let mut wake_pending = false;
+    let mut offline = false;
+    let mut probe_budget: u8 = 0;
+    let mut probe_task = AbortTask(None);
+    let mut watch_broken = false;
+
+    loop {
+        let from_watch = tokio::select! {
+            res = watch.changed(), if !watch_broken => {
+                match res {
+                    Ok(()) => true,
+                    Err(e) => {
+                        log.line(format!("route watcher: {e}"));
+                        watch_broken = true;
+                        continue;
+                    }
+                }
+            }
+            _ = tick.tick() => false,
+        };
+
+        if from_watch {
+            tokio::time::sleep(ROUTE_SETTLE).await;
+            watch.drain();
+        }
+
+        let now_mono = Instant::now();
+        let now_wall = SystemTime::now();
+        let mono_elapsed = now_mono.saturating_duration_since(last_mono);
+        let wall_elapsed = now_wall.duration_since(last_wall).ok();
+        last_mono = now_mono;
+        last_wall = now_wall;
+
+        if woke_from_sleep(WAKE_CHECK_INTERVAL, mono_elapsed, wall_elapsed) {
+            wake_pending = true;
+            log.line("system wake detected; refreshing routes and carriers");
+        }
+
+        if from_watch || wake_pending || offline {
+            let refreshed = tun
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .refresh(wake_pending);
+            match refreshed {
+                Ok(RefreshOutcome::Unchanged) => {}
+                Ok(RefreshOutcome::Offline) => {
+                    if !offline {
+                        log.line("physical route offline; holding tunnel and AI lock");
+                    }
+                    offline = true;
+                }
+                Ok(RefreshOutcome::Rebound {
+                    v4_index,
+                    v6_index,
+                    note,
+                }) => {
+                    offline = false;
+                    wake_pending = false;
+                    log.line(&note);
+                    if let Some(dns) = &smart {
+                        if v4_index != 0 {
+                            dns.set_upstream_interfaces(v4_index, v6_index);
+                        }
+                    }
+                    dialer.on_network_change();
+                    probe_budget = RECOVERY_PROBES;
+                    if !dialer.has_live_sessions() || dialer.needs_recovery_probe() {
+                        probe_budget = probe_budget.saturating_sub(1);
+                        let dialer = dialer.clone();
+                        probe_task.replace(tokio::spawn(async move {
+                            let _ = dialer.probe().await;
+                        }));
+                    }
+                }
+                Err(e) => {
+                    log.line(format!("route refresh: {e}"));
+                    offline = true;
+                }
+            }
+            continue;
+        }
+
+        if probe_budget > 0 {
+            if !dialer.needs_recovery_probe() {
+                probe_budget = 0;
+            } else if !probe_task.is_running() {
+                probe_budget -= 1;
+                let dialer = dialer.clone();
+                probe_task.replace(tokio::spawn(async move {
+                    let _ = dialer.probe().await;
+                }));
+            }
+        }
+    }
 }

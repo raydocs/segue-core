@@ -907,6 +907,56 @@ impl KernelDialer {
         }
     }
 
+    /// Whether any exit currently has a live session attached or reattaching.
+    pub fn has_live_sessions(&self) -> bool {
+        self.channels
+            .iter()
+            .any(|c| !c.sessions.lock().unwrap().is_empty())
+    }
+
+    /// Whether the dialer wants a background recovery probe after an OS route
+    /// change or wake from sleep.
+    pub fn needs_recovery_probe(&self) -> bool {
+        let mut st = self.state.lock().unwrap();
+        !st.user_off && st.revoked.is_none() && st.posture() != Posture::Connected
+    }
+
+    /// The OS physical route changed or the machine woke from sleep onto an
+    /// active route. Rebinds UDP/QUIC/WireGuard carriers, clears failure
+    /// markers recorded on the previous network, restarts exit control streams
+    /// on the new interface, and moves every live session to a fresh carrier
+    /// with `RESUME`. AI exit pinning (`ai_pin`) is preserved.
+    pub fn on_network_change(&self) {
+        self.engine.on_network_change();
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.user_off || st.revoked.is_some() {
+                return;
+            }
+            for h in &mut st.health {
+                h.last_fail = None;
+                h.unproven = false;
+                for m in h.sessions.values_mut() {
+                    m.failing = false;
+                }
+            }
+        }
+        let ticket = self
+            .routes
+            .values()
+            .find(|r| !r.ticket.is_empty())
+            .map(|r| r.ticket.clone());
+        for (i, ch) in self.channels.iter().enumerate() {
+            ch.stop();
+            ch.epoch.send_modify(|e| *e = e.wrapping_add(1));
+            if !ch.sessions.lock().unwrap().is_empty() {
+                if let Some(ticket) = ticket.as_deref() {
+                    self.ensure_channel(i, ticket);
+                }
+            }
+        }
+    }
+
     /// Try a carrier to the current exit now, so the posture reflects
     /// reality before any flow arrives (after connect / set_exit). Under
     /// Auto, a failed exit moves the pick on, so each exit is tried once.

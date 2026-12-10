@@ -117,8 +117,10 @@ pub struct SmartDns {
     upstream_limit: tokio::sync::Semaphore,
     /// Upstream exchanges started (tests use it to check cache hits).
     pub upstream_queries: std::sync::atomic::AtomicUsize,
-    /// `IP_BOUND_IF` index for domestic sockets. 0: unbound.
+    /// `IP_BOUND_IF` / `IP_UNICAST_IF` index for domestic IPv4 sockets. 0: unbound.
     bind_if: AtomicU32,
+    /// `IPV6_BOUND_IF` / `IPV6_UNICAST_IF` index for domestic IPv6 sockets. 0: unbound.
+    bind_if_v6: AtomicU32,
 }
 
 /// The parsed single question of a query.
@@ -178,6 +180,7 @@ impl SmartDns {
             upstream_limit: tokio::sync::Semaphore::new(MAX_UPSTREAM_IN_FLIGHT),
             upstream_queries: Default::default(),
             bind_if: AtomicU32::new(0),
+            bind_if_v6: AtomicU32::new(0),
         }
     }
 
@@ -185,7 +188,14 @@ impl SmartDns {
     /// Used by tun mode (macOS and Windows) so a resolver query cannot
     /// re-enter the tunnel.
     pub fn set_upstream_interface(&self, index: u32) {
-        self.bind_if.store(index, Ordering::Relaxed);
+        self.set_upstream_interfaces(index, index);
+    }
+
+    /// Pin domestic IPv4 and IPv6 upstream sockets to their physical interface
+    /// indices.
+    pub fn set_upstream_interfaces(&self, v4_index: u32, v6_index: u32) {
+        self.bind_if.store(v4_index, Ordering::Relaxed);
+        self.bind_if_v6.store(v6_index, Ordering::Relaxed);
     }
 
     /// Answer one DNS message. None means "drop it" (not even a header).
@@ -433,9 +443,11 @@ impl SmartDns {
         self.upstream_queries
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let packet = Arc::new(packet);
-        let bind_if = self.bind_if.load(Ordering::Relaxed);
+        let bind_v4 = self.bind_if.load(Ordering::Relaxed);
+        let bind_v6 = self.bind_if_v6.load(Ordering::Relaxed);
         let mut set: JoinSet<std::io::Result<Vec<u8>>> = JoinSet::new();
         for &server in &self.s.domestic {
+            let bind_if = if server.is_ipv6() { bind_v6 } else { bind_v4 };
             let packet = packet.clone();
             let deadline = tokio::time::Instant::now() + self.s.query_timeout;
             set.spawn(async move {

@@ -946,9 +946,15 @@ impl ClientSession {
 
     /// Network change or a dead control stream: move to a new carrier.
     /// The carrier left counts against [`MAX_FRUITLESS`] when something
-    /// of ours was outstanding or a frame was arriving on it.
+    /// of ours was outstanding or a frame was arriving on it. Clears any
+    /// pending reconnect backoff so a freshly available OS path is tried at
+    /// once rather than after an earlier dead-interface backoff.
     pub fn reattach(&mut self, now: Instant) {
-        if self.is_closed() || self.need_attach {
+        if self.is_closed() {
+            return;
+        }
+        self.backoff_until = None;
+        if self.need_attach {
             return;
         }
         self.carrier_lost(now, false);
