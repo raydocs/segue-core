@@ -1,0 +1,837 @@
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2006-07-23 18:21:28
++++ b/Cargo.toml	2026-12-10 03:48:51
+@@ -56,6 +56,8 @@
+ [features]
+ default = ["pool"]
+ pool = []
++# Opt-in packet-memory budgets, used by the `gotatun` bounded device.
++memory = []
+ 
+ [lib]
+ name = "gotatun_packet"
+diff -ruN a/LICENSE b/LICENSE
+--- a/LICENSE	1969-12-31 16:00:00
++++ b/LICENSE	2026-12-10 03:48:41
+@@ -0,0 +1,373 @@
++Mozilla Public License Version 2.0
++==================================
++
++1. Definitions
++--------------
++
++1.1. "Contributor"
++    means each individual or legal entity that creates, contributes to
++    the creation of, or owns Covered Software.
++
++1.2. "Contributor Version"
++    means the combination of the Contributions of others (if any) used
++    by a Contributor and that particular Contributor's Contribution.
++
++1.3. "Contribution"
++    means Covered Software of a particular Contributor.
++
++1.4. "Covered Software"
++    means Source Code Form to which the initial Contributor has attached
++    the notice in Exhibit A, the Executable Form of such Source Code
++    Form, and Modifications of such Source Code Form, in each case
++    including portions thereof.
++
++1.5. "Incompatible With Secondary Licenses"
++    means
++
++    (a) that the initial Contributor has attached the notice described
++        in Exhibit B to the Covered Software; or
++
++    (b) that the Covered Software was made available under the terms of
++        version 1.1 or earlier of the License, but not also under the
++        terms of a Secondary License.
++
++1.6. "Executable Form"
++    means any form of the work other than Source Code Form.
++
++1.7. "Larger Work"
++    means a work that combines Covered Software with other material, in
++    a separate file or files, that is not Covered Software.
++
++1.8. "License"
++    means this document.
++
++1.9. "Licensable"
++    means having the right to grant, to the maximum extent possible,
++    whether at the time of the initial grant or subsequently, any and
++    all of the rights conveyed by this License.
++
++1.10. "Modifications"
++    means any of the following:
++
++    (a) any file in Source Code Form that results from an addition to,
++        deletion from, or modification of the contents of Covered
++        Software; or
++
++    (b) any new file in Source Code Form that contains any Covered
++        Software.
++
++1.11. "Patent Claims" of a Contributor
++    means any patent claim(s), including without limitation, method,
++    process, and apparatus claims, in any patent Licensable by such
++    Contributor that would be infringed, but for the grant of the
++    License, by the making, using, selling, offering for sale, having
++    made, import, or transfer of either its Contributions or its
++    Contributor Version.
++
++1.12. "Secondary License"
++    means either the GNU General Public License, Version 2.0, the GNU
++    Lesser General Public License, Version 2.1, the GNU Affero General
++    Public License, Version 3.0, or any later versions of those
++    licenses.
++
++1.13. "Source Code Form"
++    means the form of the work preferred for making modifications.
++
++1.14. "You" (or "Your")
++    means an individual or a legal entity exercising rights under this
++    License. For legal entities, "You" includes any entity that
++    controls, is controlled by, or is under common control with You. For
++    purposes of this definition, "control" means (a) the power, direct
++    or indirect, to cause the direction or management of such entity,
++    whether by contract or otherwise, or (b) ownership of more than
++    fifty percent (50%) of the outstanding shares or beneficial
++    ownership of such entity.
++
++2. License Grants and Conditions
++--------------------------------
++
++2.1. Grants
++
++Each Contributor hereby grants You a world-wide, royalty-free,
++non-exclusive license:
++
++(a) under intellectual property rights (other than patent or trademark)
++    Licensable by such Contributor to use, reproduce, make available,
++    modify, display, perform, distribute, and otherwise exploit its
++    Contributions, either on an unmodified basis, with Modifications, or
++    as part of a Larger Work; and
++
++(b) under Patent Claims of such Contributor to make, use, sell, offer
++    for sale, have made, import, and otherwise transfer either its
++    Contributions or its Contributor Version.
++
++2.2. Effective Date
++
++The licenses granted in Section 2.1 with respect to any Contribution
++become effective for each Contribution on the date the Contributor first
++distributes such Contribution.
++
++2.3. Limitations on Grant Scope
++
++The licenses granted in this Section 2 are the only rights granted under
++this License. No additional rights or licenses will be implied from the
++distribution or licensing of Covered Software under this License.
++Notwithstanding Section 2.1(b) above, no patent license is granted by a
++Contributor:
++
++(a) for any code that a Contributor has removed from Covered Software;
++    or
++
++(b) for infringements caused by: (i) Your and any other third party's
++    modifications of Covered Software, or (ii) the combination of its
++    Contributions with other software (except as part of its Contributor
++    Version); or
++
++(c) under Patent Claims infringed by Covered Software in the absence of
++    its Contributions.
++
++This License does not grant any rights in the trademarks, service marks,
++or logos of any Contributor (except as may be necessary to comply with
++the notice requirements in Section 3.4).
++
++2.4. Subsequent Licenses
++
++No Contributor makes additional grants as a result of Your choice to
++distribute the Covered Software under a subsequent version of this
++License (see Section 10.2) or under the terms of a Secondary License (if
++permitted under the terms of Section 3.3).
++
++2.5. Representation
++
++Each Contributor represents that the Contributor believes its
++Contributions are its original creation(s) or it has sufficient rights
++to grant the rights to its Contributions conveyed by this License.
++
++2.6. Fair Use
++
++This License is not intended to limit any rights You have under
++applicable copyright doctrines of fair use, fair dealing, or other
++equivalents.
++
++2.7. Conditions
++
++Sections 3.1, 3.2, 3.3, and 3.4 are conditions of the licenses granted
++in Section 2.1.
++
++3. Responsibilities
++-------------------
++
++3.1. Distribution of Source Form
++
++All distribution of Covered Software in Source Code Form, including any
++Modifications that You create or to which You contribute, must be under
++the terms of this License. You must inform recipients that the Source
++Code Form of the Covered Software is governed by the terms of this
++License, and how they can obtain a copy of this License. You may not
++attempt to alter or restrict the recipients' rights in the Source Code
++Form.
++
++3.2. Distribution of Executable Form
++
++If You distribute Covered Software in Executable Form then:
++
++(a) such Covered Software must also be made available in Source Code
++    Form, as described in Section 3.1, and You must inform recipients of
++    the Executable Form how they can obtain a copy of such Source Code
++    Form by reasonable means in a timely manner, at a charge no more
++    than the cost of distribution to the recipient; and
++
++(b) You may distribute such Executable Form under the terms of this
++    License, or sublicense it under different terms, provided that the
++    license for the Executable Form does not attempt to limit or alter
++    the recipients' rights in the Source Code Form under this License.
++
++3.3. Distribution of a Larger Work
++
++You may create and distribute a Larger Work under terms of Your choice,
++provided that You also comply with the requirements of this License for
++the Covered Software. If the Larger Work is a combination of Covered
++Software with a work governed by one or more Secondary Licenses, and the
++Covered Software is not Incompatible With Secondary Licenses, this
++License permits You to additionally distribute such Covered Software
++under the terms of such Secondary License(s), so that the recipient of
++the Larger Work may, at their option, further distribute the Covered
++Software under the terms of either this License or such Secondary
++License(s).
++
++3.4. Notices
++
++You may not remove or alter the substance of any license notices
++(including copyright notices, patent notices, disclaimers of warranty,
++or limitations of liability) contained within the Source Code Form of
++the Covered Software, except that You may alter any license notices to
++the extent required to remedy known factual inaccuracies.
++
++3.5. Application of Additional Terms
++
++You may choose to offer, and to charge a fee for, warranty, support,
++indemnity or liability obligations to one or more recipients of Covered
++Software. However, You may do so only on Your own behalf, and not on
++behalf of any Contributor. You must make it absolutely clear that any
++such warranty, support, indemnity, or liability obligation is offered by
++You alone, and You hereby agree to indemnify every Contributor for any
++liability incurred by such Contributor as a result of warranty, support,
++indemnity or liability terms You offer. You may include additional
++disclaimers of warranty and limitations of liability specific to any
++jurisdiction.
++
++4. Inability to Comply Due to Statute or Regulation
++---------------------------------------------------
++
++If it is impossible for You to comply with any of the terms of this
++License with respect to some or all of the Covered Software due to
++statute, judicial order, or regulation then You must: (a) comply with
++the terms of this License to the maximum extent possible; and (b)
++describe the limitations and the code they affect. Such description must
++be placed in a text file included with all distributions of the Covered
++Software under this License. Except to the extent prohibited by statute
++or regulation, such description must be sufficiently detailed for a
++recipient of ordinary skill to be able to understand it.
++
++5. Termination
++--------------
++
++5.1. The rights granted under this License will terminate automatically
++if You fail to comply with any of its terms. However, if You become
++compliant, then the rights granted under this License from a particular
++Contributor are reinstated (a) provisionally, unless and until such
++Contributor explicitly and finally terminates Your grants, and (b) on an
++ongoing basis, if such Contributor fails to notify You of the
++non-compliance by some reasonable means prior to 60 days after You have
++come back into compliance. Moreover, Your grants from a particular
++Contributor are reinstated on an ongoing basis if such Contributor
++notifies You of the non-compliance by some reasonable means, this is the
++first time You have received notice of non-compliance with this License
++from such Contributor, and You become compliant prior to 30 days after
++Your receipt of the notice.
++
++5.2. If You initiate litigation against any entity by asserting a patent
++infringement claim (excluding declaratory judgment actions,
++counter-claims, and cross-claims) alleging that a Contributor Version
++directly or indirectly infringes any patent, then the rights granted to
++You by any and all Contributors for the Covered Software under Section
++2.1 of this License shall terminate.
++
++5.3. In the event of termination under Sections 5.1 or 5.2 above, all
++end user license agreements (excluding distributors and resellers) which
++have been validly granted by You or Your distributors under this License
++prior to termination shall survive termination.
++
++************************************************************************
++*                                                                      *
++*  6. Disclaimer of Warranty                                           *
++*  -------------------------                                           *
++*                                                                      *
++*  Covered Software is provided under this License on an "as is"       *
++*  basis, without warranty of any kind, either expressed, implied, or  *
++*  statutory, including, without limitation, warranties that the       *
++*  Covered Software is free of defects, merchantable, fit for a        *
++*  particular purpose or non-infringing. The entire risk as to the     *
++*  quality and performance of the Covered Software is with You.        *
++*  Should any Covered Software prove defective in any respect, You     *
++*  (not any Contributor) assume the cost of any necessary servicing,   *
++*  repair, or correction. This disclaimer of warranty constitutes an   *
++*  essential part of this License. No use of any Covered Software is   *
++*  authorized under this License except under this disclaimer.         *
++*                                                                      *
++************************************************************************
++
++************************************************************************
++*                                                                      *
++*  7. Limitation of Liability                                          *
++*  --------------------------                                          *
++*                                                                      *
++*  Under no circumstances and under no legal theory, whether tort      *
++*  (including negligence), contract, or otherwise, shall any           *
++*  Contributor, or anyone who distributes Covered Software as          *
++*  permitted above, be liable to You for any direct, indirect,         *
++*  special, incidental, or consequential damages of any character      *
++*  including, without limitation, damages for lost profits, loss of    *
++*  goodwill, work stoppage, computer failure or malfunction, or any    *
++*  and all other commercial damages or losses, even if such party      *
++*  shall have been informed of the possibility of such damages. This   *
++*  limitation of liability shall not apply to liability for death or   *
++*  personal injury resulting from such party's negligence to the       *
++*  extent applicable law prohibits such limitation. Some               *
++*  jurisdictions do not allow the exclusion or limitation of           *
++*  incidental or consequential damages, so this exclusion and          *
++*  limitation may not apply to You.                                    *
++*                                                                      *
++************************************************************************
++
++8. Litigation
++-------------
++
++Any litigation relating to this License may be brought only in the
++courts of a jurisdiction where the defendant maintains its principal
++place of business and such litigation shall be governed by laws of that
++jurisdiction, without reference to its conflict-of-law provisions.
++Nothing in this Section shall prevent a party's ability to bring
++cross-claims or counter-claims.
++
++9. Miscellaneous
++----------------
++
++This License represents the complete agreement concerning the subject
++matter hereof. If any provision of this License is held to be
++unenforceable, such provision shall be reformed only to the extent
++necessary to make it enforceable. Any law or regulation which provides
++that the language of a contract shall be construed against the drafter
++shall not be used to construe this License against a Contributor.
++
++10. Versions of the License
++---------------------------
++
++10.1. New Versions
++
++Mozilla Foundation is the license steward. Except as provided in Section
++10.3, no one other than the license steward has the right to modify or
++publish new versions of this License. Each version will be given a
++distinguishing version number.
++
++10.2. Effect of New Versions
++
++You may distribute the Covered Software under the terms of the version
++of the License under which You originally received the Covered Software,
++or under the terms of any subsequent version published by the license
++steward.
++
++10.3. Modified Versions
++
++If you create software not governed by this License, and you want to
++create a new license for such software, you may create and use a
++modified version of this License if you rename the license and remove
++any references to the name of the license steward (except to note that
++such modified license differs from this License).
++
++10.4. Distributing Source Code Form that is Incompatible With Secondary
++Licenses
++
++If You choose to distribute Source Code Form that is Incompatible With
++Secondary Licenses under the terms of this version of the License, the
++notice described in Exhibit B of this License must be attached.
++
++Exhibit A - Source Code Form License Notice
++-------------------------------------------
++
++  This Source Code Form is subject to the terms of the Mozilla Public
++  License, v. 2.0. If a copy of the MPL was not distributed with this
++  file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++If it is not possible or desirable to put the notice in a particular
++file, then You may include the notice in a location (such as a LICENSE
++file in a relevant directory) where a recipient would be likely to look
++for such a notice.
++
++You may add additional accurate notices of copyright ownership.
++
++Exhibit B - "Incompatible With Secondary Licenses" Notice
++---------------------------------------------------------
++
++  This Source Code Form is "Incompatible With Secondary Licenses", as
++  defined by the Mozilla Public License, v. 2.0.
+diff -ruN a/LICENSE-CLOUDFLARE b/LICENSE-CLOUDFLARE
+--- a/LICENSE-CLOUDFLARE	1969-12-31 16:00:00
++++ b/LICENSE-CLOUDFLARE	2026-12-10 03:48:41
+@@ -0,0 +1,9 @@
++Copyright (c) 2019 Cloudflare, Inc. All rights reserved.
++
++Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
++
++    1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
++    2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
++    3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+diff -ruN a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2006-07-23 18:21:28
++++ b/src/lib.rs	2026-12-10 03:48:41
+@@ -68,6 +68,9 @@
+ mod ip;
+ mod ipv4;
+ mod ipv6;
++/// Opt-in packet-memory admission for bounded devices.
++#[cfg(feature = "memory")]
++pub mod memory;
+ mod pool;
+ mod tcp;
+ mod udp;
+@@ -127,6 +130,8 @@
+     // If the [BytesMut] was allocated by a [PacketBufPool], this will return the buffer to be
+     // re-used later.
+     _return_to_pool: Option<ReturnToPool>,
++    #[cfg(feature = "memory")]
++    memory_lease: Option<crate::memory::MemoryLease>,
+ }
+ 
+ /// Plain ol' data. A helper trait for types that can be cast to/from bytes.
+@@ -165,6 +170,8 @@
+             inner: PacketInner {
+                 buf: BytesMut::from(payload.as_bytes()),
+                 _return_to_pool: None,
++                #[cfg(feature = "memory")]
++                memory_lease: None,
+             },
+             _kind: PhantomData::<T>,
+         }
+@@ -255,6 +262,8 @@
+             inner: PacketInner {
+                 buf: BytesMut::default(),
+                 _return_to_pool: None,
++                #[cfg(feature = "memory")]
++                memory_lease: None,
+             },
+             _kind: PhantomData,
+         }
+@@ -271,6 +280,8 @@
+             inner: PacketInner {
+                 buf: bytes,
+                 _return_to_pool: Some(return_to_pool),
++                #[cfg(feature = "memory")]
++                memory_lease: None,
+             },
+             _kind: PhantomData::<[u8]>,
+         }
+@@ -282,11 +293,33 @@
+             inner: PacketInner {
+                 buf: bytes,
+                 _return_to_pool: None,
++                #[cfg(feature = "memory")]
++                memory_lease: None,
+             },
+             _kind: PhantomData::<[u8]>,
+         }
+     }
+ 
++    #[cfg(feature = "memory")]
++    #[doc(hidden)]
++    pub fn memory_lease(&self) -> Option<&crate::memory::MemoryLease> {
++        self.inner.memory_lease.as_ref()
++    }
++    #[cfg(feature = "memory")]
++    #[doc(hidden)]
++    pub fn memory_lease_mut(&mut self) -> Option<&mut crate::memory::MemoryLease> {
++        self.inner.memory_lease.as_mut()
++    }
++    #[cfg(feature = "memory")]
++    #[doc(hidden)]
++    pub fn set_memory_lease(&mut self, lease: Option<crate::memory::MemoryLease>) {
++        self.inner.memory_lease = lease;
++    }
++    #[cfg(feature = "memory")]
++    #[doc(hidden)]
++    pub fn transfer_memory_to(&mut self, output: &mut Self) {
++        output.inner.memory_lease = self.inner.memory_lease.take();
++    }
+     /// See [`BytesMut::truncate`].
+     pub fn truncate(&mut self, new_len: usize) {
+         self.inner.buf.truncate(new_len);
+@@ -512,7 +545,9 @@
+         Self {
+             inner: PacketInner {
+                 buf: self.inner.buf.clone(),
+-                _return_to_pool: None, // Clone does not return to pool
++                _return_to_pool: None,
++                #[cfg(feature = "memory")]
++                memory_lease: None, // Clone does not return to pool
+             },
+             _kind: PhantomData,
+         }
+diff -ruN a/src/memory.rs b/src/memory.rs
+--- a/src/memory.rs	1969-12-31 16:00:00
++++ b/src/memory.rs	2026-12-10 03:48:41
+@@ -0,0 +1,302 @@
++// SPDX-License-Identifier: MPL-2.0
++//! Optional packet-memory admission for the injected mobile device adapter.
++//! Budgets cover engine-owned packet storage, not caller adapters or process RSS.
++use crate::Packet;
++use bytes::BytesMut;
++use std::sync::{Arc, Mutex};
++
++/// One normalized allocation and its temporary encryption copy.
++pub const PACKET_ALLOCATION_BYTES: usize = 4096;
++pub const PACKET_RESERVATION_BYTES: usize = PACKET_ALLOCATION_BYTES * 2;
++
++/// Immutable limits, validated before socket creation. Opt-in; stock defaults are unchanged.
++#[derive(Clone, Debug)]
++pub struct DeviceLimits {
++    pub io_queue_packets: usize,
++    pub cached_pool_packets: usize,
++    pub packet_reservations: usize,
++    pub control_reservations: usize,
++    pub pending_packets: usize,
++    pub pending_packets_per_peer: usize,
++    pub pending_bytes_per_peer: usize,
++    pub max_ip_packet_size: usize,
++    pub max_udp_packet_size: usize,
++    pub max_peers: usize,
++    pub max_allowed_ips: usize,
++    pub rate_limit_sources: usize,
++}
++impl DeviceLimits {
++    pub const fn mobile() -> Self {
++        Self {
++            io_queue_packets: 16,
++            cached_pool_packets: 32,
++            packet_reservations: 64,
++            control_reservations: 8,
++            pending_packets: 16,
++            pending_packets_per_peer: 8,
++            pending_bytes_per_peer: 12 * 1024,
++            max_ip_packet_size: 1420,
++            max_udp_packet_size: 1500,
++            max_peers: 8,
++            max_allowed_ips: 256,
++            rate_limit_sources: 128,
++        }
++    }
++    /// Whether these limits are internally consistent and within supported ranges.
++    pub fn is_valid(&self) -> bool {
++        (1..=64).contains(&self.io_queue_packets)
++            && self.cached_pool_packets <= 128
++            && (4..=256).contains(&self.packet_reservations)
++            && (1..=16).contains(&self.control_reservations)
++            && self.control_reservations < self.packet_reservations
++            && self.pending_packets > 0
++            && self.pending_packets < self.packet_reservations - self.control_reservations
++            && (1..=32).contains(&self.pending_packets_per_peer)
++            && self.pending_packets_per_peer <= self.pending_packets
++            && (1..=64 * 1024).contains(&self.pending_bytes_per_peer)
++            && (576..=3500).contains(&self.max_ip_packet_size)
++            && self.max_udp_packet_size >= self.max_ip_packet_size + 64
++            && self.max_udp_packet_size <= PACKET_ALLOCATION_BYTES
++            && (1..=32).contains(&self.max_peers)
++            && (1..=4096).contains(&self.max_allowed_ips)
++            && (1..=4096).contains(&self.rate_limit_sources)
++    }
++}
++
++/// Live counters contain no peer identities, packet contents or keys.
++#[derive(Clone, Copy, Debug, Default)]
++pub struct MemorySnapshot {
++    pub reservations: usize,
++    pub data_reservations: usize,
++    pub peak_reservations: usize,
++    pub pending_packets: usize,
++    pub peak_pending_packets: usize,
++    pub admission_drops: u64,
++    pub oversized_drops: u64,
++    pub pending_drops: u64,
++}
++impl MemorySnapshot {
++    pub fn reserved_packet_bytes(&self) -> usize {
++        self.reservations * PACKET_RESERVATION_BYTES
++    }
++}
++#[doc(hidden)]
++#[derive(Clone)]
++pub struct MemoryBudget(Arc<BudgetInner>);
++struct BudgetInner {
++    limits: DeviceLimits,
++    state: Mutex<MemorySnapshot>,
++}
++impl MemoryBudget {
++    pub fn new(limits: DeviceLimits) -> Self {
++        Self(Arc::new(BudgetInner {
++            limits,
++            state: Mutex::new(MemorySnapshot::default()),
++        }))
++    }
++    pub fn limits(&self) -> &DeviceLimits {
++        &self.0.limits
++    }
++    pub fn snapshot(&self) -> MemorySnapshot {
++        *self.0.state.lock().unwrap()
++    }
++    /// Copy at entry so a small slice cannot retain an oversized adapter allocation.
++    /// Already-owned packets keep their reservation across queues and cryptography.
++    pub fn admit(&self, packet: Packet, max_len: usize, control: bool) -> Option<Packet> {
++        if packet.len() > max_len {
++            self.0.state.lock().unwrap().oversized_drops += 1;
++            return None;
++        }
++        if packet
++            .memory_lease()
++            .is_some_and(|l| Arc::ptr_eq(&l.budget.0, &self.0))
++        {
++            return Some(packet);
++        }
++        let lease = self.reserve(control)?;
++        let mut bytes = BytesMut::with_capacity(PACKET_ALLOCATION_BYTES);
++        bytes.extend_from_slice(&packet);
++        let mut normalized = Packet::from_bytes(bytes);
++        normalized.set_memory_lease(Some(lease));
++        Some(normalized)
++    }
++    fn reserve(&self, control: bool) -> Option<MemoryLease> {
++        let mut state = self.0.state.lock().unwrap();
++        if state.reservations >= self.limits().packet_reservations
++            || (!control
++                && state.data_reservations
++                    >= self.limits().packet_reservations - self.limits().control_reservations)
++        {
++            state.admission_drops += 1;
++            return None;
++        }
++        state.reservations += 1;
++        state.data_reservations += usize::from(!control);
++        state.peak_reservations = state.peak_reservations.max(state.reservations);
++        Some(MemoryLease {
++            budget: self.clone(),
++            control,
++            pending: false,
++        })
++    }
++    pub fn pending_drop(&self) {
++        self.0.state.lock().unwrap().pending_drops += 1;
++    }
++}
++
++#[doc(hidden)]
++pub struct MemoryLease {
++    budget: MemoryBudget,
++    control: bool,
++    pending: bool,
++}
++impl MemoryLease {
++    pub fn mark_pending(&mut self) -> bool {
++        if self.pending {
++            return true;
++        }
++        let mut state = self.budget.0.state.lock().unwrap();
++        if state.pending_packets >= self.budget.limits().pending_packets {
++            state.pending_drops += 1;
++            return false;
++        }
++        state.pending_packets += 1;
++        state.peak_pending_packets = state.peak_pending_packets.max(state.pending_packets);
++        self.pending = true;
++        true
++    }
++    pub fn clear_pending(&mut self) {
++        if self.pending {
++            self.budget.0.state.lock().unwrap().pending_packets -= 1;
++            self.pending = false;
++        }
++    }
++}
++impl Drop for MemoryLease {
++    fn drop(&mut self) {
++        let mut state = self.budget.0.state.lock().unwrap();
++        state.reservations -= 1;
++        state.data_reservations -= usize::from(!self.control);
++        state.pending_packets -= usize::from(self.pending);
++    }
++}
++
++#[doc(hidden)]
++pub fn is_control(packet: &[u8]) -> bool {
++    matches!(
++        (packet.first(), packet.len()),
++        (Some(1), 148) | (Some(2), 92) | (Some(3), 64)
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::{sync::Barrier, thread};
++
++    #[test]
++    fn data_saturation_preserves_control_slots_and_releases_all_leases() {
++        let memory = MemoryBudget::new(DeviceLimits::mobile());
++        for _ in 0..100 {
++            let data: Vec<_> = (0..56)
++                .map(|_| {
++                    memory
++                        .admit(Packet::copy_from(&[0; 1420][..]), 1420, false)
++                        .unwrap()
++                })
++                .collect();
++            assert!(
++                memory
++                    .admit(Packet::copy_from(&[0; 1][..]), 1420, false)
++                    .is_none()
++            );
++            let control: Vec<_> = (0..8)
++                .map(|_| {
++                    memory
++                        .admit(Packet::copy_from(&[1; 148][..]), 1500, true)
++                        .unwrap()
++                })
++                .collect();
++            assert!(
++                memory
++                    .admit(Packet::copy_from(&[1; 148][..]), 1500, true)
++                    .is_none()
++            );
++            assert_eq!(memory.snapshot().reserved_packet_bytes(), 512 * 1024);
++            drop((data, control));
++            assert_eq!(memory.snapshot().reservations, 0);
++        }
++        assert_eq!(memory.snapshot().peak_reservations, 64);
++    }
++
++    #[test]
++    fn small_slice_cannot_retain_large_adapter_allocation() {
++        let memory = MemoryBudget::new(DeviceLimits::mobile());
++        let mut large = BytesMut::zeroed(4 * 1024 * 1024);
++        let slice = large.split_to(1420);
++        let old = slice.as_ptr();
++        drop(large);
++        let packet = memory
++            .admit(Packet::from_bytes(slice), 1420, false)
++            .unwrap();
++        assert_ne!(packet.as_ptr(), old);
++        let mut packet = memory.admit(packet, 1420, false).unwrap();
++        assert_eq!(packet.buf_mut().capacity(), PACKET_ALLOCATION_BYTES);
++        assert_eq!(memory.snapshot().reservations, 1);
++        drop(packet);
++        assert_eq!(memory.snapshot().reservations, 0);
++        assert!(
++            memory
++                .admit(Packet::copy_from(&[0; 1421][..]), 1420, false)
++                .is_none()
++        );
++        assert_eq!(memory.snapshot().oversized_drops, 1);
++    }
++
++    #[test]
++    fn concurrent_admission_stays_bounded_under_pressure() {
++        let memory = MemoryBudget::new(DeviceLimits::mobile());
++        let barrier = Barrier::new(16);
++        thread::scope(|scope| {
++            for _ in 0..16 {
++                let memory = &memory;
++                let barrier = &barrier;
++                scope.spawn(move || {
++                    for _ in 0..100 {
++                        let held: Vec<_> = (0..8)
++                            .filter_map(|_| {
++                                memory.admit(Packet::copy_from(&[0; 1420][..]), 1420, false)
++                            })
++                            .collect();
++                        barrier.wait();
++                        for _ in 0..100 {
++                            drop(memory.admit(Packet::copy_from(&[0; 1420][..]), 1420, false));
++                        }
++                        assert!(memory.snapshot().reservations <= 56);
++                        barrier.wait();
++                        drop(held);
++                        barrier.wait();
++                    }
++                });
++            }
++        });
++        let stats = memory.snapshot();
++        assert_eq!(stats.reservations, 0);
++        assert_eq!(stats.peak_reservations, 56);
++        assert!(stats.admission_drops >= 160_000);
++    }
++
++    #[test]
++    fn transferred_lease_survives_original_packet_drop() {
++        let memory = MemoryBudget::new(DeviceLimits::mobile());
++        let mut input = memory
++            .admit(Packet::copy_from(&[0; 1420][..]), 1420, false)
++            .unwrap();
++        let mut output = Packet::from_bytes(BytesMut::zeroed(1452));
++        input.transfer_memory_to(&mut output);
++        drop(input);
++        assert_eq!(memory.snapshot().reservations, 1);
++        drop(output);
++        assert_eq!(memory.snapshot().reservations, 0);
++    }
++}
+diff -ruN a/src/pool.rs b/src/pool.rs
+--- a/src/pool.rs	2006-07-23 18:21:28
++++ b/src/pool.rs	2026-12-10 03:48:41
+@@ -75,6 +75,7 @@
+                 let return_to_pool = ReturnToPool {
+                     pointer_to_start_of_allocation: Some(pointer_to_start_of_allocation),
+                     queue: self.queue.clone(),
++                    capacity: self.capacity,
+                 };
+ 
+                 return Some(Packet::new_from_pool(return_to_pool, buf));
+@@ -104,6 +105,7 @@
+         let return_to_pool = ReturnToPool {
+             pointer_to_start_of_allocation: Some(pointer_to_start_of_allocation),
+             queue: self.queue.clone(),
++            capacity: self.capacity,
+         };
+ 
+         Packet::new_from_pool(return_to_pool, buf)
+@@ -121,13 +123,14 @@
+     // Note: Option is faster than mem::take
+     pointer_to_start_of_allocation: Option<BytesMut>,
+     queue: Arc<Mutex<VecDeque<BytesMut>>>,
++    capacity: usize,
+ }
+ 
+ impl Drop for ReturnToPool {
+     fn drop(&mut self) {
+         let p = self.pointer_to_start_of_allocation.take().unwrap();
+         let mut queue_g = self.queue.lock().unwrap();
+-        if queue_g.len() < queue_g.capacity() {
++        if queue_g.len() < self.capacity {
+             // Add the packet back to the pool unless we're at capacity
+             queue_g.push_back(p);
+         }

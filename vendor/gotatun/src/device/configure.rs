@@ -10,15 +10,15 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Configuration and inspection interface for WireGuard devices.
-use crate::PresharedKey;
-
 use std::{collections::HashSet, net::SocketAddr, sync::Arc, time::Duration};
 
+use gotatun_crypto::x25519::{PublicKey, StaticSecret};
 use ipnetwork::IpNetwork;
-use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::device::Error;
 use crate::device::{Connection, Device, DeviceState, DeviceTransports, Peer, Reconfigure};
+use crate::noise::PresharedKey;
+use crate::noise::TimerParams;
 
 /// Read-only view of a WireGuard device for inspection.
 ///
@@ -96,6 +96,7 @@ pub struct PeerMut {
     preshared_key: Update<PresharedKey>,
     endpoint: Update<SocketAddr>,
     keepalive: Update<u16>,
+    timer_params: Update<TimerParams>,
 
     clear_allowed_ips: bool,
     add_allowed_ips: Vec<IpNetwork>,
@@ -103,6 +104,9 @@ pub struct PeerMut {
 
 impl PeerMut {
     /// Set or clear the preshared key for this peer.
+    ///
+    /// This update does not invalidate already-established transport sessions, but future
+    /// handshakes will fail unless the remote peer is updated with the same preshared key.
     pub fn set_preshared_key(&mut self, preshared_key: Option<PresharedKey>) {
         self.preshared_key = preshared_key.into();
     }
@@ -115,6 +119,14 @@ impl PeerMut {
     /// Set or clear the persistent keepalive interval (in seconds) for this peer.
     pub fn set_keepalive(&mut self, keepalive: Option<u16>) {
         self.keepalive = keepalive.into();
+    }
+
+    /// Override the WireGuard timer deadlines for this peer, or restore the defaults with `None`.
+    ///
+    /// Any deadlines sampled from the previous timer params are reset. An established session is
+    /// kept. See [`TimerParams`].
+    pub fn dangerously_set_timer_params(&mut self, timer_params: Option<TimerParams>) {
+        self.timer_params = timer_params.into();
     }
 
     /// Clear all allowed IPs for this peer.
@@ -187,7 +199,7 @@ impl<T: DeviceTransports> DeviceRead<'_, T> {
             peers.push(PeerStats {
                 peer: Peer {
                     public_key: *pubkey,
-                    preshared_key: p.tunnel.preshared_key(),
+                    preshared_key: p.tunnel.preshared_key().cloned(),
                     allowed_ips: p.allowed_ips.iter().map(|(_, net)| net).collect(),
                     endpoint: p.endpoint.addr,
                     keepalive: p.tunnel.persistent_keepalive(),
@@ -304,7 +316,7 @@ impl<T: DeviceTransports> DeviceWrite<'_, T> {
     pub async fn modify_peer(
         &mut self,
         public_key: &PublicKey,
-        f: impl for<'a> FnOnce(&mut PeerMut),
+        f: impl FnOnce(&mut PeerMut),
     ) -> bool {
         let Some(existing_peer) = self.device.peers.get(public_key) else {
             return false;
@@ -322,6 +334,7 @@ impl<T: DeviceTransports> DeviceWrite<'_, T> {
             add_allowed_ips,
             endpoint,
             keepalive,
+            timer_params,
         } = peer_mut;
 
         if let Update::Set(preshared_key) = preshared_key {
@@ -330,6 +343,12 @@ impl<T: DeviceTransports> DeviceWrite<'_, T> {
 
         if let Update::Set(keepalive) = keepalive {
             existing_peer.tunnel.set_persistent_keepalive(keepalive);
+        }
+
+        if let Update::Set(timer_params) = timer_params {
+            existing_peer
+                .tunnel
+                .dangerously_set_timer_params(timer_params.unwrap_or_default());
         }
 
         if let Update::Set(addr) = endpoint {
@@ -568,7 +587,7 @@ impl<T: DeviceTransports> Device<T> {
     pub async fn modify_peer(
         &mut self,
         public_key: &PublicKey,
-        f: impl for<'a> FnOnce(&mut PeerMut),
+        f: impl FnOnce(&mut PeerMut),
     ) -> Result<bool, Error> {
         self.write(async |device| device.modify_peer(public_key, f).await)
             .await

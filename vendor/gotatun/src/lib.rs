@@ -19,27 +19,21 @@
 // `RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --all-features`
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-mod crypto;
-mod preshared_key;
-pub use preshared_key::PresharedKey;
 #[cfg(feature = "device")]
 pub mod device;
-pub mod noise;
-pub mod packet;
 pub mod tun;
 pub mod udp;
 
 mod task;
 
-#[cfg(not(feature = "mock_instant"))]
-pub(crate) mod sleepyinstant;
-
 #[cfg(feature = "device")]
 pub(crate) mod serialization;
 
+/// Re-export `gotatun-packet` types
+pub use gotatun_packet as packet;
+
 /// Re-export of the x25519 types
-pub mod x25519 {
-    pub use x25519_dalek::{
-        EphemeralSecret, PublicKey, ReusableSecret, SharedSecret, StaticSecret,
-    };
-}
+pub use gotatun_crypto::x25519;
+
+/// Re-export `gotatun-noise` protocol.
+pub use gotatun_noise as noise;

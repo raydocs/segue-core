@@ -11,8 +11,8 @@
 
 use std::{collections::HashSet, sync::Arc};
 
+use gotatun_crypto::x25519::StaticSecret;
 use tokio::sync::{Mutex, RwLock, watch};
-use x25519_dalek::StaticSecret;
 
 use crate::device::Error;
 use crate::noise::index_table::IndexTable;
@@ -278,7 +278,9 @@ impl<Udp: UdpTransportFactory, TunTx: IpSend, TunRx: IpRecv> DeviceBuilder<Udp, 
     #[cfg_attr(feature = "daita", doc = "Errors if DAITA initialization fails.")]
     pub async fn build(self) -> Result<Device<(Udp, TunTx, TunRx)>, Error> {
         if let Some(limits) = &self.limits {
-            limits.validate()?;
+            if !limits.is_valid() {
+                return Err(Error::InvalidMemoryLimits);
+            }
             if self.private_key.is_none()
                 || self.peers.is_empty()
                 || self.peers.len() > limits.max_peers
@@ -374,7 +376,7 @@ fn validate_peers(peers: &[Peer]) -> Result<(), Error> {
 mod tests {
     use super::validate_peers;
     use crate::device::{Error, Peer};
-    use x25519_dalek::{PublicKey, StaticSecret};
+    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
 
     #[test]
     fn detects_duplicate_peer_public_keys() {

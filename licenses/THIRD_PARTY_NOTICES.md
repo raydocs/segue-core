@@ -126,13 +126,15 @@ THE SOFTWARE.
 ## GotaTun WireGuard engine
 
 - Project: [Mullvad GotaTun](https://github.com/mullvad/gotatun)
-- Version: 0.9.1, commit `dab390cdf9dcfb7a6fa85dd8798db92b681ad296`.
+- Version: 0.11.0 (`gotatun`, with `gotatun-noise` and `gotatun-packet` 0.1.0),
+  commit `5cd41ce414c4bfb805f58f29cebc8f2eac9e73ee`.
 - License: MPL-2.0, with retained upstream BSD notices.
-- Complete notices: [LICENSE](vendor/gotatun/LICENSE) and
-  [LICENSE-CLOUDFLARE](vendor/gotatun/LICENSE-CLOUDFLARE).
+- Complete notices: [LICENSE](../vendor/gotatun/LICENSE) and
+  [LICENSE-CLOUDFLARE](../vendor/gotatun/LICENSE-CLOUDFLARE), repeated in each
+  vendored GotaTun crate.
 - Modified source and reproducible patch:
   [provenance](../vendor/gotatun/XRAY-PATCH.md).
 
 The vendored engine adds bounded resource ownership for the WireGuard client.
-It is built with the `ring` and `device` features. The complete covered source,
+It is built with the `aws-lc-rs` and `device` features. The complete covered source,
 local patch and notices are retained in this repository for source distribution.

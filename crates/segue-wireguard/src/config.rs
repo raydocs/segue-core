@@ -38,9 +38,9 @@ impl Config {
         {
             return Err(Error::Configuration);
         }
-        let secret = x25519_dalek::StaticSecret::from(*self.secret_key.expose_bytes());
+        let secret = gotatun::x25519::StaticSecret::from(*self.secret_key.expose_bytes());
         for (index, peer) in self.peers.iter().enumerate() {
-            let public = x25519_dalek::PublicKey::from(*peer.public_key.expose_bytes());
+            let public = gotatun::x25519::PublicKey::from(*peer.public_key.expose_bytes());
             if peer.endpoint.port() == 0
                 || !usable_ip(peer.endpoint.ip())
                 || scoped(peer.endpoint)
@@ -49,7 +49,7 @@ impl Config {
                     .iter()
                     .any(|p| p.public_key == peer.public_key)
                 || !secret.diffie_hellman(&public).was_contributory()
-                || public == x25519_dalek::PublicKey::from(&secret)
+                || public == gotatun::x25519::PublicKey::from(&secret)
             {
                 return Err(Error::Configuration);
             }

@@ -26,7 +26,6 @@ vendor/shaped-rustls RUSTSEC-2026-0285 rustls f9d4ee92 (0.23.45): aligned handsh
 vendor/shaped-rustls RUSTSEC-2026-0346 rustls dcdb9464, 6d0ba089 (0.23.46): redacted Debug
 vendor/shaped-rustls RUSTSEC-2026-0348 rustls 1aa987af, b10cdb0d (0.23.46): strict brotli
 vendor/shaped-rustls RUSTSEC-2026-0349 rustls f04804fa (0.23.46): KX hint after authentication
-vendor/gotatun RUSTSEC-2026-0663 gotatun 891e2137 (0.10.0): discard oversized Windows datagrams
 '
 
 if ! cargo audit --version >/dev/null 2>&1; then

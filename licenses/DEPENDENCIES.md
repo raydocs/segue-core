@@ -7,20 +7,22 @@ Full licence texts: crates.io packages ship them in their source archives; vendo
 
 | Licence | Crates |
 |---|---|
-| MIT OR Apache-2.0 | 172 |
-| Apache-2.0 OR MIT | 33 |
-| MIT | 33 |
+| MIT OR Apache-2.0 | 161 |
+| MIT | 35 |
+| Apache-2.0 OR MIT | 31 |
 | Unicode-3.0 | 18 |
-| MIT/Apache-2.0 | 8 |
-| BSD-3-Clause | 7 |
+| BSD-3-Clause | 9 |
+| MIT/Apache-2.0 | 7 |
+| MPL-2.0 | 4 |
 | Unlicense OR MIT | 3 |
 | BSD-2-Clause | 3 |
+| ISC | 3 |
 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 3 |
 | CC0-1.0 OR MIT-0 OR Apache-2.0 | 2 |
+| MIT OR Apache-2.0 OR BSD-1-Clause | 2 |
 | 0BSD | 2 |
 | Apache-2.0 | 2 |
 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | 2 |
-| ISC | 2 |
 | BSD-2-Clause OR Apache-2.0 OR MIT | 2 |
 | 0BSD OR MIT OR Apache-2.0 | 1 |
 | ISC AND (Apache-2.0 OR ISC) | 1 |
@@ -28,14 +30,13 @@ Full licence texts: crates.io packages ship them in their source archives; vendo
 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | 1 |
 | BSD-3-Clause AND MIT | 1 |
 | BSD-3-Clause/MIT | 1 |
-| MIT OR Apache-2.0 OR BSD-1-Clause | 1 |
 | Apache-2.0 / MIT | 1 |
-| MPL-2.0 | 1 |
 | (MIT OR Apache-2.0) AND NCSA | 1 |
 | MIT OR Apache-2.0 OR Zlib | 1 |
 | MIT OR Zlib OR Apache-2.0 | 1 |
 | Apache-2.0 AND ISC | 1 |
 | Apache-2.0 OR ISC OR MIT | 1 |
+| Apache-2.0 OR BSL-1.0 | 1 |
 | Zlib OR Apache-2.0 OR MIT | 1 |
 | (MIT OR Apache-2.0) AND Unicode-3.0 | 1 |
 | CDLA-Permissive-2.0 | 1 |
@@ -47,7 +48,6 @@ Full licence texts: crates.io packages ship them in their source archives; vendo
 | Crate | Version | Licence | Source |
 |---|---|---|---|
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | crates.io |
-| aead | 0.5.2 | MIT OR Apache-2.0 | crates.io |
 | aead | 0.6.1 | MIT OR Apache-2.0 | crates.io |
 | aes | 0.9.4 | MIT OR Apache-2.0 | crates.io |
 | aes-gcm | 0.11.1 | Apache-2.0 OR MIT | crates.io |
@@ -74,10 +74,8 @@ Full licence texts: crates.io packages ship them in their source archives; vendo
 | bitfield-struct | 0.12.1 | MIT | crates.io |
 | bitflags | 1.3.2 | MIT/Apache-2.0 | crates.io |
 | bitflags | 2.13.2 | MIT OR Apache-2.0 | crates.io |
-| blake2 | 0.10.6 | MIT OR Apache-2.0 | crates.io |
 | blake2 | 0.11.0 | MIT OR Apache-2.0 | crates.io |
 | blake3 | 1.8.5 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | vendored |
-| block-buffer | 0.10.4 | MIT OR Apache-2.0 | crates.io |
 | block-buffer | 0.12.1 | MIT OR Apache-2.0 | crates.io |
 | brotli | 8.0.4 | BSD-3-Clause AND MIT | crates.io |
 | brotli-decompressor | 5.0.3 | BSD-3-Clause/MIT | crates.io |
@@ -88,10 +86,7 @@ Full licence texts: crates.io packages ship them in their source archives; vendo
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 | crates.io |
 | cfg_aliases | 0.2.2 | MIT | crates.io |
 | chacha20 | 0.10.2 | MIT OR Apache-2.0 | crates.io |
-| chacha20 | 0.9.1 | Apache-2.0 OR MIT | crates.io |
-| chacha20poly1305 | 0.10.1 | Apache-2.0 OR MIT | crates.io |
 | chacha20poly1305 | 0.11.0 | Apache-2.0 OR MIT | crates.io |
-| cipher | 0.4.4 | MIT OR Apache-2.0 | crates.io |
 | cipher | 0.5.2 | MIT OR Apache-2.0 | crates.io |
 | cmake | 0.1.58 | MIT OR Apache-2.0 | crates.io |
 | cmov | 0.5.4 | Apache-2.0 OR MIT | crates.io |
@@ -103,11 +98,11 @@ Full licence texts: crates.io packages ship them in their source archives; vendo
 | cpufeatures | 0.2.17 | MIT OR Apache-2.0 | crates.io |
 | cpufeatures | 0.3.1 | MIT OR Apache-2.0 | crates.io |
 | crc32fast | 1.5.5 | MIT OR Apache-2.0 | crates.io |
-| crypto-common | 0.1.7 | MIT OR Apache-2.0 | crates.io |
 | crypto-common | 0.2.2 | MIT OR Apache-2.0 | crates.io |
 | ctr | 0.10.1 | MIT OR Apache-2.0 | crates.io |
 | ctutils | 0.4.8 | Apache-2.0 OR MIT | crates.io |
 | curve25519-dalek | 4.1.3 | BSD-3-Clause | crates.io |
+| curve25519-dalek | 5.1.0 | BSD-3-Clause | crates.io |
 | curve25519-dalek-derive | 0.1.1 | MIT/Apache-2.0 | crates.io |
 | data-encoding | 2.11.1 | MIT | crates.io |
 | defmt | 1.2.0 | MIT OR Apache-2.0 | crates.io |
@@ -116,7 +111,6 @@ Full licence texts: crates.io packages ship them in their source archives; vendo
 | der | 0.8.3 | Apache-2.0 OR MIT | crates.io |
 | der-parser | 10.0.0 | MIT OR Apache-2.0 | crates.io |
 | deranged | 0.5.9 | MIT OR Apache-2.0 | crates.io |
-| digest | 0.10.7 | MIT OR Apache-2.0 | crates.io |
 | digest | 0.11.3 | MIT OR Apache-2.0 | crates.io |
 | displaydoc | 0.2.7 | MIT OR Apache-2.0 | crates.io |
 | dunce | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 | crates.io |
@@ -127,6 +121,7 @@ Full licence texts: crates.io packages ship them in their source archives; vendo
 | eyre | 0.6.14 | MIT OR Apache-2.0 | crates.io |
 | fastrand | 2.5.0 | Apache-2.0 OR MIT | crates.io |
 | fiat-crypto | 0.2.9 | MIT OR Apache-2.0 OR BSD-1-Clause | crates.io |
+| fiat-crypto | 0.3.0 | MIT OR Apache-2.0 OR BSD-1-Clause | crates.io |
 | find-msvc-tools | 0.1.15 | MIT OR Apache-2.0 | crates.io |
 | flate2 | 1.1.11 | MIT OR Apache-2.0 | crates.io |
 | fnv | 1.0.7 | Apache-2.0 / MIT | crates.io |
@@ -141,21 +136,21 @@ Full licence texts: crates.io packages ship them in their source archives; vendo
 | futures-task | 0.3.34 | MIT OR Apache-2.0 | crates.io |
 | futures-util | 0.3.34 | MIT OR Apache-2.0 | crates.io |
 | generator | 0.8.12 | MIT/Apache-2.0 | crates.io |
-| generic-array | 0.14.7 | MIT | crates.io |
 | getrandom | 0.2.17 | MIT OR Apache-2.0 | crates.io |
 | getrandom | 0.3.4 | MIT OR Apache-2.0 | crates.io |
 | getrandom | 0.4.3 | MIT OR Apache-2.0 | crates.io |
 | ghash | 0.6.0 | Apache-2.0 OR MIT | crates.io |
-| gotatun | 0.9.1 | MPL-2.0 | vendored |
+| gotatun | 0.11.0 | MPL-2.0 | vendored |
+| gotatun-crypto | 0.1.0 | MPL-2.0 | crates.io |
+| gotatun-noise | 0.1.0 | MPL-2.0 | vendored |
+| gotatun-packet | 0.1.0 | MPL-2.0 | vendored |
 | h2 | 0.4.20 | MIT | vendored |
 | h3 | 0.0.8 | MIT | vendored |
 | h3-quinn | 0.0.10 | MIT | vendored |
 | hash32 | 0.3.1 | MIT OR Apache-2.0 | crates.io |
 | hashbrown | 0.17.1 | MIT OR Apache-2.0 | crates.io |
 | heapless | 0.9.3 | MIT OR Apache-2.0 | crates.io |
-| hex | 0.4.3 | MIT OR Apache-2.0 | crates.io |
 | hkdf | 0.13.0 | MIT OR Apache-2.0 | crates.io |
-| hmac | 0.12.1 | MIT OR Apache-2.0 | crates.io |
 | hmac | 0.13.0 | MIT OR Apache-2.0 | crates.io |
 | http | 1.5.0 | MIT OR Apache-2.0 | crates.io |
 | hybrid-array | 0.4.15 | MIT OR Apache-2.0 | crates.io |
@@ -170,7 +165,6 @@ Full licence texts: crates.io packages ship them in their source archives; vendo
 | idna_adapter | 1.2.2 | Apache-2.0 OR MIT | crates.io |
 | indenter | 0.3.4 | MIT OR Apache-2.0 | crates.io |
 | indexmap | 2.14.2 | Apache-2.0 OR MIT | crates.io |
-| inout | 0.1.4 | MIT OR Apache-2.0 | crates.io |
 | inout | 0.2.6 | MIT OR Apache-2.0 | crates.io |
 | ip_network | 0.4.1 | BSD-2-Clause | crates.io |
 | ip_network_table | 0.2.0 | BSD-2-Clause | crates.io |
@@ -199,7 +193,7 @@ Full licence texts: crates.io packages ship them in their source archives; vendo
 | mio | 1.2.5 | MIT | crates.io |
 | ml-dsa | 0.1.2 | Apache-2.0 OR MIT | crates.io |
 | module-lattice | 0.2.4 | Apache-2.0 OR MIT | crates.io |
-| nix | 0.31.3 | MIT | crates.io |
+| nix | 0.31.4 | MIT | crates.io |
 | nom | 7.1.3 | MIT | crates.io |
 | nu-ansi-term | 0.50.3 | MIT | crates.io |
 | num-bigint | 0.4.8 | MIT OR Apache-2.0 | crates.io |
@@ -209,23 +203,22 @@ Full licence texts: crates.io packages ship them in their source archives; vendo
 | num-traits | 0.2.19 | MIT OR Apache-2.0 | crates.io |
 | oid-registry | 0.8.1 | MIT OR Apache-2.0 | crates.io |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 | crates.io |
-| opaque-debug | 0.3.1 | MIT OR Apache-2.0 | crates.io |
 | parking_lot | 0.12.5 | MIT OR Apache-2.0 | crates.io |
 | parking_lot_core | 0.9.12 | MIT OR Apache-2.0 | crates.io |
-| pin-project-lite | 0.2.17 | Apache-2.0 OR MIT | crates.io |
+| pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | crates.io |
 | pkcs8 | 0.11.0 | Apache-2.0 OR MIT | crates.io |
 | pkg-config | 0.3.34 | MIT OR Apache-2.0 | crates.io |
-| poly1305 | 0.8.0 | Apache-2.0 OR MIT | crates.io |
 | poly1305 | 0.9.1 | Apache-2.0 OR MIT | crates.io |
 | polyval | 0.7.3 | Apache-2.0 OR MIT | crates.io |
+| portable-atomic | 1.15.0 | Apache-2.0 OR MIT | crates.io |
 | potential_utf | 0.1.6 | Unicode-3.0 | crates.io |
 | powerfmt | 0.2.1 | MIT OR Apache-2.0 | crates.io |
 | ppv-lite86 | 0.2.21 | MIT OR Apache-2.0 | crates.io |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 | crates.io |
 | prost | 0.14.6 | Apache-2.0 | crates.io |
 | prost-derive | 0.14.6 | Apache-2.0 | crates.io |
-| quinn | 0.11.9 | MIT OR Apache-2.0 | vendored |
-| quinn-proto | 0.11.16 | MIT OR Apache-2.0 | vendored |
+| quinn | 0.11.12 | MIT OR Apache-2.0 | vendored |
+| quinn-proto | 0.11.19 | MIT OR Apache-2.0 | vendored |
 | quinn-udp | 0.5.16 | MIT OR Apache-2.0 | crates.io |
 | quote | 1.0.47 | MIT OR Apache-2.0 | crates.io |
 | r-efi | 5.3.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | crates.io |
@@ -252,13 +245,16 @@ Full licence texts: crates.io packages ship them in their source archives; vendo
 | rustls-pki-types | 1.16.0 | MIT OR Apache-2.0 | crates.io |
 | rustls-webpki | 0.103.17 | ISC | crates.io |
 | rustversion | 1.0.23 | MIT OR Apache-2.0 | crates.io |
+| ruzstd | 0.9.1 | MIT | crates.io |
+| ryu | 1.0.23 | Apache-2.0 OR BSL-1.0 | crates.io |
 | scoped-tls | 1.0.1 | MIT/Apache-2.0 | crates.io |
 | scopeguard | 1.2.0 | MIT OR Apache-2.0 | crates.io |
 | semver | 1.0.28 | MIT OR Apache-2.0 | crates.io |
-| serde | 1.0.229 | MIT OR Apache-2.0 | crates.io |
-| serde_core | 1.0.229 | MIT OR Apache-2.0 | crates.io |
-| serde_derive | 1.0.229 | MIT OR Apache-2.0 | crates.io |
-| serde_json | 1.0.154 | MIT OR Apache-2.0 | crates.io |
+| serde | 1.0.230 | MIT OR Apache-2.0 | crates.io |
+| serde_core | 1.0.230 | MIT OR Apache-2.0 | crates.io |
+| serde_derive | 1.0.230 | MIT OR Apache-2.0 | crates.io |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 | crates.io |
+| serde_yaml_ng | 0.10.0 | MIT | crates.io |
 | sha1 | 0.11.0 | MIT OR Apache-2.0 | crates.io |
 | sha2 | 0.11.1 | MIT OR Apache-2.0 | crates.io |
 | shake | 0.1.0 | MIT OR Apache-2.0 | crates.io |
@@ -302,14 +298,14 @@ Full licence texts: crates.io packages ship them in their source archives; vendo
 | typed-builder-macro | 0.21.2 | MIT OR Apache-2.0 | crates.io |
 | typenum | 1.20.1 | MIT OR Apache-2.0 | crates.io |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | crates.io |
-| universal-hash | 0.5.1 | MIT OR Apache-2.0 | crates.io |
 | universal-hash | 0.6.1 | MIT OR Apache-2.0 | crates.io |
+| unsafe-libyaml | 0.2.11 | MIT | crates.io |
+| untrusted | 0.7.1 | ISC | crates.io |
 | untrusted | 0.9.0 | ISC | crates.io |
 | utf8_iter | 1.1.0 | Apache-2.0 OR MIT | crates.io |
 | utf_types | 1.0.0 | Apache-2.0 OR MIT | crates.io |
 | uuid | 1.29.2 | Apache-2.0 OR MIT | crates.io |
 | valuable | 0.1.1 | MIT | crates.io |
-| version_check | 0.9.5 | MIT/Apache-2.0 | crates.io |
 | wasi | 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | crates.io |
 | wasip2 | 1.0.4+wasi-0.2.12 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | crates.io |
 | wasm-bindgen | 0.2.130 | MIT OR Apache-2.0 | crates.io |
@@ -339,6 +335,7 @@ Full licence texts: crates.io packages ship them in their source archives; vendo
 | wit-bindgen | 0.57.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | crates.io |
 | writeable | 0.6.4 | Unicode-3.0 | crates.io |
 | x25519-dalek | 2.0.1 | BSD-3-Clause | crates.io |
+| x25519-dalek | 3.0.0 | BSD-3-Clause | crates.io |
 | x509-parser | 0.18.1 | MIT OR Apache-2.0 | crates.io |
 | yasna | 0.6.0 | MIT OR Apache-2.0 | crates.io |
 | yoke | 0.8.4 | Unicode-3.0 | crates.io |
@@ -347,7 +344,7 @@ Full licence texts: crates.io packages ship them in their source archives; vendo
 | zerocopy-derive | 0.8.63 | BSD-2-Clause OR Apache-2.0 OR MIT | crates.io |
 | zerofrom | 0.1.8 | Unicode-3.0 | crates.io |
 | zerofrom-derive | 0.1.8 | Unicode-3.0 | crates.io |
-| zeroize | 1.9.1 | Apache-2.0 OR MIT | crates.io |
+| zeroize | 1.9.2 | Apache-2.0 OR MIT | crates.io |
 | zeroize_derive | 1.5.0 | Apache-2.0 OR MIT | crates.io |
 | zerotrie | 0.2.5 | Unicode-3.0 | crates.io |
 | zerovec | 0.11.9 | Unicode-3.0 | crates.io |

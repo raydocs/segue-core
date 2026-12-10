@@ -18,14 +18,13 @@ use std::{
 use duplicate::duplicate;
 use either::for_both;
 use futures::{Stream, StreamExt};
+use gotatun_crypto::x25519::{PublicKey, StaticSecret};
 use ipnetwork::Ipv4Network;
-use rand::random;
 use tokio::sync::{
     Mutex, broadcast,
     mpsc::{self, Receiver, Sender},
 };
 use tokio_stream::wrappers::BroadcastStream;
-use x25519_dalek::{PublicKey, StaticSecret};
 use zerocopy::IntoBytes;
 
 use crate::{
@@ -39,8 +38,8 @@ use crate::{
     udp::channel::{UdpChannelFactory, UdpChannelV4, UdpChannelV6},
 };
 
-use rand::SeedableRng;
-use rand::rngs::StdRng;
+use rand10::rngs::StdRng;
+use rand10::{SeedableRng, random};
 
 pub const ALICE_INDEX_SEED: u64 = 1;
 pub const BOB_INDEX_SEED: u64 = 2;

@@ -1,6 +1,7 @@
 //! Controlled authenticated peers: expose inner packets so tests can forge a
 //! valid UDP reply under the wrong peer's key, without replacing client code.
 use bytes::BytesMut;
+use gotatun::x25519::{PublicKey, StaticSecret};
 use gotatun::{
     device::{DeviceBuilder, DeviceLimits, Peer},
     packet::{Ip, Packet, PacketBufPool},
@@ -16,7 +17,6 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
 };
-use x25519_dalek::{PublicKey, StaticSecret};
 
 #[cfg(unix)]
 #[path = "native.rs"]
@@ -59,7 +59,7 @@ impl RawPeer {
                 "10.44.0.2/32".parse().unwrap(),
                 "fd44::2/128".parse().unwrap(),
             ]);
-        peer.preshared_key = Some(gotatun::PresharedKey::new(&psk));
+        peer.preshared_key = Some(gotatun::noise::PresharedKey::copy_from(&psk));
         let (tx, received) = mpsc::channel(8);
         let (inject, rx) = mpsc::channel(8);
         let mut device = DeviceBuilder::new()
