@@ -2583,9 +2583,10 @@ mod sys {
         buf[..bytes.len()].copy_from_slice(bytes);
         write_in6(&mut buf[16..44], &addr.addr.octets());
         write_in6(&mut buf[44..72], &addr.peer.octets());
-        let mut mask = [0u8; 16];
-        mask.copy_from_slice(&super::mask_octets(addr.prefix, 16));
-        write_in6(&mut buf[72..100], &mask);
+        // A utun is point-to-point, and XNU refuses (EINVAL) an IPv6
+        // address with a destination unless its prefix is 128, so the
+        // configured prefix never reaches the ioctl.
+        write_in6(&mut buf[72..100], &[0xff; 16]);
         let flags = IN6_IFF_NODAD | IN6_IFF_SECURED;
         buf[100..104].copy_from_slice(&flags.to_ne_bytes());
         buf[120..124].copy_from_slice(&u32::MAX.to_ne_bytes());
@@ -2807,6 +2808,18 @@ mod sys {
     #[cfg(test)]
     mod tests {
         use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+
+        #[test]
+        fn v6_alias_uses_a_point_to_point_prefix() {
+            let t = super::super::TunAddress::default();
+            let v6 = t.v6.unwrap();
+            assert_eq!(v6.prefix, 64);
+            let req = super::v6_alias("utun9", &v6).unwrap();
+            // ifra_prefixmask is the sockaddr_in6 at 72; its address at +8.
+            assert_eq!(&req[80..96], &[0xff; 16]);
+            assert_eq!(&req[24..40], &v6.addr.octets());
+            assert_eq!(&req[52..68], &v6.peer.octets());
+        }
 
         use super::super::TunSession;
         use super::LiveTun;
