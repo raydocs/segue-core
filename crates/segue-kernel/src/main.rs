@@ -183,6 +183,8 @@ async fn run_session(config: &KernelConfig, log: &Arc<Log>) -> Result<Code, RunF
         .local_addr()
         .map_err(|e| RunFailure::runtime(format!("listen: {e}")))?;
     log.line(format!("listening on {listen_at}"));
+    // `POST /v1/wake`: the helper saw the system wake.
+    let mut wake = Arc::new(tokio::sync::Notify::new());
     if let Some(c) = &config.control {
         let l = tokio::net::TcpListener::bind(c.listen)
             .await
@@ -205,6 +207,7 @@ async fn run_session(config: &KernelConfig, log: &Arc<Log>) -> Result<Code, RunF
             );
             ctl.set_tun_luid(tun.luid());
         }
+        wake = ctl.wake_signal();
         tokio::spawn(control::serve(l, ctl));
     }
     let mut fake_ip = None;
@@ -303,6 +306,7 @@ async fn run_session(config: &KernelConfig, log: &Arc<Log>) -> Result<Code, RunF
             tun.clone(),
             dialer,
             smart,
+            wake,
             log.clone(),
         ))
     });
@@ -500,7 +504,11 @@ async fn wait_sigterm() -> &'static str {
 }
 
 const ROUTE_SETTLE: Duration = Duration::from_millis(40);
-const WAKE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+/// Route and clock check while idle. The helper's `POST /v1/wake` makes a
+/// wake immediate; this only catches one nobody signalled.
+const WAKE_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+/// Check pace while offline or while recovery probes are left.
+const RECOVERY_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const RECOVERY_PROBES: u8 = 6;
 
 struct AbortTask(Option<tokio::task::JoinHandle<()>>);
@@ -530,11 +538,9 @@ async fn follow_routes(
     tun: Arc<Mutex<TunSession>>,
     dialer: Arc<KernelDialer>,
     smart: Option<Arc<SmartDns>>,
+    wake: Arc<tokio::sync::Notify>,
     log: Arc<Log>,
 ) {
-    let mut tick = tokio::time::interval(WAKE_CHECK_INTERVAL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    tick.tick().await;
     let mut last_mono = Instant::now();
     let mut last_wall = SystemTime::now();
     let mut wake_pending = false;
@@ -544,7 +550,17 @@ async fn follow_routes(
     let mut watch_broken = false;
 
     loop {
+        let check = if offline || probe_budget > 0 {
+            RECOVERY_CHECK_INTERVAL
+        } else {
+            WAKE_CHECK_INTERVAL
+        };
         let from_watch = tokio::select! {
+            () = wake.notified() => {
+                wake_pending = true;
+                log.line("system wake signalled; refreshing routes and carriers");
+                false
+            }
             res = watch.changed(), if !watch_broken => {
                 match res {
                     Ok(()) => true,
@@ -555,7 +571,7 @@ async fn follow_routes(
                     }
                 }
             }
-            _ = tick.tick() => false,
+            () = tokio::time::sleep(check) => false,
         };
 
         if from_watch {
@@ -570,7 +586,7 @@ async fn follow_routes(
         last_mono = now_mono;
         last_wall = now_wall;
 
-        if woke_from_sleep(WAKE_CHECK_INTERVAL, mono_elapsed, wall_elapsed) {
+        if !wake_pending && woke_from_sleep(check, mono_elapsed, wall_elapsed) {
             wake_pending = true;
             log.line("system wake detected; refreshing routes and carriers");
         }

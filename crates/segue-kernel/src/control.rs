@@ -19,6 +19,12 @@
 //! | `POST /v1/connect` | | status |
 //! | `POST /v1/disconnect` | | status |
 //! | `POST /v1/exit` | `{"exit": "auto" \| "la" \| "ny" ...}` | status |
+//! | `POST /v1/wake` | | status |
+//!
+//! `POST /v1/wake` is the app's helper saying the system just woke from
+//! sleep: the kernel re-reads routes and replaces carriers now, as it does
+//! when it notices the wake itself. Without the call it still notices, from
+//! the clock jump, within its 10 s route check.
 //!
 //! `state` is what the UI shows: `connected`, `reconnecting` (connecting,
 //! re-attaching or no carrier available, i.e. the kill switch is holding
@@ -63,6 +69,7 @@ pub struct Control {
     policy: Arc<PolicyStore>,
     token: String,
     tun: Mutex<TunSnapshot>,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 /// What `GET /v1/status` reports about the utun.
@@ -103,7 +110,14 @@ impl Control {
             policy,
             token,
             tun: Mutex::new(TunSnapshot::absent()),
+            wake: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Notified once per `POST /v1/wake`; a wake that arrives while
+    /// nobody waits is kept for the next wait.
+    pub fn wake_signal(&self) -> Arc<tokio::sync::Notify> {
+        self.wake.clone()
     }
 
     /// Publish the utun the process is holding. `routes` is
@@ -189,6 +203,10 @@ impl Control {
                 self.dialer.disconnect();
                 (200, self.status())
             }
+            ("POST", "/v1/wake") => {
+                self.wake.notify_one();
+                (200, self.status())
+            }
             ("POST", "/v1/exit") => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -207,7 +225,7 @@ impl Control {
                 }
                 (200, self.status())
             }
-            (_, "/v1/status" | "/v1/connect" | "/v1/disconnect" | "/v1/exit") => {
+            (_, "/v1/status" | "/v1/connect" | "/v1/disconnect" | "/v1/exit" | "/v1/wake") => {
                 (405, json!({"error": "method not allowed"}))
             }
             _ => (404, json!({"error": "not found"})),
@@ -642,6 +660,12 @@ mod tests {
         assert!(body.contains(&format!("\"tun_luid\":{luid}")), "{body}");
         ctl.set_tun_luid(None);
         assert!(ctl.status().get("tun_luid").is_none());
+        // A wake is kept for the route follower even when it is busy.
+        let (code, _) = ctl.handle("POST", "/v1/wake", b"").await;
+        assert_eq!(code, 200);
+        tokio::time::timeout(Duration::ZERO, ctl.wake_signal().notified())
+            .await
+            .expect("the wake was kept");
     }
 
     #[test]
