@@ -169,13 +169,19 @@ require_android_linkers() {
   fi
 }
 
-build_target() {
-  local target="$1"
+# One cargo invocation for every target: the release profile builds each
+# workspace crate as a single codegen unit, so the four ABIs only use the
+# runner's cores when cargo schedules them side by side.
+build_targets() {
+  local target_args=() target
+  for target in "$@"; do
+    target_args+=(--target "$target")
+  done
   cargo build \
     --locked \
     --manifest-path "$WORKSPACE_ROOT/Cargo.toml" \
     --package segue-ffi \
-    --target "$target" \
+    "${target_args[@]}" \
     $(cargo_profile_args)
 }
 
@@ -240,9 +246,13 @@ main() {
   rm -rf "$OUT_DIR/jniLibs"
 
   local entry target abi
+  local rust_targets=()
+  for entry in "${TARGETS[@]}"; do
+    rust_targets+=("${entry%%:*}")
+  done
+  build_targets "${rust_targets[@]}"
   for entry in "${TARGETS[@]}"; do
     IFS=":" read -r target abi <<<"$entry"
-    build_target "$target"
     copy_target_lib "$target" "$abi"
     verify_elf_alignment "$OUT_DIR/jniLibs/$abi/$LIB_NAME"
   done

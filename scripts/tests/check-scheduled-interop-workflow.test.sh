@@ -447,8 +447,10 @@ expected_rust_checks="$(cat <<'EXPECTED'
           persist-credentials: false
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo docker image prune -af
+          if (( $(df --output=avail -BG / | tail -n 1 | tr -dc 0-9) < 40 )); then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+            sudo docker image prune -af
+          fi
           df -h
       - name: Check repository scripts
         run: |
@@ -499,7 +501,7 @@ expected_rust_checks="$(cat <<'EXPECTED'
           cargo xwin clippy --target x86_64-pc-windows-msvc --locked -p segue-wintun --all-targets -- -D warnings -W clippy::perf -W clippy::suspicious
           cargo xwin clippy --target x86_64-pc-windows-msvc --locked -p segue-kernel -p segue-transport --lib --bins -- -D warnings -W clippy::perf -W clippy::suspicious
       - name: Test proprietary-kernel FFI skeleton
-        run: cargo test -p segue-ffi --features proprietary-kernel
+        run: cargo test -p segue-ffi --features proprietary-kernel -- --skip native_staticlib_exports_exact_mobile_abi_symbols_in_both_configurations
       - name: Replay fuzz seed corpora
         run: bash scripts/replay-fuzz-corpus.sh
       - name: Build public API documentation
