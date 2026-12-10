@@ -161,11 +161,7 @@ impl SendHalf {
         if self.grant.bytes() < want {
             self.grant.grow_towards(want);
         } else {
-            let keep = want.max(SEND_FLOOR.min(self.replay_cap));
-            if self.grant.bytes() > keep {
-                self.grant.try_resize(keep);
-                fit(&mut self.buf, self.grant.bytes());
-            }
+            self.trim(want.max(SEND_FLOOR.min(self.replay_cap)));
         }
         let cap = self
             .grant
@@ -184,6 +180,13 @@ impl SendHalf {
         let n = data
             .len()
             .min(self.write_capacity_for(data.len().max(self.promised)));
+        if self.buf.len() + n > self.buf.capacity() {
+            // Grow geometrically, as far as the pool covers: growing to
+            // exactly the bytes written reallocated, and copied, the whole
+            // replay buffer on every write.
+            self.grant
+                .grow_towards((self.buf.capacity() * 2).min(self.replay_cap));
+        }
         reserve_within(&mut self.buf, n, self.grant.bytes());
         self.buf.extend(&data[..n]);
         self.promised = self.promised.saturating_sub(n);
@@ -241,10 +244,20 @@ impl SendHalf {
         self.buf.drain(..drop.min(self.buf.len()));
         self.acked = recv;
         self.cursor = self.cursor.max(recv);
-        let keep = (self.buf.len() + self.promised).max(SEND_FLOOR.min(self.replay_cap));
-        self.grant.try_resize(keep);
-        fit(&mut self.buf, self.grant.bytes());
+        self.trim((self.buf.len() + self.promised).max(SEND_FLOOR.min(self.replay_cap)));
         Ok(true)
+    }
+
+    /// Resize the grant to `keep` and release the capacity it no longer
+    /// covers, but shrink only once the buffer is empty or holds less than
+    /// half the grant: shrinking on every ACK made the next write grow, and
+    /// copy, the buffer again.
+    fn trim(&mut self, keep: usize) {
+        let held = self.grant.bytes();
+        if held < keep || self.buf.is_empty() || held > 2 * keep {
+            self.grant.try_resize(keep);
+            fit(&mut self.buf, self.grant.bytes());
+        }
     }
 
     /// New carrier: replay from `max(peer.recv_offset, own.acked_offset)`
@@ -1328,6 +1341,30 @@ mod tests {
         {
             s.on_ack(recv_offset, max_offset).unwrap();
         }
+    }
+
+    #[test]
+    fn steady_upload_does_not_reallocate_the_replay_buffer_per_write() {
+        // A replay buffer that grew by exactly each write and shrank on each
+        // ACK was reallocated, and copied whole, on every write. ACKs here
+        // trail by 256-512 KiB, varying like a real carrier's.
+        let (mut s, _r, _now) = halves(8 << 20);
+        let chunk = [5u8; 16 * 1024];
+        let (mut reallocs, mut held) = (0, s.held_bytes());
+        for i in 0..512u64 {
+            assert_eq!(s.write(&chunk), chunk.len());
+            while s.poll_frame().is_some() {}
+            let sent = s.sent_hw();
+            let lag = (256 + i % 5 * 64) * 1024;
+            s.on_ack(sent.saturating_sub(lag), sent + (1 << 20))
+                .unwrap();
+            assert!(s.held_bytes() <= s.grant_bytes(), "send over grant");
+            if s.held_bytes() != held {
+                reallocs += 1;
+                held = s.held_bytes();
+            }
+        }
+        assert!(reallocs <= 16, "{reallocs} reallocations");
     }
 
     #[test]
