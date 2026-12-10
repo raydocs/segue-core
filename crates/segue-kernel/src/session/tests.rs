@@ -2532,6 +2532,36 @@ async fn a_slow_first_carrier_loses_to_the_raced_second() {
     roundtrip(s).await;
 }
 
+/// With a carrier dialed ahead, the next session on the exit takes it: a
+/// dial that would hang for a second is never on that session's path.
+#[tokio::test(start_paused = true)]
+async fn a_new_session_takes_the_carrier_dialed_ahead() {
+    let Lab {
+        d, la_hang_next, ..
+    } = lab();
+    let d = d.with_warm_carrier(true);
+    d.set_exit("la").unwrap();
+    let first = d.dial(Some("overseas"), &site(), 443).await.unwrap();
+    for _ in 0..100 {
+        if d.warm[0].parked() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(d.warm[0].parked(), "no carrier was dialed ahead");
+    *la_hang_next.lock().unwrap() = Some(Duration::from_secs(1));
+    let start = tokio::time::Instant::now();
+    let second = d.dial(Some("overseas"), &site(), 443).await.unwrap();
+    assert!(
+        start.elapsed() < Duration::from_millis(100),
+        "opened in {:?}; the session dialed its own carrier",
+        start.elapsed()
+    );
+    assert_eq!(d.race_second_started.load(Ordering::Relaxed), 0);
+    roundtrip(first).await;
+    roundtrip(second).await;
+}
+
 /// Both attempts of one race fail: the exit is marked failed once, not
 /// once per attempt.
 #[tokio::test(start_paused = true)]

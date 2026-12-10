@@ -36,6 +36,10 @@ def h(c):
         try: up = socket.create_connection((host, port), timeout=5)
         except OSError: c.sendall(b"\x05\x05\x00\x01" + b"\0" * 6); return
         up.settimeout(None)
+        # Real proxies forward small writes at once; without this, Nagle holds
+        # an SSE event behind the response headers for a delayed ACK (~40 ms).
+        up.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         c.sendall(b"\x05\x00\x00\x01" + b"\0" * 6)
         threading.Thread(target=pump, args=(up, c), daemon=True).start(); pump(c, up)
     except Exception: pass
