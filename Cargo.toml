@@ -103,6 +103,17 @@ lto = "thin"
 panic = "unwind"
 strip = "symbols"
 
+# The app kernel (`cargo build --profile release-kernel -p segue-kernel`).
+# Fat LTO cuts the macOS arm64 binary from 20.1 to 18.0 MB and idle RSS by
+# 1.2 MB, with utun throughput and CPU per Mbit/s unchanged. Size
+# optimization (opt-level "s"/"z") shrinks it further but costs 7-11% utun
+# throughput even with the packet-path crates kept at 3, because fat LTO
+# optimizes the whole program at the root crate's level. The relay and
+# other binaries keep `release`.
+[profile.release-kernel]
+inherits = "release"
+lto = "fat"
+
 [profile.dev]
 panic = "unwind"
 
