@@ -1419,6 +1419,18 @@ impl DgramDriver {
             }
         }
     }
+
+    fn reset(&mut self) {
+        let min_backoff = std::time::Duration::from_millis(250);
+        self.dialing = [false; 2];
+        self.dials = [None, None];
+        self.flows = [None, None];
+        self.readers = [None, None];
+        self.retry_at = [None, None];
+        self.retry_backoff = [min_backoff; 2];
+        while self.dial_rx.try_recv().is_ok() {}
+        while self.rx_rx.try_recv().is_ok() {}
+    }
 }
 
 /// [`run_client_ctl`] with an optional redundant-carrier request.
@@ -1881,9 +1893,12 @@ where
                 }
             }
             c = conn_rx.recv() => {
-                connecting = false;
-                dial = None;
                 if let Some((cid, res)) = c {
+                    if cid != next_cid {
+                        continue;
+                    }
+                    connecting = false;
+                    dial = None;
                     match res {
                         Ok(stream) => {
                             connect_backoff = None;
@@ -1927,12 +1942,19 @@ where
                 match r {
                     Ok(()) => {
                         s.reattach(now());
+                        dial = None;
+                        connecting = false;
+                        connect_backoff = None;
+                        while conn_rx.try_recv().is_ok() {}
                         if let Some(sp) = spare.as_mut() {
                             sp.dial = None;
                             sp.connecting = false;
                             if let Some(keep) = sp.keep.as_mut() {
                                 keep.rearm_now();
                             }
+                        }
+                        if let Some(drv) = dgram_drv.as_mut() {
+                            drv.reset();
                         }
                     }
                     Err(_) => reattach = None,
@@ -2400,9 +2422,12 @@ where
                 }
             }
             c = conn_rx.recv() => {
-                connecting = false;
-                dial = None;
                 if let Some((cid, res)) = c {
+                    if cid != next_cid {
+                        continue;
+                    }
+                    connecting = false;
+                    dial = None;
                     match res {
                         Ok(stream) => {
                             connect_backoff = None;
@@ -2444,7 +2469,13 @@ where
             }
             r = async { reattach.as_mut().expect("guarded").changed().await }, if reattach.is_some() => {
                 match r {
-                    Ok(()) => s.reattach(now()),
+                    Ok(()) => {
+                        s.reattach(now());
+                        dial = None;
+                        connecting = false;
+                        connect_backoff = None;
+                        while conn_rx.try_recv().is_ok() {}
+                    }
                     Err(_) => reattach = None,
                 }
             }

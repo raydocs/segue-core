@@ -3256,3 +3256,47 @@ async fn dial_with_first_data_caps_at_max_and_preserves_order() {
         .unwrap();
     assert_eq!(echoed, payload);
 }
+
+#[tokio::test]
+async fn network_change_clears_old_path_unproven_latch_and_keeps_ai_pin() {
+    let mut l = lab();
+    l.d.set_egress_group("la", "west").unwrap();
+    l.d.set_egress_group("ny", "east").unwrap();
+    l.d.probe().await.unwrap();
+    // Pin AI to `la`, then simulate `la` failing at the session layer while the
+    // old Wi-Fi dropped and all sessions ended (`h.unproven = true`, 0 sessions).
+    roundtrip(l.d.dial(Some("ai"), &site(), 443).await.unwrap()).await;
+    while l.d.has_live_sessions() {
+        tokio::task::yield_now().await;
+    }
+    {
+        let mut st = l.d.state.lock().unwrap();
+        let now = Instant::now() + PROOF_FRESH;
+        session_health(&mut st.health[0], 99, SessionHealth::Failed, now);
+        session_health(&mut st.health[0], 99, SessionHealth::GaveUp, now);
+        assert_eq!(st.ai_pin, Some(0));
+        assert!(st.health[0].unproven);
+        assert_eq!(st.health[0].ks.posture(), Posture::Reconnecting);
+    }
+    l.d.set_exit("la").unwrap();
+    // Without an OS network change, a bare carrier probe does not clear
+    // `unproven` (r9 F5).
+    l.d.probe().await.unwrap();
+    assert_eq!(l.d.posture(), Posture::Reconnecting);
+
+    // An OS route change moves onto a new network: old-network failure state is
+    // cleared while AI egress pinning and user disconnect remain respected.
+    l.d.on_network_change();
+    assert!(l.d.needs_recovery_probe());
+    assert_eq!(l.d.state.lock().unwrap().ai_pin, Some(0));
+    l.d.probe().await.unwrap();
+    assert_eq!(l.d.posture(), Posture::Connected);
+    assert!(!l.d.needs_recovery_probe());
+    roundtrip(l.d.dial(Some("ai"), &site(), 443).await.unwrap()).await;
+
+    // A user-disconnected dialer stays disconnected across OS route changes.
+    l.d.disconnect();
+    l.d.on_network_change();
+    assert_eq!(l.d.posture(), Posture::Disconnected);
+    assert!(!l.d.needs_recovery_probe());
+}

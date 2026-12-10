@@ -260,11 +260,27 @@ pub fn bind_socket_to_interface(
     socket: std::os::windows::io::RawSocket,
     index: u32,
 ) -> io::Result<()> {
-    if index == 0 {
+    bind_socket_to_interfaces(socket, index, index)
+}
+
+/// Like [`bind_socket_to_interface`], choosing `v6_index` for an `AF_INET6`
+/// socket and `v4_index` otherwise. An index of 0 for that family leaves the
+/// socket alone.
+#[cfg(windows)]
+pub fn bind_socket_to_interfaces(
+    socket: std::os::windows::io::RawSocket,
+    v4_index: u32,
+    v6_index: u32,
+) -> io::Result<()> {
+    if v4_index == 0 && v6_index == 0 {
         return Ok(());
     }
     let raw = socket as windows_sys::Win32::Networking::WinSock::SOCKET;
     let ipv6 = win::socket_is_ipv6(raw)?;
+    let index = if ipv6 { v6_index } else { v4_index };
+    if index == 0 {
+        return Ok(());
+    }
     win::set_unicast_if(raw, index, ipv6).map_err(|error| {
         let what = if ipv6 {
             "IPV6_UNICAST_IF"

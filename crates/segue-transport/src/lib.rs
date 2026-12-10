@@ -83,7 +83,7 @@ pub use route_probe::{RouteFamilies, RouteProbe, SystemRouteProbe};
 pub(crate) use shadowtls::connect_shadow_tls_stream;
 pub use shadowtls::ShadowTlsConfig;
 #[cfg(windows)]
-pub use socket_options::bind_socket_to_interface;
+pub use socket_options::{bind_socket_to_interface, bind_socket_to_interfaces};
 pub use socket_options::{
     unicast_if_value, CustomSocketOption, SocketOptions, SocketOptionsProtector,
     SocketOptionsReport, DEFAULT_TCP_KEEPALIVE_SECS,

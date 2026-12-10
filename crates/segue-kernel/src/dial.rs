@@ -73,6 +73,10 @@ pub trait Dialer: Send + Sync {
         let _ = (tag, addr, port);
         Err(DialError("udp not supported by this dialer".into()))
     }
+
+    /// Notify live carrier transports (QUIC, Hysteria, WireGuard, mKCP) that
+    /// the OS network path changed so they move to fresh protected sockets.
+    fn on_network_change(&self) {}
 }
 
 /// One UDP flow opened by `Dialer::dial_udp`. `send` and `recv` may run
@@ -222,6 +226,14 @@ impl Dialer for EngineDialer {
         .await
         .map_err(|e| DialError(format!("{tag}: udp: {e}")))?;
         Ok(Box::new(EngineUdp(session)))
+    }
+
+    fn on_network_change(&self) {
+        self.transport.network_changes().notify();
+        for router in self.routers.values() {
+            router.factory().rebind_hysteria();
+            router.factory().rebind_wireguard();
+        }
     }
 }
 

@@ -3102,3 +3102,114 @@ async fn reattach_aborts_in_flight_standby_dial_and_rearms() {
     client.abort();
     relay.abort();
 }
+
+#[tokio::test]
+async fn reattach_aborts_in_flight_primary_dial_and_clears_backoff() {
+    use segue_session::driver::run_client_ctl;
+    let pool = Pool::new(2 << 20);
+    let relay_pool = Pool::new(2 << 20);
+    let s = ClientSession::new(Config::default(), &pool, params(), Instant::now()).unwrap();
+    let table = RelayTable::new(Config::default(), relay_pool, Box::new(AllowAll), INSTANCE);
+    let (accept_tx, accept_rx) = mpsc::channel::<BoxCarrier>(8);
+    let relay = tokio::spawn(run_relay(
+        table,
+        accept_rx,
+        Arc::new(|_t, _k| {
+            Box::pin(async {
+                let (mut s, r) = tokio::io::duplex(64 << 10);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                Ok(Box::new(r) as BoxCarrier)
+            })
+        }),
+        None,
+    ));
+    struct AbortGuard(Arc<AtomicBool>);
+    impl Drop for AbortGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let attempt = Arc::new(AtomicUsize::new(0));
+    let aborted = Arc::new(AtomicBool::new(false));
+    let hung_started = Arc::new(AtomicBool::new(false));
+    let conn: Connector = Arc::new({
+        let (accept_tx, attempt, aborted, hung_started) = (
+            accept_tx,
+            attempt.clone(),
+            aborted.clone(),
+            hung_started.clone(),
+        );
+        move || {
+            let k = attempt.fetch_add(1, Ordering::SeqCst);
+            let tx = accept_tx.clone();
+            let aborted = aborted.clone();
+            let hung_started = hung_started.clone();
+            Box::pin(async move {
+                match k {
+                    // Attempt 0: initial carrier establishes the session, then
+                    // drops to simulate the old interface dying.
+                    0 => {
+                        let (a, b) = tokio::io::duplex(64 << 10);
+                        tx.send(Box::new(b) as BoxCarrier).await.unwrap();
+                        Ok(Box::new(a) as BoxCarrier)
+                    }
+                    // Attempt 1: redial on the old dead interface hangs forever.
+                    1 => {
+                        let _guard = AbortGuard(aborted);
+                        hung_started.store(true, Ordering::SeqCst);
+                        std::future::pending::<()>().await;
+                        unreachable!()
+                    }
+                    // Attempt 2+: new interface is up.
+                    _ => {
+                        let (a, b) = tokio::io::duplex(64 << 10);
+                        tx.send(Box::new(b) as BoxCarrier).await.unwrap();
+                        Ok(Box::new(a) as BoxCarrier)
+                    }
+                }
+            })
+        }
+    });
+    let (reattach_tx, reattach_rx) = tokio::sync::watch::channel(0u64);
+    let (opened_tx, opened_rx) = tokio::sync::oneshot::channel();
+    let (mut app, far) = tokio::io::duplex(64 << 10);
+    let ctl = ClientCtl {
+        reattach: Some(reattach_rx),
+        opened: Some(opened_tx),
+        ..Default::default()
+    };
+    let client = tokio::spawn(run_client_ctl(s, far, conn, ctl));
+    tokio::time::timeout(Duration::from_secs(5), opened_rx)
+        .await
+        .expect("initial session never opened")
+        .unwrap();
+    // Move off carrier 0 into hanging attempt 1, then fire a second reattach
+    // representing the new OS route arriving while attempt 1 is stuck.
+    reattach_tx.send(1).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !hung_started.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("hanging primary dial never started");
+    reattach_tx.send(2).unwrap();
+    app.write_all(b"after-roam").await.unwrap();
+    let mut got = [0u8; 10];
+    tokio::time::timeout(Duration::from_secs(5), app.read_exact(&mut got))
+        .await
+        .expect("reattach did not abort hanging primary dial and resume")
+        .unwrap();
+    assert!(aborted.load(Ordering::SeqCst));
+    assert_eq!(&got, b"after-roam");
+    assert!(attempt.load(Ordering::SeqCst) >= 3);
+    client.abort();
+    relay.abort();
+}

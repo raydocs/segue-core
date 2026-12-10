@@ -13,25 +13,33 @@
 //! The exit host routes stay on the physical interface, harmless, until the
 //! next start adopts them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_void;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::pin::Pin;
 use std::sync::Arc;
-
-use segue_wintun::{Adapter, Session, Wintun, ADAPTER_GUID, ADAPTER_NAME, TUNNEL_TYPE};
+use std::task::{Context, Waker};
 use std::time::Duration;
 
+use segue_wintun::{Adapter, Session, Wintun, ADAPTER_GUID, ADAPTER_NAME, TUNNEL_TYPE};
+use tokio::sync::Notify;
+
 use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceLuidToIndex, CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
-    DeleteIpForwardEntry2, FreeMibTable, GetBestRoute2, GetIpInterfaceEntry,
-    GetUnicastIpAddressTable, InitializeIpForwardEntry, InitializeIpInterfaceEntry,
-    InitializeUnicastIpAddressEntry, SetInterfaceDnsSettings, SetIpInterfaceEntry,
+    CancelMibChangeNotify2, ConvertInterfaceLuidToIndex, CreateIpForwardEntry2,
+    CreateUnicastIpAddressEntry, DeleteIpForwardEntry2, FreeMibTable, GetBestRoute2, GetIfTable2,
+    GetIpForwardTable2, GetIpInterfaceEntry, GetIpInterfaceTable, GetUnicastIpAddressTable,
+    InitializeIpForwardEntry, InitializeIpInterfaceEntry, InitializeUnicastIpAddressEntry,
+    NotifyIpInterfaceChange, NotifyRouteChange2, SetInterfaceDnsSettings, SetIpInterfaceEntry,
     DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_REGISTER_ADAPTER_NAME,
-    DNS_SETTING_REGISTRATION_ENABLED, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW,
+    DNS_SETTING_REGISTRATION_ENABLED, IF_TYPE_SOFTWARE_LOOPBACK, MIB_IF_TABLE2, MIB_IPFORWARD_ROW2,
+    MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_IPINTERFACE_TABLE, MIB_NOTIFICATION_TYPE,
     MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
 };
-use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+use windows_sys::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_LUID_LH};
 use windows_sys::Win32::Networking::WinSock::{
     IpDadStatePreferred, RouterDiscoveryDisabled, ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC,
     IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0, MIB_IPPROTO_NETMGMT, SOCKADDR_IN, SOCKADDR_IN6,
@@ -40,8 +48,8 @@ use windows_sys::Win32::Networking::WinSock::{
 
 use super::{
     exclusion_routes, exit_targets, forward_row, retry_while, windows_adapter_addresses,
-    windows_split_defaults, ExitTargets, InterfaceBind, PhysicalPath, RouteSpec, TunAddress,
-    TunSession,
+    windows_split_defaults, ExitTargets, InterfaceBind, PhysicalPath, RefreshOutcome, RibEntry,
+    RoutePlan, RouteSpec, RouteTracker, TunAddress, TunSession,
 };
 
 /// `ERROR_NOT_FOUND`: the route is already gone (the adapter took it along).
@@ -64,10 +72,149 @@ fn on_adapter<T>(op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     retry_while(INTERFACE_WAIT_ATTEMPTS, INTERFACE_WAIT_STEP, not_found, op)
 }
 
+struct WatchCtx {
+    notify: Notify,
+    adapter_index: u32,
+}
+
+unsafe extern "system" fn on_route_change(
+    caller_context: *const c_void,
+    row: *const MIB_IPFORWARD_ROW2,
+    _notification_type: MIB_NOTIFICATION_TYPE,
+) {
+    if caller_context.is_null() {
+        return;
+    }
+    // SAFETY: `caller_context` comes from `Arc::into_raw` and outlives
+    // `CancelMibChangeNotify2` in `RouteWatcher::drop`.
+    let ctx = unsafe { &*(caller_context as *const WatchCtx) };
+    if !row.is_null() {
+        // SAFETY: IP Helper passes a valid row pointer when non-null.
+        let iface = unsafe { (*row).InterfaceIndex };
+        if iface != 0 && iface == ctx.adapter_index {
+            return;
+        }
+    }
+    ctx.notify.notify_one();
+}
+
+unsafe extern "system" fn on_interface_change(
+    caller_context: *const c_void,
+    row: *const MIB_IPINTERFACE_ROW,
+    _notification_type: MIB_NOTIFICATION_TYPE,
+) {
+    if caller_context.is_null() {
+        return;
+    }
+    // SAFETY: as in `on_route_change`.
+    let ctx = unsafe { &*(caller_context as *const WatchCtx) };
+    if !row.is_null() {
+        // SAFETY: IP Helper passes a valid row pointer when non-null.
+        let iface = unsafe { (*row).InterfaceIndex };
+        if iface != 0 && iface == ctx.adapter_index {
+            return;
+        }
+    }
+    ctx.notify.notify_one();
+}
+
+pub struct RouteWatcher {
+    route_handle: HANDLE,
+    iface_handle: HANDLE,
+    ctx: Arc<WatchCtx>,
+    raw_ctx: *const WatchCtx,
+}
+
+// SAFETY: IP Helper notification handles may be cancelled from any thread
+// outside the callback, and `WatchCtx` is `Send + Sync`.
+unsafe impl Send for RouteWatcher {}
+unsafe impl Sync for RouteWatcher {}
+
+impl RouteWatcher {
+    pub fn open(adapter_index: u32) -> io::Result<Self> {
+        let ctx = Arc::new(WatchCtx {
+            notify: Notify::new(),
+            adapter_index,
+        });
+        let raw_ctx = Arc::into_raw(ctx.clone());
+        let mut route_handle: HANDLE = std::ptr::null_mut();
+        // SAFETY: `raw_ctx` stays valid until `CancelMibChangeNotify2` returns.
+        let rc = unsafe {
+            NotifyRouteChange2(
+                AF_UNSPEC,
+                Some(on_route_change),
+                raw_ctx.cast(),
+                false,
+                &mut route_handle,
+            )
+        };
+        if let Err(e) = win32(rc, "NotifyRouteChange2") {
+            // SAFETY: registration failed, so no callback holds `raw_ctx`.
+            unsafe { drop(Arc::from_raw(raw_ctx)) };
+            return Err(e);
+        }
+        let mut iface_handle: HANDLE = std::ptr::null_mut();
+        // SAFETY: `raw_ctx` is shared by both subscriptions and reclaimed once
+        // both handles are cancelled.
+        let rc = unsafe {
+            NotifyIpInterfaceChange(
+                AF_UNSPEC,
+                Some(on_interface_change),
+                raw_ctx.cast(),
+                false,
+                &mut iface_handle,
+            )
+        };
+        if let Err(e) = win32(rc, "NotifyIpInterfaceChange") {
+            // SAFETY: cancel the route handle before freeing `raw_ctx`.
+            unsafe {
+                let _ = CancelMibChangeNotify2(route_handle);
+                drop(Arc::from_raw(raw_ctx));
+            }
+            return Err(e);
+        }
+        Ok(Self {
+            route_handle,
+            iface_handle,
+            ctx,
+            raw_ctx,
+        })
+    }
+
+    pub async fn changed(&mut self) -> io::Result<()> {
+        self.ctx.notify.notified().await;
+        Ok(())
+    }
+
+    pub fn drain(&mut self) {
+        let mut fut = std::pin::pin!(self.ctx.notify.notified());
+        let mut cx = Context::from_waker(Waker::noop());
+        let _ = Pin::as_mut(&mut fut).poll(&mut cx);
+    }
+}
+
+impl Drop for RouteWatcher {
+    fn drop(&mut self) {
+        // SAFETY: `CancelMibChangeNotify2` waits for any running callback on
+        // the worker pool to return before we drop `raw_ctx`.
+        unsafe {
+            if !self.route_handle.is_null() {
+                let _ = CancelMibChangeNotify2(self.route_handle);
+            }
+            if !self.iface_handle.is_null() {
+                let _ = CancelMibChangeNotify2(self.iface_handle);
+            }
+            drop(Arc::from_raw(self.raw_ctx));
+        }
+    }
+}
+
 pub struct LiveTun {
     session: Option<Arc<Session>>,
     adapter: Option<Arc<Adapter>>,
+    adapter_index: u32,
     routes: Vec<RouteSpec>,
+    tracker: Option<RouteTracker>,
 }
 
 impl LiveTun {
@@ -79,7 +226,77 @@ impl LiveTun {
         self.adapter.as_ref().map(|a| a.luid())
     }
 
+    pub fn watch(&self) -> io::Result<Option<RouteWatcher>> {
+        if self.tracker.is_none() {
+            return Ok(None);
+        }
+        RouteWatcher::open(self.adapter_index).map(Some)
+    }
+
+    pub fn refresh(&mut self, force_rebind: bool) -> io::Result<RefreshOutcome> {
+        let Some(tracker) = self.tracker.as_mut() else {
+            return Ok(RefreshOutcome::Unchanged);
+        };
+        let local = local_addresses()?;
+        let rib = dump_rib(self.adapter_index)?;
+        match tracker.plan(&local, &rib, force_rebind) {
+            RoutePlan::Unchanged => Ok(RefreshOutcome::Unchanged),
+            RoutePlan::Offline => Ok(RefreshOutcome::Offline),
+            RoutePlan::Apply(mutation) => {
+                // Install new exclusions before deleting superseded ones:
+                // `(InterfaceIndex, DestinationPrefix, NextHop)` is distinct
+                // across interfaces and gateways in IP Helper.
+                for add in &mutation.add_exclusions {
+                    match write_route(add, true) {
+                        Ok(()) => tracker.record_added(add),
+                        Err(e) if super::route_add_already_present(&e) => {
+                            tracker.record_added(add);
+                        }
+                        Err(e) => {
+                            self.routes = tracker.owned_routes();
+                            return Err(io::Error::new(e.kind(), format!("route add {add}: {e}")));
+                        }
+                    }
+                }
+                for old in &mutation.remove_exclusions {
+                    match write_route(old, false) {
+                        Ok(()) => tracker.record_removed(old),
+                        Err(e) => {
+                            let code = e.raw_os_error().map(|c| c as u32);
+                            if code == Some(ERROR_NOT_FOUND) || code == Some(ERROR_FILE_NOT_FOUND) {
+                                tracker.record_removed(old);
+                            } else {
+                                self.routes = tracker.owned_routes();
+                                return Err(io::Error::new(
+                                    e.kind(),
+                                    format!("route delete {old}: {e}"),
+                                ));
+                            }
+                        }
+                    }
+                }
+                for split in &mutation.repair_splits {
+                    match on_adapter(|| write_route(split, true)) {
+                        Ok(()) => {}
+                        Err(e) if super::route_add_already_present(&e) => {}
+                        Err(e) => {
+                            self.routes = tracker.owned_routes();
+                            return Err(io::Error::new(
+                                e.kind(),
+                                format!("route add {split}: {e}"),
+                            ));
+                        }
+                    }
+                }
+                let outcome = tracker.commit(mutation);
+                self.routes = tracker.owned_routes();
+                Ok(outcome)
+            }
+        }
+    }
+
     pub fn shutdown(&mut self) {
+        self.tracker = None;
         let routes = std::mem::take(&mut self.routes);
         for spec in routes.into_iter().rev() {
             if let Err(e) = write_route(&spec, false) {
@@ -107,6 +324,18 @@ fn win32(rc: u32, what: &str) -> io::Result<()> {
     ))
 }
 
+struct Configured {
+    adapter_index: u32,
+    routes: Vec<RouteSpec>,
+    notes: Vec<String>,
+    v4_path: PhysicalPath,
+    v6_path: Option<PhysicalPath>,
+    target_ips: Vec<IpAddr>,
+    exclusions: Vec<RouteSpec>,
+    splits: Vec<RouteSpec>,
+    local: BTreeSet<IpAddr>,
+}
+
 pub fn bring_up(
     addr: &TunAddress,
     outbounds: &std::collections::BTreeMap<String, serde_json::Value>,
@@ -120,16 +349,31 @@ pub fn bring_up(
     let luid = adapter.luid();
     // On failure both handles drop here, which removes the adapter and any
     // route configure() left on it; configure() removes its own host routes.
-    let (routes, notes, physical) = configure(luid, addr, outbounds, relays, dll.driver_version())?;
+    let cfg = configure(luid, addr, outbounds, relays, dll.driver_version())?;
+    let physical = cfg.v4_path.index;
+    let v6_physical = cfg.v6_path.as_ref().map_or(physical, |p| p.index);
+    let protector = Arc::new(InterfaceBind::with_families(physical, v6_physical));
+    let tracker = RouteTracker::new(
+        addr.clone(),
+        cfg.target_ips,
+        protector.clone(),
+        cfg.splits,
+        cfg.exclusions,
+        Some(cfg.v4_path),
+        cfg.v6_path,
+        &cfg.local,
+    );
     Ok(TunSession {
         name: Some(ADAPTER_NAME.to_string()),
         index: physical,
-        protector: Some(Arc::new(InterfaceBind::new(physical))),
-        notes,
+        protector: Some(protector),
+        notes: cfg.notes,
         live: Some(LiveTun {
             session: Some(session),
             adapter: Some(adapter),
-            routes,
+            adapter_index: cfg.adapter_index,
+            routes: cfg.routes,
+            tracker: Some(tracker),
         }),
     })
 }
@@ -140,7 +384,7 @@ fn configure(
     outbounds: &std::collections::BTreeMap<String, serde_json::Value>,
     relays: &[IpAddr],
     driver: u32,
-) -> Result<(Vec<RouteSpec>, Vec<String>, u32), String> {
+) -> Result<Configured, String> {
     let luid = NET_LUID_LH { Value: luid };
     let index = on_adapter(|| luid_index(&luid)).map_err(|e| e.to_string())?;
     let mut notes = Vec::new();
@@ -202,11 +446,23 @@ fn configure(
             notes.push(format!("exit {ip} is loopback; no exclusion route"));
         }
     }
-    let mut specs = exclusion_routes(&targets.ips, Some(&v4), v6.as_ref(), addr, &local)?;
-    specs.extend(windows_split_defaults(addr, index));
+    let exclusions = exclusion_routes(&targets.ips, Some(&v4), v6.as_ref(), addr, &local)?;
+    let splits = windows_split_defaults(addr, index);
+    let mut specs = exclusions.clone();
+    specs.extend(splits.iter().cloned());
     let installed = install(&specs, &mut notes).map_err(|e| e.to_string())?;
     notes.push(format!("installed {} routes", installed.len()));
-    Ok((installed, notes, v4.index))
+    Ok(Configured {
+        adapter_index: index,
+        routes: installed,
+        notes,
+        v4_path: v4,
+        v6_path: v6,
+        target_ips: targets.ips,
+        exclusions,
+        splits,
+        local,
+    })
 }
 
 fn resolve_targets(mut targets: ExitTargets) -> ExitTargets {
@@ -431,6 +687,108 @@ fn local_addresses() -> io::Result<BTreeSet<IpAddr>> {
         FreeMibTable(table.cast());
     }
     Ok(out)
+}
+
+/// Snapshot of the IPv4 + IPv6 forward tables, annotated with effective route
+/// metrics (`ForwardRow.Metric + IpInterfaceRow.Metric`) and interface up/down
+/// status so [`super::select_physical_path`] picks the active physical NIC
+/// while WinTun half-routes and earlier exclusion routes are installed.
+fn dump_rib(adapter_index: u32) -> io::Result<Vec<RibEntry>> {
+    let mut if_table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    // SAFETY: `if_table` is an out-pointer; FreeMibTable releases it.
+    win32(unsafe { GetIfTable2(&mut if_table) }, "GetIfTable2")?;
+    let mut if_up = BTreeMap::new();
+    // SAFETY: `if_table` holds `NumEntries` rows and is freed at block end.
+    unsafe {
+        let rows =
+            std::slice::from_raw_parts((*if_table).Table.as_ptr(), (*if_table).NumEntries as usize);
+        for row in rows {
+            let up = row.InterfaceIndex != 0
+                && row.InterfaceIndex != adapter_index
+                && row.Type != IF_TYPE_SOFTWARE_LOOPBACK
+                && row.OperStatus == IfOperStatusUp;
+            if_up.insert(row.InterfaceIndex, up);
+        }
+        FreeMibTable(if_table.cast());
+    }
+
+    let mut ipif_table: *mut MIB_IPINTERFACE_TABLE = std::ptr::null_mut();
+    // SAFETY: `ipif_table` is an out-pointer; FreeMibTable releases it.
+    win32(
+        unsafe { GetIpInterfaceTable(AF_UNSPEC, &mut ipif_table) },
+        "GetIpInterfaceTable",
+    )?;
+    let mut ipif = BTreeMap::new();
+    // SAFETY: `ipif_table` holds `NumEntries` rows and is freed at block end.
+    unsafe {
+        let rows = std::slice::from_raw_parts(
+            (*ipif_table).Table.as_ptr(),
+            (*ipif_table).NumEntries as usize,
+        );
+        for row in rows {
+            ipif.insert(
+                (row.InterfaceIndex, row.Family),
+                (row.Metric, row.Connected),
+            );
+        }
+        FreeMibTable(ipif_table.cast());
+    }
+
+    let mut fwd_table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    // SAFETY: `fwd_table` is an out-pointer; FreeMibTable releases it.
+    win32(
+        unsafe { GetIpForwardTable2(AF_UNSPEC, &mut fwd_table) },
+        "GetIpForwardTable2",
+    )?;
+    let mut entries = Vec::new();
+    // SAFETY: `fwd_table` holds `NumEntries` rows and is freed at block end.
+    unsafe {
+        let rows = std::slice::from_raw_parts(
+            (*fwd_table).Table.as_ptr(),
+            (*fwd_table).NumEntries as usize,
+        );
+        for row in rows {
+            let Some(destination) = ip_of(&row.DestinationPrefix.Prefix) else {
+                continue;
+            };
+            if destination.is_multicast() || row.InterfaceIndex == 0 {
+                continue;
+            }
+            let max_bits = if destination.is_ipv4() { 32 } else { 128 };
+            let prefix = row.DestinationPrefix.PrefixLength;
+            if prefix > max_bits {
+                continue;
+            }
+            let family = if destination.is_ipv4() {
+                AF_INET
+            } else {
+                AF_INET6
+            };
+            let gateway = ip_of(&row.NextHop).filter(|ip| !ip.is_unspecified());
+            if let Some(gw) = gateway {
+                if gw.is_ipv4() != destination.is_ipv4() {
+                    continue;
+                }
+            }
+            let (if_metric, connected) = ipif
+                .get(&(row.InterfaceIndex, family))
+                .copied()
+                .unwrap_or((0, true));
+            let up = if_up.get(&row.InterfaceIndex).copied().unwrap_or(false);
+            let excluded_interface = row.InterfaceIndex == adapter_index || !up || !connected;
+            entries.push(RibEntry {
+                destination,
+                prefix,
+                gateway,
+                index: row.InterfaceIndex,
+                metric: row.Metric.saturating_add(if_metric),
+                ifscope: false,
+                excluded_interface,
+            });
+        }
+        FreeMibTable(fwd_table.cast());
+    }
+    Ok(entries)
 }
 
 /// The physical next hop for `dest`, before any Segue route exists.

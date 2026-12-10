@@ -4273,7 +4273,8 @@ impl OutboundFactory {
             .await;
     }
 
-    pub(crate) fn rebind_hysteria(&self) -> u64 {
+    /// Rebinds live Hysteria carrier clients after an OS network change.
+    pub fn rebind_hysteria(&self) -> u64 {
         if self.sessions_closed.load(Ordering::Acquire) {
             return 0;
         }
@@ -4283,7 +4284,8 @@ impl OutboundFactory {
             .count() as u64
     }
 
-    pub(crate) fn rebind_wireguard(&self) -> u64 {
+    /// Rebinds live WireGuard carrier clients after an OS network change.
+    pub fn rebind_wireguard(&self) -> u64 {
         if self.sessions_closed.load(Ordering::Acquire) {
             return 0;
         }
