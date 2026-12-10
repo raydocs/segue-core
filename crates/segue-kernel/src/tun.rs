@@ -2027,6 +2027,11 @@ pub trait TunRouter: Send + Sync {
         None
     }
 
+    /// The pilot slot for a held flow ([`crate::killswitch::wait_or_pilot`]).
+    fn try_pilot(&self) -> Option<crate::killswitch::PilotGuard> {
+        None
+    }
+
     /// Verdict while a TCP flow is held. The default is "already allowed",
     /// so a router with no kill switch never parks a flow.
     fn flow_verdict(&self, action: &Action) -> crate::killswitch::Verdict {
@@ -2195,6 +2200,10 @@ impl TunRouter for TunKernel {
 
     fn take_wait_slot(&self) -> Option<HoldGuard> {
         self.kernel.try_hold()
+    }
+
+    fn try_pilot(&self) -> Option<crate::killswitch::PilotGuard> {
+        self.kernel.try_pilot()
     }
 
     fn posture_notify(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
@@ -2861,12 +2870,23 @@ fn action_of(dial: &Dial) -> Action {
 /// Hold `dial` until the kill switch allows it, or the flow is gone.
 /// `None`: refuse — the deadline passed, the posture left Wait for a
 /// refusal, or the application reset the flow. The guard is dropped either
-/// way, so the cap slot does not outlive the wait.
-async fn hold_dial(ctx: &Ctx, dial: Dial, guard: HoldGuard, up: &mpsc::Sender<Up>) -> Option<Dial> {
+/// way, so the cap slot does not outlive the wait. A pilot guard comes
+/// back with the dial when this flow dials as the pilot.
+async fn hold_dial(
+    ctx: &Ctx,
+    dial: Dial,
+    guard: HoldGuard,
+    up: &mpsc::Sender<Up>,
+) -> Option<(Dial, Option<crate::killswitch::PilotGuard>)> {
     let action = action_of(&dial);
     let notify = ctx.router.posture_notify();
-    let verdict = tokio::select! {
-        verdict = crate::killswitch::wait_out_notified(notify.as_deref(), || ctx.router.flow_verdict(&action)) => verdict,
+    let (verdict, pilot) = tokio::select! {
+        held = crate::killswitch::wait_or_pilot(
+            notify.as_deref(),
+            &action,
+            || ctx.router.flow_verdict(&action),
+            || ctx.router.try_pilot(),
+        ) => held,
         _ = up.closed() => {
             drop(guard);
             return None;
@@ -2874,7 +2894,9 @@ async fn hold_dial(ctx: &Ctx, dial: Dial, guard: HoldGuard, up: &mpsc::Sender<Up
     };
     drop(guard);
     match verdict {
-        crate::killswitch::Verdict::Proxy(_) | crate::killswitch::Verdict::Direct => Some(dial),
+        crate::killswitch::Verdict::Proxy(_) | crate::killswitch::Verdict::Direct => {
+            Some((dial, pilot))
+        }
         _ => None,
     }
 }
@@ -2893,6 +2915,7 @@ async fn relay(
     up: mpsc::Sender<Up>,
 ) {
     let mut first_data: Vec<u8> = Vec::new();
+    let mut pilot = None;
     let dial = match plan {
         TcpPlan::Dns => return dns_tcp(&ctx, &link, down, up).await,
         TcpPlan::Dial(d) => {
@@ -2917,10 +2940,11 @@ async fn relay(
             d
         }
         TcpPlan::Hold(d, guard) => {
-            let Some(d) = hold_dial(&ctx, d, guard, &up).await else {
+            let Some((d, p)) = hold_dial(&ctx, d, guard, &up).await else {
                 send_up(&ctx, &up, Up::Abort).await;
                 return;
             };
+            pilot = p;
             d
         }
         TcpPlan::Sniff(s) => {
@@ -2965,10 +2989,11 @@ async fn relay(
                 }
                 PrepareDial::Hold(d, guard) => {
                     first_data = Vec::new();
-                    let Some(d) = hold_dial(&ctx, d, guard, &up).await else {
+                    let Some((d, p)) = hold_dial(&ctx, d, guard, &up).await else {
                         send_up(&ctx, &up, Up::Abort).await;
                         return;
                     };
+                    pilot = p;
                     d
                 }
             }
@@ -2985,6 +3010,7 @@ async fn relay(
     )
     .await;
     drop(first_data);
+    drop(pilot);
     let Ok(Ok((stream, consumed))) = dialed else {
         send_up(&ctx, &up, Up::Abort).await;
         return;

@@ -442,6 +442,8 @@ pub struct KernelDialer {
     session_cfg: segue_session::Config,
     /// TCP flows currently held in [`crate::killswitch::Verdict::Wait`].
     holds: Arc<AtomicUsize>,
+    /// A held flow is dialling as the pilot ([`crate::killswitch::wait_or_pilot`]).
+    pilot: Arc<AtomicBool>,
     /// Carrier races that started a second dial to the same exit.
     pub(crate) race_second_started: Arc<AtomicU64>,
     /// Carrier races whose second dial finished first.
@@ -562,6 +564,7 @@ impl KernelDialer {
             control: ControlTiming::default(),
             session_cfg: segue_session::Config::default(),
             holds: Arc::new(AtomicUsize::new(0)),
+            pilot: Arc::new(AtomicBool::new(false)),
             race_second_started: Arc::new(AtomicU64::new(0)),
             race_second_won: Arc::new(AtomicU64::new(0)),
             spare: None,
@@ -1699,6 +1702,10 @@ impl FlowPosture for KernelDialer {
 
     fn posture_notify(&self) -> Option<Arc<Notify>> {
         Some(self.posture_notify.clone())
+    }
+
+    fn try_pilot(&self) -> Option<crate::killswitch::PilotGuard> {
+        crate::killswitch::PilotGuard::try_acquire(&self.pilot, Some(self.posture_notify.clone()))
     }
 }
 
