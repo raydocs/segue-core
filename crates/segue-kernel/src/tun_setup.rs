@@ -982,8 +982,11 @@ fn prefix_matches(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
 }
 
 fn owned_exclusion_matches(owned: &[RouteSpec], entry: &RibEntry) -> bool {
+    // A scoped default is never a host exclusion, and matching it here would
+    // hide the system default it copies.
     owned.iter().any(|spec| {
-        spec.prefix == entry.prefix
+        spec.prefix != 0
+            && spec.prefix == entry.prefix
             && hop_index(&spec.hop) == entry.index
             && network_of(spec.destination, spec.prefix)
                 == network_of(entry.destination, entry.prefix)
@@ -1042,8 +1045,13 @@ pub fn select_physical_path(
 /// Whether `spec` is currently present in `rib`.
 pub fn rib_has_route(rib: &[RibEntry], spec: &RouteSpec) -> bool {
     let want_dest = network_of(spec.destination, spec.prefix);
+    // A scoped default (macOS) has the same destination, gateway and index as
+    // the system default; only the scope tells them apart.
+    let scoped_default =
+        spec.prefix == 0 && matches!(spec.hop, NextHop::Gateway { scope: true, .. });
     rib.iter().any(|entry| {
         entry.prefix == spec.prefix
+            && (spec.prefix != 0 || entry.ifscope == scoped_default)
             && network_of(entry.destination, entry.prefix) == want_dest
             && match &spec.hop {
                 NextHop::Gateway { addr, index, .. } => {
@@ -1087,6 +1095,28 @@ fn v4_locals_of(local: &BTreeSet<IpAddr>) -> BTreeSet<Ipv4Addr> {
             _ => None,
         })
         .collect()
+}
+
+/// Darwin: an IPv4 default route via the physical gateway, scoped to that
+/// interface (`RTF_IFSCOPE`). A socket pinned with `IP_BOUND_IF` to the
+/// primary interface (domestic DNS upstreams, direct dials) is looked up in
+/// the unscoped table, where the split defaults through the utun win, and
+/// `connect` fails with `ENETUNREACH`. This route gives those sockets the
+/// physical path. An on-link path has no gateway to point it at.
+pub fn scoped_default_v4(path: Option<&PhysicalPath>) -> Option<RouteSpec> {
+    let path = path?;
+    if path.index == 0 || path.on_link || !path.gateway.is_ipv4() {
+        return None;
+    }
+    Some(RouteSpec {
+        destination: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        prefix: 0,
+        hop: NextHop::Gateway {
+            addr: path.gateway,
+            index: path.index,
+            scope: true,
+        },
+    })
 }
 
 fn exclusion_spec(ip: IpAddr, path: &PhysicalPath) -> Option<RouteSpec> {
@@ -1161,6 +1191,7 @@ pub struct RouteTracker {
     current_v4: Option<PhysicalPath>,
     current_v6: Option<PhysicalPath>,
     current_v4_locals: BTreeSet<Ipv4Addr>,
+    scoped_default: bool,
 }
 
 impl RouteTracker {
@@ -1184,7 +1215,15 @@ impl RouteTracker {
             current_v4: v4,
             current_v6: v6,
             current_v4_locals: v4_locals_of(local),
+            scoped_default: false,
         }
+    }
+
+    /// Keeps a [`scoped_default_v4`] on the current physical path among the
+    /// exclusions (macOS).
+    pub fn with_scoped_default(mut self) -> Self {
+        self.scoped_default = true;
+        self
     }
 
     pub fn exclusions(&self) -> &[RouteSpec] {
@@ -1242,6 +1281,9 @@ impl RouteTracker {
                     desired_exclusions.push(spec);
                 }
             }
+        }
+        if self.scoped_default {
+            desired_exclusions.extend(scoped_default_v4(v4.as_ref()));
         }
         let remove_exclusions: Vec<RouteSpec> = self
             .exclusions
@@ -2142,7 +2184,8 @@ mod sys {
                     Some(cfg.v4_path),
                     cfg.v6_path,
                     &cfg.local,
-                );
+                )
+                .with_scoped_default();
                 Ok(TunSession {
                     name: Some(name.clone()),
                     // The index callers bind to is the physical NIC, not the utun.
@@ -2236,13 +2279,14 @@ mod sys {
                 notes.push(format!("exit {ip} is loopback; no exclusion route"));
             }
         }
-        let exclusions = exclusion_routes(
+        let mut exclusions = exclusion_routes(
             &targets.ips,
             Some(&v4.path),
             v6.as_ref().map(|p| &p.path),
             addr,
             &local,
         )?;
+        exclusions.extend(super::scoped_default_v4(Some(&v4.path)));
         let splits = split_defaults(addr, index);
         let mut specs = exclusions.clone();
         specs.extend(splits.iter().cloned());
@@ -3640,6 +3684,100 @@ mod tests {
 
         let get = encode_get(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 1);
         assert!(!pf_route_event_relevant(&get, 4242));
+    }
+
+    #[test]
+    fn route_tracker_keeps_a_scoped_default_on_the_physical_gateway() {
+        let addr = tun();
+        let exit: IpAddr = "203.0.113.10".parse().unwrap();
+        let home = PhysicalPath {
+            gateway: "192.168.1.1".parse().unwrap(),
+            index: 5,
+            on_link: false,
+        };
+        let local = BTreeSet::from([
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "192.168.1.105".parse().unwrap(),
+        ]);
+        let splits = split_defaults(&addr, 12);
+        let scoped = scoped_default_v4(Some(&home)).unwrap();
+        assert_eq!(scoped.prefix, 0);
+        assert!(matches!(
+            scoped.hop,
+            NextHop::Gateway {
+                index: 5,
+                scope: true,
+                ..
+            }
+        ));
+        let mut excl = exclusion_routes(&[exit], Some(&home), None, &addr, &local).unwrap();
+        excl.extend(scoped_default_v4(Some(&home)));
+        let mut tracker = RouteTracker::new(
+            addr.clone(),
+            vec![exit],
+            Arc::new(InterfaceBind::with_families(5, 5)),
+            splits.clone(),
+            excl.clone(),
+            Some(home),
+            None,
+            &local,
+        )
+        .with_scoped_default();
+        let entry = |s: &RouteSpec| RibEntry {
+            destination: network_of(s.destination, s.prefix),
+            prefix: s.prefix,
+            gateway: match &s.hop {
+                NextHop::Gateway { addr, .. } => Some(*addr),
+                NextHop::Interface { .. } => None,
+            },
+            index: hop_index(&s.hop),
+            metric: 0,
+            ifscope: matches!(s.hop, NextHop::Gateway { scope: true, .. }),
+            excluded_interface: hop_index(&s.hop) == 12,
+        };
+        let system_default = |gw: &str| RibEntry {
+            destination: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            prefix: 0,
+            gateway: Some(gw.parse().unwrap()),
+            index: 5,
+            metric: 0,
+            ifscope: false,
+            excluded_interface: false,
+        };
+        // Installed and present: the owned scoped default does not hide the
+        // system default from the physical-path pick.
+        let mut rib: Vec<RibEntry> = splits.iter().chain(&excl).map(entry).collect();
+        rib.push(system_default("192.168.1.1"));
+        assert_eq!(tracker.plan(&local, &rib, false), RoutePlan::Unchanged);
+
+        // Removed by someone else: put back.
+        let missing: Vec<RibEntry> = rib
+            .iter()
+            .filter(|e| e.prefix != 0 || !e.ifscope)
+            .cloned()
+            .collect();
+        let RoutePlan::Apply(m) = tracker.plan(&local, &missing, false) else {
+            panic!("a missing scoped default must be repaired");
+        };
+        assert_eq!(m.add_exclusions, vec![scoped.clone()]);
+
+        // The gateway moves: the scoped default follows it.
+        let mut moved: Vec<RibEntry> = splits.iter().chain(&excl).map(entry).collect();
+        moved.push(system_default("192.168.1.254"));
+        let RoutePlan::Apply(m) = tracker.plan(&local, &moved, false) else {
+            panic!("a gateway change must move the scoped default");
+        };
+        let new_scoped = scoped_default_v4(Some(&PhysicalPath {
+            gateway: "192.168.1.254".parse().unwrap(),
+            index: 5,
+            on_link: false,
+        }))
+        .unwrap();
+        assert!(m.remove_exclusions.contains(&scoped));
+        assert!(m.add_exclusions.contains(&new_scoped));
+        tracker.commit(m);
+        assert!(tracker.exclusions().contains(&new_scoped));
+        assert!(tracker.owned_routes().contains(&new_scoped));
     }
 
     #[test]
