@@ -9,15 +9,14 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use crate::PresharedKey;
-
 use std::net::SocketAddr;
 
+use gotatun_crypto::x25519::PublicKey;
 use ipnetwork::IpNetwork;
-use x25519_dalek::PublicKey;
 
 #[cfg(feature = "daita")]
 use crate::device::daita::DaitaSettings;
+use crate::noise::PresharedKey;
 use crate::noise::TimerParams;
 
 /// Peer data. Used to construct and update peers in a [`Device`](crate::device::Device).
@@ -85,8 +84,8 @@ impl Peer {
     }
 
     /// Set the preshared key for this peer.
-    pub fn with_preshared_key(mut self, preshared_key: PresharedKey) -> Self {
-        self.preshared_key = Some(preshared_key);
+    pub fn with_preshared_key(mut self, preshared_key: impl Into<PresharedKey>) -> Self {
+        self.preshared_key = Some(preshared_key.into());
         self
     }
 
@@ -101,25 +100,5 @@ impl Peer {
     pub fn dangerously_with_timer_params(mut self, timer_params: TimerParams) -> Self {
         self.danger_timer_params = Some(timer_params);
         self
-    }
-}
-
-#[cfg(test)]
-mod psk_hygiene_tests {
-    use super::*;
-
-    #[test]
-    fn peer_clones_own_redacted_psk_and_survive_original_drop() {
-        let peer = Peer::new(PublicKey::from([0x53; 32]))
-            .with_preshared_key(PresharedKey::new(&[0xa5; 32]));
-        let copy = peer.clone();
-        assert_ne!(
-            peer.preshared_key.as_ref().unwrap().as_bytes().as_ptr(),
-            copy.preshared_key.as_ref().unwrap().as_bytes().as_ptr()
-        );
-        assert!(format!("{peer:?}").contains("PresharedKey(<redacted>)"));
-        assert!(!format!("{peer:?}").contains("165, 165"));
-        drop(peer);
-        assert_eq!(copy.preshared_key.unwrap().as_bytes(), &[0xa5; 32]);
     }
 }

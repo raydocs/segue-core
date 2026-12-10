@@ -178,7 +178,7 @@ impl Client {
         );
         let protection_failed = Arc::new(AtomicBool::new(false));
         let peers = config.peers.iter().map(|settings| {
-            let mut peer = gotatun::device::Peer::new(x25519_dalek::PublicKey::from(
+            let mut peer = gotatun::device::Peer::new(gotatun::x25519::PublicKey::from(
                 *settings.public_key.expose_bytes(),
             ))
             .with_endpoint(settings.endpoint)
@@ -190,7 +190,7 @@ impl Client {
             peer.preshared_key = settings
                 .preshared_key
                 .as_ref()
-                .map(|key| gotatun::PresharedKey::new(key.expose_bytes()));
+                .map(|key| gotatun::noise::PresharedKey::copy_from(key.expose_bytes()));
             peer.keepalive = (settings.keepalive != 0).then_some(settings.keepalive);
             peer
         });
@@ -219,7 +219,7 @@ impl Client {
         limits.pending_packets_per_peer = limits.pending_packets / config.peers.len();
         let mut device = gotatun::device::DeviceBuilder::new()
             .with_limits(limits)
-            .with_private_key(x25519_dalek::StaticSecret::from(
+            .with_private_key(gotatun::x25519::StaticSecret::from(
                 *config.secret_key.expose_bytes(),
             ))
             .with_peers(peers)

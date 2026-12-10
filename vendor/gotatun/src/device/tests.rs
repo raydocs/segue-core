@@ -13,13 +13,14 @@ use std::{future::ready, time::Duration};
 
 use futures::{StreamExt, future::pending};
 use mock::MockEavesdropper;
-use rand::{SeedableRng, rngs::StdRng};
+use rand10::{SeedableRng, rngs::StdRng};
 use tokio::{
     join, select,
     time::{sleep, timeout},
 };
 use zerocopy::IntoBytes;
 
+use crate::noise::TimerParams;
 use crate::noise::index_table::IndexTable;
 use crate::packet::{Ip, Packet};
 
@@ -85,7 +86,7 @@ async fn one_keepalive() {
     .await
 }
 
-/// Assert that all WgData packets lenghts are a multiple of 16.
+/// Assert that all WgData packets lengths are a multiple of 16.
 #[tokio::test]
 #[test_log::test]
 async fn wg_data_length_is_x16() {
@@ -112,8 +113,8 @@ async fn wg_data_length_is_x16() {
 #[test_log::test]
 async fn test_indices() {
     // Compute the expected first index from each seeded RNG.
-    let expected_alice_idx =
-        IndexTable::next_id(&mut StdRng::seed_from_u64(mock::ALICE_INDEX_SEED));
+    let rng = &mut StdRng::seed_from_u64(mock::ALICE_INDEX_SEED);
+    let expected_alice_idx = IndexTable::next_id(rng);
     let expected_bob_idx = IndexTable::next_id(&mut StdRng::seed_from_u64(mock::BOB_INDEX_SEED));
 
     test_device_pair(async |eve| {
@@ -188,9 +189,9 @@ async fn test_endpoint_roaming() {
 #[test_log::test]
 async fn add_peers_rejects_duplicate_public_keys() {
     use crate::device::Peer;
+    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
     use ipnetwork::Ipv4Network;
     use std::{net::Ipv4Addr, sync::Arc};
-    use x25519_dalek::{PublicKey, StaticSecret};
 
     let (_alice, bob, _eve) = mock::device_pair().await;
     let initial_peers = bob.device.peers().await.len();
@@ -233,9 +234,9 @@ async fn add_peers_rejects_duplicate_public_keys() {
 #[test_log::test]
 async fn reverse_path_rejects_source_owned_by_another_peer() {
     use crate::device::Peer;
+    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
     use ipnetwork::Ipv4Network;
     use std::net::Ipv4Addr;
-    use x25519_dalek::{PublicKey, StaticSecret};
 
     // Alice has 0.0.0.0/0 as it's allowed IP range
     let (alice, mut bob, _eve) = mock::device_pair().await;
@@ -282,7 +283,7 @@ async fn modify_peer_preshared_key_reaches_tunnel() {
         let updated = device
             .device
             .modify_peer(&peer.public_key, |peer_mut| {
-                peer_mut.set_preshared_key(Some(crate::PresharedKey::new(&preshared_key)));
+                peer_mut.set_preshared_key(Some(preshared_key.into()));
             })
             .await
             .expect("modify_peer should succeed");
@@ -298,7 +299,7 @@ async fn modify_peer_preshared_key_reaches_tunnel() {
 async fn update_peer_preshared_key_reaches_tunnel() {
     assert_peer_psk_update_reaches_tunnel(async |device: &mut mock::MockDevice, preshared_key| {
         let mut peer = get_first_and_only_peer(device).await;
-        peer.preshared_key = Some(crate::PresharedKey::new(&preshared_key));
+        peer.preshared_key = Some(preshared_key.into());
         let updated = device
             .device
             .update_peer(peer)
@@ -308,6 +309,62 @@ async fn update_peer_preshared_key_reaches_tunnel() {
         advance_mock_clock();
     })
     .await;
+}
+
+/// Ensures clearing a peer's preshared key via Device::modify_peer propagates into its noise state.
+#[tokio::test]
+#[test_log::test]
+async fn modify_peer_clear_preshared_key_reaches_tunnel() {
+    assert_peer_psk_clear_reaches_tunnel(async |device: &mut mock::MockDevice| {
+        set_first_peer_preshared_key(device, None).await;
+    })
+    .await;
+}
+
+/// Ensures clearing a peer's preshared key via Device::update_peer propagates into its noise state.
+#[tokio::test]
+#[test_log::test]
+async fn update_peer_clear_preshared_key_reaches_tunnel() {
+    assert_peer_psk_clear_reaches_tunnel(async |device: &mut mock::MockDevice| {
+        let mut peer = get_first_and_only_peer(device).await;
+        peer.preshared_key = None;
+        let updated = device
+            .device
+            .update_peer(peer)
+            .await
+            .expect("update_peer should succeed");
+        assert!(updated, "peer update should affect an existing peer");
+        advance_mock_clock();
+    })
+    .await;
+}
+
+/// Ensures setting a peer's timer params via Device::modify_peer propagates into its noise state,
+/// and that clearing them restores the defaults
+#[tokio::test]
+#[test_log::test]
+async fn modify_peer_timer_params_reach_tunnel() {
+    let (_alice, mut bob, _eve) = mock::device_pair().await;
+    let peer = get_first_and_only_peer(&bob).await;
+    assert_eq!(peer.danger_timer_params, Some(TimerParams::default()));
+
+    let timer_params = TimerParams {
+        keepalive_timeout: Duration::from_secs(3)..=Duration::from_secs(5),
+        ..TimerParams::default()
+    };
+    for expected in [Some(timer_params.clone()), None] {
+        let updated = bob
+            .device
+            .modify_peer(&peer.public_key, |peer_mut| {
+                peer_mut.dangerously_set_timer_params(expected.clone());
+            })
+            .await
+            .expect("modify_peer should succeed");
+        assert!(updated, "peer update should affect an existing peer");
+
+        let peer = get_first_and_only_peer(&bob).await;
+        assert_eq!(peer.danger_timer_params, Some(expected.unwrap_or_default()),);
+    }
 }
 
 /// The number of packets we send through the tunnel
@@ -346,6 +403,61 @@ async fn assert_peer_psk_update_reaches_tunnel(
         set_preshared_key(&mut alice, preshared_key).await;
         send_and_expect_delivery(&alice, &mut bob, &packet).await;
     }
+}
+
+/// Clearing a peer's preshared key must propagate into its noise state, and must
+/// not tear down a live session. `clear_preshared_key` applies the change through
+/// one of the device's configuration APIs.
+async fn assert_peer_psk_clear_reaches_tunnel(
+    clear_preshared_key: impl AsyncFn(&mut mock::MockDevice),
+) {
+    let packet = mock::packet(b"Hello!");
+    let preshared_key = [0xA5; 32];
+
+    // One side clears its PSK: the peers disagree and the next handshake fails.
+    {
+        let (mut alice, mut bob, _eve) = mock::device_pair().await;
+        set_first_peer_preshared_key(&mut alice, Some(preshared_key)).await;
+        set_first_peer_preshared_key(&mut bob, Some(preshared_key)).await;
+        clear_preshared_key(&mut alice).await;
+        send_and_expect_blocked(&alice, &mut bob, &packet).await;
+    }
+
+    // Both sides clear the PSK: traffic flows again.
+    {
+        let (mut alice, mut bob, _eve) = mock::device_pair().await;
+        set_first_peer_preshared_key(&mut alice, Some(preshared_key)).await;
+        set_first_peer_preshared_key(&mut bob, Some(preshared_key)).await;
+        clear_preshared_key(&mut alice).await;
+        clear_preshared_key(&mut bob).await;
+        send_and_expect_delivery(&alice, &mut bob, &packet).await;
+    }
+
+    // Clearing one side after a session is established keeps the live session working.
+    {
+        let (mut alice, mut bob, _eve) = mock::device_pair().await;
+        set_first_peer_preshared_key(&mut alice, Some(preshared_key)).await;
+        set_first_peer_preshared_key(&mut bob, Some(preshared_key)).await;
+        send_and_expect_delivery(&alice, &mut bob, &packet).await;
+        clear_preshared_key(&mut alice).await;
+        send_and_expect_delivery(&alice, &mut bob, &packet).await;
+    }
+}
+
+async fn set_first_peer_preshared_key(
+    device: &mut mock::MockDevice,
+    preshared_key: Option<[u8; 32]>,
+) {
+    let peer = get_first_and_only_peer(device).await;
+    let updated = device
+        .device
+        .modify_peer(&peer.public_key, |peer_mut| {
+            peer_mut.set_preshared_key(preshared_key.map(Into::into));
+        })
+        .await
+        .expect("modify_peer should succeed");
+    assert!(updated, "peer update should affect an existing peer");
+    advance_mock_clock();
 }
 
 /// Return the device's single configured peer, asserting there is exactly one.
@@ -455,6 +567,38 @@ async fn suspend_and_resume() {
     drop((alice, bob));
 }
 
+/// Binding to port 0 reports the actual port, and keeps it across rebinds.
+#[tokio::test]
+#[test_log::test]
+async fn listen_port_zero_reports_bound_port() {
+    use crate::device::{DeviceBuilder, Peer};
+    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
+
+    let (tun, _app_tx, _app_rx) = mock::mock_tun();
+    let peer = Peer::new(PublicKey::from(&StaticSecret::random()));
+
+    let device = DeviceBuilder::new()
+        .with_private_key(StaticSecret::random())
+        .with_ip(tun)
+        .with_default_udp()
+        .with_listen_port(0)
+        .with_peer(peer)
+        .build()
+        .await
+        .expect("create device");
+
+    let port = device.read(async |d| d.listen_port()).await;
+    assert_ne!(port, 0);
+
+    device.suspend().await;
+    device.resume().await.expect("resume should succeed");
+
+    let port_after_resume = device.read(async |d| d.listen_port()).await;
+    assert_eq!(port, port_after_resume);
+
+    device.stop().await;
+}
+
 /// A reconfiguration that would normally rebuild the connection must not
 /// silently un-suspend the device: the change is applied to `DeviceState` but
 /// the connection stays down until [`Device::resume`].
@@ -501,6 +645,68 @@ async fn reconfigure_while_suspended_stays_down() {
     drop((alice, bob));
 }
 
+/// [`Device::force_handshake`] performs a single handshake, and nothing once a session exists.
+#[tokio::test]
+#[test_log::test]
+async fn force_handshake() {
+    use crate::device::Error;
+    use gotatun_crypto::x25519::{PublicKey, StaticSecret};
+
+    let (alice, _bob, eve) = mock::device_pair().await;
+    let mut inits = std::pin::pin!(eve.wg_handshake_init());
+    let bob_public_key = get_first_and_only_peer(&alice).await.public_key;
+
+    // Concurrent callers share a single handshake.
+    let (first, second) = timeout(Duration::from_secs(2), async {
+        join!(
+            alice.device.force_handshake(&bob_public_key),
+            alice.device.force_handshake(&bob_public_key),
+        )
+    })
+    .await
+    .expect("session should be established");
+    first.expect("first wait should succeed");
+    second.expect("second wait should succeed");
+
+    let first_init = timeout(Duration::from_secs(1), inits.next())
+        .await
+        .expect("a handshake init should be observed");
+    assert!(first_init.is_some());
+
+    assert!(
+        timeout(Duration::from_millis(500), inits.next())
+            .await
+            .is_err(),
+        "no additional handshake init should be sent"
+    );
+
+    // With an active WireGuard session, no handshake is initiated.
+    alice
+        .device
+        .force_handshake(&bob_public_key)
+        .await
+        .expect("wait with a fresh session should succeed");
+
+    assert!(
+        timeout(Duration::from_millis(500), inits.next())
+            .await
+            .is_err(),
+        "no additional handshake init should be sent"
+    );
+
+    let unknown_peer = PublicKey::from(&StaticSecret::random());
+    assert!(matches!(
+        alice.device.force_handshake(&unknown_peer).await,
+        Err(Error::PeerNotFound)
+    ));
+
+    alice.device.suspend().await;
+    assert!(matches!(
+        alice.device.force_handshake(&bob_public_key).await,
+        Err(Error::NotConnected)
+    ));
+}
+
 /// Helper method to test that packets can be sent from one [`Device`] to another.
 /// Use `eavesdrop` to sniff wireguard packets and assert things about the connection.
 async fn test_device_pair(eavesdrop: impl AsyncFnOnce(MockEavesdropper) + Send) {
@@ -510,7 +716,7 @@ async fn test_device_pair(eavesdrop: impl AsyncFnOnce(MockEavesdropper) + Send) 
     let eavesdrop = async {
         select! {
             _ = eavesdrop(eve) => {}
-            _ = sleep(Duration::from_secs(1)) => panic!("eavesdrop timeout"),
+            _ = sleep(Duration::from_secs(10)) => panic!("eavesdrop timeout"),
         }
     };
 
@@ -539,7 +745,7 @@ async fn test_device_pair(eavesdrop: impl AsyncFnOnce(MockEavesdropper) + Send) 
             _ = wait_for_packets => {},
             _ = send_packets => unreachable!(),
             _ = alice.app_rx.recv() => panic!("no data is sent from bob to alice"),
-            _ = sleep(Duration::from_secs(1)) => panic!("timeout"),
+            _ = sleep(Duration::from_secs(10)) => panic!("timeout"),
         }
 
         // Shut down alice and bob after `wait_for_packets`

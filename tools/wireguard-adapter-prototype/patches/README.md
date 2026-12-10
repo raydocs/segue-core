@@ -1,94 +1,56 @@
-# GotaTun prototype patch provenance
+# GotaTun local patches
 
-- Upstream: [mullvad/gotatun v0.9.1](https://github.com/mullvad/gotatun/tree/dab390cdf9dcfb7a6fa85dd8798db92b681ad296),
-  exact commit `dab390cdf9dcfb7a6fa85dd8798db92b681ad296`.
-- Source archive SHA-256:
-  `2a2745851b2989b6d388330b3b9ccfa180ecd12260014b708e01489abae02722`.
-- First local patch: [gotatun-mobile-memory.patch](gotatun-mobile-memory.patch),
-  authored for xray-rust's isolated mobile adapter probe on 2026-09-08.
-- License: MPL-2.0; original source headers and incorporated upstream notices are
-  preserved. Added source files carry MPL-2.0 identifiers. The production vendor tree
-  retains the complete upstream licenses and notices.
-- The first patch makes no Cargo manifest, Cargo.lock, crypto algorithm or reference pin changes.
-  The production vendor tree applies this same patch and separately normalizes
-  the crate manifest; see [vendor provenance](../../../vendor/gotatun/XRAY-PATCH.md).
+The vendored GotaTun 0.11.0 crates carry three local changes, kept as one
+`XRAY-PATCH.diff` per crate: [gotatun](../../../vendor/gotatun/XRAY-PATCH.diff),
+[gotatun-noise](../../../vendor/gotatun-noise/XRAY-PATCH.diff) and
+[gotatun-packet](../../../vendor/gotatun-packet/XRAY-PATCH.diff). See
+[vendor provenance](../../../vendor/gotatun/XRAY-PATCH.md) for archives and
+checksums. License: MPL-2.0; source headers and upstream notices are kept.
 
-The patch adds configurable packet admission, bounded pending queues/source
-counters, receiver-index cleanup, immutable bounded device configuration,
-suspend/stop reclamation, and 12 tests. It transfers packet reservations across
-existing encryption/decryption calls; it does not replace those implementations.
+## Bounded memory
 
-The guarded script verifies the exact archive before applying this patch with
-zero fuzz. It runs library tests and real IPv4 UDP interoperability/pressure
-recovery against the unchanged Xray-core v26.7.28 reference. Run from the core
-repository with Go 1.26.5 on PATH and Rust 1.96.0:
+First written for the isolated mobile adapter probe (2026-09-08) on 0.9.1.
+It adds configurable packet admission, bounded pending queues and
+rate-limiter source counters, receiver-index cleanup, immutable bounded device
+configuration, suspend/stop reclamation, and 12 tests. Packet reservations
+move across the existing encryption and decryption calls; those
+implementations are unchanged.
+
+0.11.0 moved packets and Noise into their own crates, so the budget types
+(`DeviceLimits`, `MemorySnapshot`, the internal `MemoryBudget`) now live in
+`gotatun_packet::memory` behind a `memory` feature and are re-exported as
+`gotatun::device::memory`. `gotatun-noise`'s `memory` feature bounds its
+pending queue and rate limiter; `gotatun`'s `device` feature enables both.
+The cross-crate hooks are public but `#[doc(hidden)]`. When the bounded UDP
+receive loop gets a socket error it now passes it on like the unbounded path,
+so the device reports it as fatal (upstream 0.10.0) instead of stopping
+silently. Upstream 0.10.0's `Device::force_handshake` registers its handshake
+index through the same cleanup as the other three callers.
+
+## Build gating
+
+Privileged kernel-TUN integration tests require the `tun` feature; the module
+is gated accordingly so `aws-lc-rs,device` library tests compile on Linux.
+Upstream 0.10.0 already restricts the batched-send helper to the platforms
+that call it, and 0.9.2 gates the Windows `wintun_bindings` check.
+
+## Receive progress
+
+A full inner IP receive queue must not hold the peer encryption lock: draining
+that queue can require outgoing TCP ACKs through the same peer. The peer and
+device locks are released after authentication and allowed-IP validation,
+before awaiting delivery. Budgets are unchanged. The regression test saturates
+the bounded receive path and checks that reverse traffic still arrives.
+
+## Run the guard
+
+From the core repository, with Go 1.27 on PATH, Rust 1.96.0 and the pinned
+Xray-core checked out at `Xray-core/`:
 
 ```sh
 bash scripts/check-wireguard-adapter-prototype.sh
 ```
 
-The [adapter contract](../../../docs/v07-wireguard-adapter.md) explains the actual
-limits, exclusions and remaining adoption work. Allocation counters describe
-packet storage reservations, not a process RSS measurement or a completed audit.
-
-## PSK ownership patch
-
-Apply [gotatun-psk-hygiene.patch](gotatun-psk-hygiene.patch) after the memory patch.
-It replaces plain owned PSK arrays with a non-Copy, redacted, zeroizing boxed key
-in `Peer`, `PeerMut`, Noise state and inspection snapshots. Constructors and
-explicit clones allocate zero-filled owned storage before copying the secret;
-ownership moves keep that allocation's address. The two handshake KDF calls now
-borrow the key instead of producing a copied optional-array temporary. Replacement
-and removal drop the old zeroizing owner. Set/update/get APIs now use the explicit
-`PresharedKey` type; device/UAPI conversion and existing tests are adapted.
-
-The patch adds `zeroize = 1.8.2` as a direct dependency of GotaTun using the version
-already present in the upstream lockfile. Only that dependency edge is added to
-the lockfile. It adds three tests for stable ownership/independent wiping,
-redacted peer snapshots and Noise key replacement. Existing matching/mismatching
-PSK, one-sided PSK, rekey and peer-update tests remain enabled.
-
-Bounded mobile mode continues to reject UAPI. Its authorized plaintext export
-format and broader UAPI key serialization are outside this runtime's secret
-lifetime guarantee. Caller JSON/string buffers also remain caller-owned; the
-runtime guarantees redaction and cleanup for its decoded key owners, not removal
-of every compiler/crypto temporary or memory locking against swap/core dumps.
-
-The shared guard verifies all five patches with zero fuzz, compares the vendor tree,
-runs all 90 engine tests, and tests PSK TCP/UDP and failed authentication against
-Xray-core v26.7.28. Algorithm code and both upstream reference revisions remain
-unchanged.
-
-## Mobile build patch
-
-Apply [gotatun-mobile-build.patch](gotatun-mobile-build.patch) after the PSK patch. The send-batch
-limit helper is used only by the Linux, Android and Windows implementations.
-Restrict its compilation to those platforms so `-D warnings` does not fail an
-`aarch64-apple-ios` build on an unused helper. Socket behavior is unchanged.
-Privileged kernel-TUN integration tests also require the `tun` feature. Gate
-that module accordingly so Linux can compile the production `ring,device`
-feature set, retaining all device, memory and protocol library tests.
-The Windows branch of `is_fatal_tun_error` names `wintun_bindings`, which is
-an optional dependency of the `tun` feature; that check is gated on the same
-feature so `ring,device` compiles for `x86_64-pc-windows-msvc`.
-
-## Receive backpressure patch
-
-Apply [gotatun-mobile-progress.patch](gotatun-mobile-progress.patch) fourth. A full
-inner IP receive queue must not hold the peer encryption lock: draining that
-queue can require outgoing TCP ACKs through the same peer. Release the peer and
-device locks after authentication/allowed-IP validation, before awaiting delivery.
-Packet and queue budgets are unchanged. The regression test saturates the bounded
-receive path and verifies that reverse traffic still arrives without draining it.
-
-## Oversized Windows datagram patch
-
-Apply [gotatun-windows-oversized-udp.patch](gotatun-windows-oversized-udp.patch)
-last. It is upstream commit
-[`891e2137`](https://github.com/mullvad/gotatun/commit/891e2137bb4b42e50b6af59dfffe51de6494f55c)
-(gotatun 0.10.0) unchanged, the fix for RUSTSEC-2026-0663: on Windows a
-datagram larger than the receive buffer fails with `WSAEMSGSIZE`, and the
-socket's receive returned that error, which ended inbound processing for
-every peer. It now discards the datagram and keeps receiving. Segue's
-runtime supplies its own UDP transport, which carries the same handling
-(`crates/segue-wireguard/src/io.rs`).
+The [adapter contract](../../../docs/v07-wireguard-adapter.md) explains the
+limits and exclusions. Allocation counters describe packet storage
+reservations, not process RSS.

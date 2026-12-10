@@ -1,0 +1,1373 @@
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2006-07-23 18:21:28
++++ b/Cargo.toml	2026-12-10 03:48:51
+@@ -65,6 +65,7 @@
+ daita-uapi = ["daita"]
+ default = ["aws-lc-rs"]
+ device = [
++    "gotatun-noise/memory",
+     "socket",
+     "tokio/net",
+ ]
+@@ -130,6 +131,7 @@
+ 
+ [dependencies.gotatun-packet]
+ version = "0.1.0"
++features = ["memory"]
+ 
+ [dependencies.ip_network]
+ version = "0.4.1"
+diff -ruN a/LICENSE b/LICENSE
+--- a/LICENSE	1969-12-31 16:00:00
++++ b/LICENSE	2026-12-10 03:48:41
+@@ -0,0 +1,373 @@
++Mozilla Public License Version 2.0
++==================================
++
++1. Definitions
++--------------
++
++1.1. "Contributor"
++    means each individual or legal entity that creates, contributes to
++    the creation of, or owns Covered Software.
++
++1.2. "Contributor Version"
++    means the combination of the Contributions of others (if any) used
++    by a Contributor and that particular Contributor's Contribution.
++
++1.3. "Contribution"
++    means Covered Software of a particular Contributor.
++
++1.4. "Covered Software"
++    means Source Code Form to which the initial Contributor has attached
++    the notice in Exhibit A, the Executable Form of such Source Code
++    Form, and Modifications of such Source Code Form, in each case
++    including portions thereof.
++
++1.5. "Incompatible With Secondary Licenses"
++    means
++
++    (a) that the initial Contributor has attached the notice described
++        in Exhibit B to the Covered Software; or
++
++    (b) that the Covered Software was made available under the terms of
++        version 1.1 or earlier of the License, but not also under the
++        terms of a Secondary License.
++
++1.6. "Executable Form"
++    means any form of the work other than Source Code Form.
++
++1.7. "Larger Work"
++    means a work that combines Covered Software with other material, in
++    a separate file or files, that is not Covered Software.
++
++1.8. "License"
++    means this document.
++
++1.9. "Licensable"
++    means having the right to grant, to the maximum extent possible,
++    whether at the time of the initial grant or subsequently, any and
++    all of the rights conveyed by this License.
++
++1.10. "Modifications"
++    means any of the following:
++
++    (a) any file in Source Code Form that results from an addition to,
++        deletion from, or modification of the contents of Covered
++        Software; or
++
++    (b) any new file in Source Code Form that contains any Covered
++        Software.
++
++1.11. "Patent Claims" of a Contributor
++    means any patent claim(s), including without limitation, method,
++    process, and apparatus claims, in any patent Licensable by such
++    Contributor that would be infringed, but for the grant of the
++    License, by the making, using, selling, offering for sale, having
++    made, import, or transfer of either its Contributions or its
++    Contributor Version.
++
++1.12. "Secondary License"
++    means either the GNU General Public License, Version 2.0, the GNU
++    Lesser General Public License, Version 2.1, the GNU Affero General
++    Public License, Version 3.0, or any later versions of those
++    licenses.
++
++1.13. "Source Code Form"
++    means the form of the work preferred for making modifications.
++
++1.14. "You" (or "Your")
++    means an individual or a legal entity exercising rights under this
++    License. For legal entities, "You" includes any entity that
++    controls, is controlled by, or is under common control with You. For
++    purposes of this definition, "control" means (a) the power, direct
++    or indirect, to cause the direction or management of such entity,
++    whether by contract or otherwise, or (b) ownership of more than
++    fifty percent (50%) of the outstanding shares or beneficial
++    ownership of such entity.
++
++2. License Grants and Conditions
++--------------------------------
++
++2.1. Grants
++
++Each Contributor hereby grants You a world-wide, royalty-free,
++non-exclusive license:
++
++(a) under intellectual property rights (other than patent or trademark)
++    Licensable by such Contributor to use, reproduce, make available,
++    modify, display, perform, distribute, and otherwise exploit its
++    Contributions, either on an unmodified basis, with Modifications, or
++    as part of a Larger Work; and
++
++(b) under Patent Claims of such Contributor to make, use, sell, offer
++    for sale, have made, import, and otherwise transfer either its
++    Contributions or its Contributor Version.
++
++2.2. Effective Date
++
++The licenses granted in Section 2.1 with respect to any Contribution
++become effective for each Contribution on the date the Contributor first
++distributes such Contribution.
++
++2.3. Limitations on Grant Scope
++
++The licenses granted in this Section 2 are the only rights granted under
++this License. No additional rights or licenses will be implied from the
++distribution or licensing of Covered Software under this License.
++Notwithstanding Section 2.1(b) above, no patent license is granted by a
++Contributor:
++
++(a) for any code that a Contributor has removed from Covered Software;
++    or
++
++(b) for infringements caused by: (i) Your and any other third party's
++    modifications of Covered Software, or (ii) the combination of its
++    Contributions with other software (except as part of its Contributor
++    Version); or
++
++(c) under Patent Claims infringed by Covered Software in the absence of
++    its Contributions.
++
++This License does not grant any rights in the trademarks, service marks,
++or logos of any Contributor (except as may be necessary to comply with
++the notice requirements in Section 3.4).
++
++2.4. Subsequent Licenses
++
++No Contributor makes additional grants as a result of Your choice to
++distribute the Covered Software under a subsequent version of this
++License (see Section 10.2) or under the terms of a Secondary License (if
++permitted under the terms of Section 3.3).
++
++2.5. Representation
++
++Each Contributor represents that the Contributor believes its
++Contributions are its original creation(s) or it has sufficient rights
++to grant the rights to its Contributions conveyed by this License.
++
++2.6. Fair Use
++
++This License is not intended to limit any rights You have under
++applicable copyright doctrines of fair use, fair dealing, or other
++equivalents.
++
++2.7. Conditions
++
++Sections 3.1, 3.2, 3.3, and 3.4 are conditions of the licenses granted
++in Section 2.1.
++
++3. Responsibilities
++-------------------
++
++3.1. Distribution of Source Form
++
++All distribution of Covered Software in Source Code Form, including any
++Modifications that You create or to which You contribute, must be under
++the terms of this License. You must inform recipients that the Source
++Code Form of the Covered Software is governed by the terms of this
++License, and how they can obtain a copy of this License. You may not
++attempt to alter or restrict the recipients' rights in the Source Code
++Form.
++
++3.2. Distribution of Executable Form
++
++If You distribute Covered Software in Executable Form then:
++
++(a) such Covered Software must also be made available in Source Code
++    Form, as described in Section 3.1, and You must inform recipients of
++    the Executable Form how they can obtain a copy of such Source Code
++    Form by reasonable means in a timely manner, at a charge no more
++    than the cost of distribution to the recipient; and
++
++(b) You may distribute such Executable Form under the terms of this
++    License, or sublicense it under different terms, provided that the
++    license for the Executable Form does not attempt to limit or alter
++    the recipients' rights in the Source Code Form under this License.
++
++3.3. Distribution of a Larger Work
++
++You may create and distribute a Larger Work under terms of Your choice,
++provided that You also comply with the requirements of this License for
++the Covered Software. If the Larger Work is a combination of Covered
++Software with a work governed by one or more Secondary Licenses, and the
++Covered Software is not Incompatible With Secondary Licenses, this
++License permits You to additionally distribute such Covered Software
++under the terms of such Secondary License(s), so that the recipient of
++the Larger Work may, at their option, further distribute the Covered
++Software under the terms of either this License or such Secondary
++License(s).
++
++3.4. Notices
++
++You may not remove or alter the substance of any license notices
++(including copyright notices, patent notices, disclaimers of warranty,
++or limitations of liability) contained within the Source Code Form of
++the Covered Software, except that You may alter any license notices to
++the extent required to remedy known factual inaccuracies.
++
++3.5. Application of Additional Terms
++
++You may choose to offer, and to charge a fee for, warranty, support,
++indemnity or liability obligations to one or more recipients of Covered
++Software. However, You may do so only on Your own behalf, and not on
++behalf of any Contributor. You must make it absolutely clear that any
++such warranty, support, indemnity, or liability obligation is offered by
++You alone, and You hereby agree to indemnify every Contributor for any
++liability incurred by such Contributor as a result of warranty, support,
++indemnity or liability terms You offer. You may include additional
++disclaimers of warranty and limitations of liability specific to any
++jurisdiction.
++
++4. Inability to Comply Due to Statute or Regulation
++---------------------------------------------------
++
++If it is impossible for You to comply with any of the terms of this
++License with respect to some or all of the Covered Software due to
++statute, judicial order, or regulation then You must: (a) comply with
++the terms of this License to the maximum extent possible; and (b)
++describe the limitations and the code they affect. Such description must
++be placed in a text file included with all distributions of the Covered
++Software under this License. Except to the extent prohibited by statute
++or regulation, such description must be sufficiently detailed for a
++recipient of ordinary skill to be able to understand it.
++
++5. Termination
++--------------
++
++5.1. The rights granted under this License will terminate automatically
++if You fail to comply with any of its terms. However, if You become
++compliant, then the rights granted under this License from a particular
++Contributor are reinstated (a) provisionally, unless and until such
++Contributor explicitly and finally terminates Your grants, and (b) on an
++ongoing basis, if such Contributor fails to notify You of the
++non-compliance by some reasonable means prior to 60 days after You have
++come back into compliance. Moreover, Your grants from a particular
++Contributor are reinstated on an ongoing basis if such Contributor
++notifies You of the non-compliance by some reasonable means, this is the
++first time You have received notice of non-compliance with this License
++from such Contributor, and You become compliant prior to 30 days after
++Your receipt of the notice.
++
++5.2. If You initiate litigation against any entity by asserting a patent
++infringement claim (excluding declaratory judgment actions,
++counter-claims, and cross-claims) alleging that a Contributor Version
++directly or indirectly infringes any patent, then the rights granted to
++You by any and all Contributors for the Covered Software under Section
++2.1 of this License shall terminate.
++
++5.3. In the event of termination under Sections 5.1 or 5.2 above, all
++end user license agreements (excluding distributors and resellers) which
++have been validly granted by You or Your distributors under this License
++prior to termination shall survive termination.
++
++************************************************************************
++*                                                                      *
++*  6. Disclaimer of Warranty                                           *
++*  -------------------------                                           *
++*                                                                      *
++*  Covered Software is provided under this License on an "as is"       *
++*  basis, without warranty of any kind, either expressed, implied, or  *
++*  statutory, including, without limitation, warranties that the       *
++*  Covered Software is free of defects, merchantable, fit for a        *
++*  particular purpose or non-infringing. The entire risk as to the     *
++*  quality and performance of the Covered Software is with You.        *
++*  Should any Covered Software prove defective in any respect, You     *
++*  (not any Contributor) assume the cost of any necessary servicing,   *
++*  repair, or correction. This disclaimer of warranty constitutes an   *
++*  essential part of this License. No use of any Covered Software is   *
++*  authorized under this License except under this disclaimer.         *
++*                                                                      *
++************************************************************************
++
++************************************************************************
++*                                                                      *
++*  7. Limitation of Liability                                          *
++*  --------------------------                                          *
++*                                                                      *
++*  Under no circumstances and under no legal theory, whether tort      *
++*  (including negligence), contract, or otherwise, shall any           *
++*  Contributor, or anyone who distributes Covered Software as          *
++*  permitted above, be liable to You for any direct, indirect,         *
++*  special, incidental, or consequential damages of any character      *
++*  including, without limitation, damages for lost profits, loss of    *
++*  goodwill, work stoppage, computer failure or malfunction, or any    *
++*  and all other commercial damages or losses, even if such party      *
++*  shall have been informed of the possibility of such damages. This   *
++*  limitation of liability shall not apply to liability for death or   *
++*  personal injury resulting from such party's negligence to the       *
++*  extent applicable law prohibits such limitation. Some               *
++*  jurisdictions do not allow the exclusion or limitation of           *
++*  incidental or consequential damages, so this exclusion and          *
++*  limitation may not apply to You.                                    *
++*                                                                      *
++************************************************************************
++
++8. Litigation
++-------------
++
++Any litigation relating to this License may be brought only in the
++courts of a jurisdiction where the defendant maintains its principal
++place of business and such litigation shall be governed by laws of that
++jurisdiction, without reference to its conflict-of-law provisions.
++Nothing in this Section shall prevent a party's ability to bring
++cross-claims or counter-claims.
++
++9. Miscellaneous
++----------------
++
++This License represents the complete agreement concerning the subject
++matter hereof. If any provision of this License is held to be
++unenforceable, such provision shall be reformed only to the extent
++necessary to make it enforceable. Any law or regulation which provides
++that the language of a contract shall be construed against the drafter
++shall not be used to construe this License against a Contributor.
++
++10. Versions of the License
++---------------------------
++
++10.1. New Versions
++
++Mozilla Foundation is the license steward. Except as provided in Section
++10.3, no one other than the license steward has the right to modify or
++publish new versions of this License. Each version will be given a
++distinguishing version number.
++
++10.2. Effect of New Versions
++
++You may distribute the Covered Software under the terms of the version
++of the License under which You originally received the Covered Software,
++or under the terms of any subsequent version published by the license
++steward.
++
++10.3. Modified Versions
++
++If you create software not governed by this License, and you want to
++create a new license for such software, you may create and use a
++modified version of this License if you rename the license and remove
++any references to the name of the license steward (except to note that
++such modified license differs from this License).
++
++10.4. Distributing Source Code Form that is Incompatible With Secondary
++Licenses
++
++If You choose to distribute Source Code Form that is Incompatible With
++Secondary Licenses under the terms of this version of the License, the
++notice described in Exhibit B of this License must be attached.
++
++Exhibit A - Source Code Form License Notice
++-------------------------------------------
++
++  This Source Code Form is subject to the terms of the Mozilla Public
++  License, v. 2.0. If a copy of the MPL was not distributed with this
++  file, You can obtain one at https://mozilla.org/MPL/2.0/.
++
++If it is not possible or desirable to put the notice in a particular
++file, then You may include the notice in a location (such as a LICENSE
++file in a relevant directory) where a recipient would be likely to look
++for such a notice.
++
++You may add additional accurate notices of copyright ownership.
++
++Exhibit B - "Incompatible With Secondary Licenses" Notice
++---------------------------------------------------------
++
++  This Source Code Form is "Incompatible With Secondary Licenses", as
++  defined by the Mozilla Public License, v. 2.0.
+diff -ruN a/LICENSE-CLOUDFLARE b/LICENSE-CLOUDFLARE
+--- a/LICENSE-CLOUDFLARE	1969-12-31 16:00:00
++++ b/LICENSE-CLOUDFLARE	2026-12-10 03:48:41
+@@ -0,0 +1,9 @@
++Copyright (c) 2019 Cloudflare, Inc. All rights reserved.
++
++Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
++
++    1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
++    2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
++    3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+diff -ruN a/src/device/builder.rs b/src/device/builder.rs
+--- a/src/device/builder.rs	2006-07-23 18:21:28
++++ b/src/device/builder.rs	2026-12-10 03:48:41
+@@ -47,6 +47,7 @@
+     peers: Vec<Peer>,
+     index_table: Option<IndexTable>,
+     suspended: bool,
++    limits: Option<super::DeviceLimits>,
+ 
+     #[cfg(target_os = "linux")]
+     fwmark: Option<u32>,
+@@ -82,6 +83,7 @@
+             peers: Vec::new(),
+             index_table: None,
+             suspended: false,
++            limits: None,
+             #[cfg(target_os = "linux")]
+             fwmark: None,
+         }
+@@ -109,6 +111,7 @@
+             peers: self.peers,
+             index_table: self.index_table,
+             suspended: self.suspended,
++            limits: self.limits,
+             #[cfg(target_os = "linux")]
+             fwmark: self.fwmark,
+         }
+@@ -185,6 +188,7 @@
+             peers: self.peers,
+             index_table: self.index_table,
+             suspended: self.suspended,
++            limits: self.limits,
+             #[cfg(target_os = "linux")]
+             fwmark: self.fwmark,
+         }
+@@ -192,6 +196,11 @@
+ }
+ 
+ impl<X, Y, Z> DeviceBuilder<X, Y, Z> {
++    /// Opt into immutable mobile limits. Validation precedes any socket/I/O.
++    pub fn with_limits(mut self, limits: super::DeviceLimits) -> Self {
++        self.limits = Some(limits);
++        self
++    }
+     /// Set the private key of the device.
+     pub fn with_private_key(mut self, private_key: StaticSecret) -> Self {
+         self.private_key = Some(private_key);
+@@ -268,6 +277,29 @@
+     /// Errors if the UDP socket cannot be bound.
+     #[cfg_attr(feature = "daita", doc = "Errors if DAITA initialization fails.")]
+     pub async fn build(self) -> Result<Device<(Udp, TunTx, TunRx)>, Error> {
++        if let Some(limits) = &self.limits {
++            if !limits.is_valid() {
++                return Err(Error::InvalidMemoryLimits);
++            }
++            if self.private_key.is_none()
++                || self.peers.is_empty()
++                || self.peers.len() > limits.max_peers
++                || self
++                    .peers
++                    .iter()
++                    .map(|p| p.allowed_ips.len())
++                    .sum::<usize>()
++                    > limits.max_allowed_ips
++                || self.uapi.is_some()
++                || self.index_table.is_some()
++                || cfg!(feature = "daita")
++                || cfg!(feature = "tun")
++                || self.peers.iter().any(|p| p.danger_timer_params.is_some())
++            {
++                return Err(Error::InvalidMemoryLimits);
++            }
++        }
++
+         validate_peers(&self.peers)?;
+ 
+         #[cfg(target_os = "linux")]
+@@ -291,6 +323,11 @@
+             port: self.port,
+             connection: None,
+             suspended: self.suspended,
++            memory: self.limits.clone().map(super::MemoryBudget::new),
++            packet_pool: self
++                .limits
++                .as_ref()
++                .map(|l| crate::packet::PacketBufPool::new_lazy(l.cached_pool_packets)),
+             fatal_error: watch::Sender::new(None),
+         };
+ 
+diff -ruN a/src/device/configure.rs b/src/device/configure.rs
+--- a/src/device/configure.rs	2006-07-23 18:21:28
++++ b/src/device/configure.rs	2026-12-10 03:48:41
+@@ -482,6 +482,9 @@
+         f: impl AsyncFnOnce(&mut DeviceWrite<T>) -> X,
+     ) -> Result<X, Error> {
+         let mut state = self.inner.write().await;
++        if state.memory.is_some() {
++            return Err(Error::BoundedConfigurationImmutable);
++        }
+         let mut configurator = DeviceWrite {
+             device: &mut state,
+             reconfigure: Reconfigure::No,
+diff -ruN a/src/device/memory_tests.rs b/src/device/memory_tests.rs
+--- a/src/device/memory_tests.rs	1969-12-31 16:00:00
++++ b/src/device/memory_tests.rs	2026-12-10 03:48:41
+@@ -0,0 +1,278 @@
++// SPDX-License-Identifier: MPL-2.0
++//! No sockets, system TUN or remote traffic: exercise real device workers with bounded adapters.
++use super::{Device, DeviceBuilder, DeviceLimits, DeviceState, Error, Peer};
++use crate::{
++    packet::{Ip, Packet, PacketBufPool},
++    tun::{IpRecv, IpSend, MtuWatcher},
++    udp::{UdpRecv, UdpSend, UdpTransportFactory, UdpTransportFactoryParams},
++    x25519::{PublicKey, StaticSecret},
++};
++use std::{
++    future::pending,
++    io,
++    net::{Ipv4Addr, SocketAddr},
++    sync::{
++        Arc,
++        atomic::{AtomicBool, AtomicUsize, Ordering},
++    },
++    time::Duration,
++};
++use tokio::{
++    sync::{Notify, mpsc},
++    time::{sleep, timeout},
++};
++
++#[derive(Default)]
++struct State {
++    binds: AtomicUsize,
++    consumed: AtomicUsize,
++    writes: AtomicUsize,
++    blocked: AtomicBool,
++    wake: Notify,
++}
++struct Factory(Arc<State>);
++#[derive(Clone)]
++struct Udp(Arc<State>);
++impl UdpTransportFactory for Factory {
++    type Send = Udp;
++    type Recv = Udp;
++    async fn bind(&mut self, _: &UdpTransportFactoryParams) -> io::Result<(Udp, Udp)> {
++        self.0.binds.fetch_add(1, Ordering::SeqCst);
++        Ok((Udp(self.0.clone()), Udp(self.0.clone())))
++    }
++}
++impl UdpSend for Udp {
++    type SendManyBuf = ();
++    async fn send_to(&self, _packet: Packet, _: SocketAddr) -> io::Result<()> {
++        while self.0.blocked.load(Ordering::SeqCst) {
++            self.0.wake.notified().await;
++        }
++        self.0.writes.fetch_add(1, Ordering::SeqCst);
++        Ok(())
++    }
++    // A maliciously large batching hint must not preallocate this much storage.
++    fn max_number_of_packets_to_send(&self) -> usize {
++        usize::MAX
++    }
++}
++impl UdpRecv for Udp {
++    type RecvManyBuf = ();
++    async fn recv_from(&mut self, _: &mut PacketBufPool) -> io::Result<(Packet, SocketAddr)> {
++        pending().await
++    }
++    async fn recv_many_from(
++        &mut self,
++        _: &mut (),
++        _: &mut PacketBufPool,
++        _: &mut Vec<(Packet, SocketAddr)>,
++    ) -> io::Result<()> {
++        panic!("bounded device must receive single packets")
++    }
++}
++struct IpTx;
++struct IpRx(mpsc::Receiver<Packet<Ip>>, Arc<State>);
++impl IpSend for IpTx {
++    async fn send(&mut self, _: Packet<Ip>) -> io::Result<()> {
++        Ok(())
++    }
++}
++impl IpRecv for IpRx {
++    async fn recv<'a>(
++        &'a mut self,
++        _: &mut PacketBufPool,
++    ) -> io::Result<impl Iterator<Item = Packet<Ip>> + 'a> {
++        let packet = self
++            .0
++            .recv()
++            .await
++            .ok_or_else(|| io::Error::other("closed"))?;
++        self.1.consumed.fetch_add(1, Ordering::SeqCst);
++        Ok(std::iter::once(packet))
++    }
++    fn mtu(&self) -> MtuWatcher {
++        MtuWatcher::new(1420)
++    }
++}
++type TestDevice = Device<(Factory, IpTx, IpRx)>;
++fn builder(state: Arc<State>) -> (DeviceBuilder<Factory, IpTx, IpRx>, mpsc::Sender<Packet<Ip>>) {
++    let (tx, rx) = mpsc::channel(8);
++    let builder = DeviceBuilder::new()
++        .with_udp(Factory(state.clone()))
++        .with_ip_pair(IpTx, IpRx(rx, state))
++        .with_private_key(StaticSecret::from([0x42; 32]))
++        .with_peer(
++            Peer::new(PublicKey::from(&StaticSecret::from([0x53; 32])))
++                .with_endpoint((Ipv4Addr::LOCALHOST, 51820).into())
++                .with_allowed_ip("0.0.0.0/0".parse().unwrap()),
++        )
++        .with_limits(DeviceLimits::mobile());
++    (builder, tx)
++}
++async fn drained(device: &TestDevice) {
++    timeout(Duration::from_secs(3), async {
++        loop {
++            if device.memory_snapshot().await.unwrap().reservations == 0 {
++                break;
++            }
++            sleep(Duration::from_millis(1)).await;
++        }
++    })
++    .await
++    .expect("all engine reservations must be released");
++}
++
++#[tokio::test]
++async fn unreachable_peer_flood_and_repeated_suspend_release_memory() {
++    timeout(Duration::from_secs(20), async {
++        let state = Arc::new(State::default());
++        let (builder, tx) = builder(state.clone());
++        let device = builder.build().await.unwrap();
++        let mut accepted = 0;
++        for generation in 0..5 {
++            for _ in 0..10_000 {
++                tx.send(super::tests::mock::packet([0; 1400]))
++                    .await
++                    .unwrap();
++                accepted += 1;
++            }
++            while state.consumed.load(Ordering::SeqCst) < accepted {
++                tokio::task::yield_now().await;
++            }
++            // Wait until the final input has passed the worker into the peer queue.
++            timeout(Duration::from_secs(3), async {
++                loop {
++                    let stats = device.memory_snapshot().await.unwrap();
++                    if stats.pending_packets == 8 && stats.reservations == 8 {
++                        break;
++                    }
++                    sleep(Duration::from_millis(1)).await;
++                }
++            })
++            .await
++            .unwrap();
++            let stats = device.memory_snapshot().await.unwrap();
++            assert!(stats.peak_reservations <= 64);
++            assert_eq!(stats.peak_pending_packets, 8);
++            assert!(stats.pending_drops >= (generation + 1) * (10_000 - 8));
++            device.suspend().await;
++            drained(&device).await;
++            assert!(device.inner.read().await.peers_by_idx.lock().is_empty());
++            device.resume().await.unwrap();
++            assert_eq!(state.binds.load(Ordering::SeqCst), generation as usize + 2);
++        }
++        assert!(matches!(
++            device
++                .write(async |_| panic!("immutable callback must not execute"))
++                .await,
++            Err(Error::BoundedConfigurationImmutable)
++        ));
++        // Stop with another state owner retained, as a core diagnostic handle might do.
++        let inner = device.inner.clone();
++        Device::stop_inner(inner.clone()).await;
++        drained(&device).await;
++        device.stop().await;
++        assert_eq!(
++            inner
++                .read()
++                .await
++                .memory
++                .as_ref()
++                .unwrap()
++                .snapshot()
++                .reservations,
++            0
++        );
++    })
++    .await
++    .unwrap();
++}
++
++#[tokio::test]
++async fn blocked_udp_queue_cancellation_releases_every_lease() {
++    let memory = super::memory::MemoryBudget::new(DeviceLimits::mobile());
++    let state = Arc::new(State::default());
++    state.blocked.store(true, Ordering::SeqCst);
++    let udp = crate::udp::buffer::BufferedUdpSend::with_memory(
++        16,
++        Udp(state.clone()),
++        Some(memory.clone()),
++    );
++    let sender = tokio::spawn(async move {
++        for _ in 0..10_000 {
++            udp.send_to(
++                Packet::copy_from(&[0; 1420][..]),
++                (Ipv4Addr::LOCALHOST, 1).into(),
++            )
++            .await
++            .unwrap();
++        }
++    });
++    sleep(Duration::from_millis(30)).await;
++    let stats = memory.snapshot();
++    assert!(
++        stats.reservations >= 17 && stats.reservations <= 34,
++        "{stats:?}"
++    );
++    assert_eq!(state.writes.load(Ordering::SeqCst), 0);
++    sender.abort();
++    assert!(sender.await.unwrap_err().is_cancelled());
++    timeout(Duration::from_secs(3), async {
++        while memory.snapshot().reservations != 0 {
++            sleep(Duration::from_millis(1)).await;
++        }
++    })
++    .await
++    .unwrap();
++}
++
++#[tokio::test]
++async fn invalid_limits_and_peer_count_fail_before_bind() {
++    for case in 0..5 {
++        let state = Arc::new(State::default());
++        let (mut builder, _tx) = builder(state.clone());
++        let mut limits = DeviceLimits::mobile();
++        match case {
++            0 => limits.io_queue_packets = 0,
++            1 => limits.packet_reservations = 0,
++            2 => limits.max_ip_packet_size = usize::MAX,
++            3 => limits.pending_packets = 64,
++            _ => {
++                limits.max_peers = 1;
++                builder =
++                    builder.with_peer(Peer::new(PublicKey::from(&StaticSecret::from([0x64; 32]))));
++            }
++        }
++        assert!(matches!(
++            builder.with_limits(limits).build().await,
++            Err(Error::InvalidMemoryLimits)
++        ));
++        assert_eq!(state.binds.load(Ordering::SeqCst), 0);
++    }
++}
++
++#[tokio::test]
++async fn handshake_index_map_prunes_expired_entries_without_waiting_for_timer() {
++    let (builder, _tx) = builder(Arc::new(State::default()));
++    let device = builder.suspended(true).build().await.unwrap();
++    let state = device.inner.read().await;
++    let peer = state.peers.values().next().unwrap();
++    let mut peer_state = peer.lock().await;
++    for _ in 0..10_000 {
++        let packet = peer_state
++            .tunnel
++            .format_handshake_initiation(true)
++            .unwrap()
++            .into();
++        DeviceState::<(Factory, IpTx, IpRx)>::register_handshake_idx(
++            &state.index_table,
++            &state.peers_by_idx,
++            &packet,
++            peer,
++        );
++        // Noise retains both the current and previous handshake.
++        assert!(state.peers_by_idx.lock().len() <= 2);
++    }
++    drop(peer_state);
++    drop(state);
++    device.stop().await;
++}
+diff -ruN a/src/device/mod.rs b/src/device/mod.rs
+--- a/src/device/mod.rs	2006-07-23 18:21:28
++++ b/src/device/mod.rs	2026-12-10 03:48:41
+@@ -16,7 +16,7 @@
+ pub mod configure;
+ #[cfg(feature = "daita")]
+ pub mod daita;
+-#[cfg(test)]
++#[cfg(all(test, feature = "tun"))]
+ mod integration_tests;
+ mod peer;
+ mod peer_state;
+@@ -55,8 +55,13 @@
+ #[cfg(feature = "tun")]
+ pub use crate::device::transports::DefaultDeviceTransports;
+ pub use crate::device::transports::DeviceTransports;
++pub use crate::packet::memory;
+ pub use builder::DeviceBuilder;
+ pub use peer::Peer;
++#[cfg(test)]
++mod memory_tests;
++use memory::MemoryBudget;
++pub use memory::{DeviceLimits, MemorySnapshot};
+ 
+ /// The number of handshakes per second to tolerate before using cookies
+ const HANDSHAKE_RATE_LIMIT: u64 = 100;
+@@ -68,6 +73,10 @@
+ #[derive(Debug, thiserror::Error)]
+ #[non_exhaustive]
+ pub enum Error {
++    #[error("invalid bounded-device memory configuration")]
++    InvalidMemoryLimits,
++    #[error("bounded device configuration is immutable; rebuild the device")]
++    BoundedConfigurationImmutable,
+     /// Multiple peers have the same public key
+     #[error("Multiple peers have the same public key")]
+     DuplicatePeer,
+@@ -138,6 +147,8 @@
+     peers_by_ip: AllowedIps<Arc<Mutex<PeerState>>>,
+     peers_by_idx: parking_lot::Mutex<HashMap<u32, Arc<Mutex<PeerState>>>>,
+     index_table: IndexTable,
++    memory: Option<MemoryBudget>,
++    packet_pool: Option<PacketBufPool>,
+ 
+     rate_limiter: Option<Arc<RateLimiter>>,
+ 
+@@ -186,7 +197,14 @@
+             return Ok(());
+         }
+ 
+-        let pool = PacketBufPool::new_lazy(MAX_PACKET_BUFS);
++        let memory = device.memory.clone();
++        let capacity = memory
++            .as_ref()
++            .map_or(MAX_PACKET_BUFS, |m| m.limits().io_queue_packets);
++        let pool = device
++            .packet_pool
++            .clone()
++            .unwrap_or_else(|| PacketBufPool::new_lazy(MAX_PACKET_BUFS));
+ 
+         // clean up existing connection
+         if let Some(conn) = device.connection.take() {
+@@ -201,16 +219,19 @@
+         }
+ 
+         let (buffered_ip_tx, buffered_ip_rx) = crate::tun::buffer::channel(
+-            MAX_PACKET_BUFS,
++            capacity,
++            memory.clone(),
+             pool.clone(),
+             Arc::clone(&device.tun_tx),
+             Arc::clone(&device.tun_rx),
+         )
+         .await;
+ 
+-        let buffered_udp_tx = BufferedUdpSend::new(MAX_PACKET_BUFS, udp_tx.clone());
++        let buffered_udp_tx =
++            BufferedUdpSend::with_memory(capacity, udp_tx.clone(), memory.clone());
+ 
+-        let buffered_udp_rx = BufferedUdpReceive::new(MAX_PACKET_BUFS, udp_rx, pool.clone());
++        let buffered_udp_rx =
++            BufferedUdpReceive::with_memory(capacity, udp_rx, pool.clone(), memory.clone());
+ 
+         // Start DAITA/hooks tasks
+         #[cfg(feature = "daita")]
+@@ -275,6 +296,15 @@
+ }
+ 
+ impl<T: DeviceTransports> Device<T> {
++    /// Packet admission counters for bounded devices.
++    pub async fn memory_snapshot(&self) -> Option<MemorySnapshot> {
++        self.inner
++            .read()
++            .await
++            .memory
++            .as_ref()
++            .map(MemoryBudget::snapshot)
++    }
+     /// Stop tunneling traffic and shut down the [`Device`].
+     pub async fn stop(self) {
+         Self::stop_inner(self.inner.clone()).await
+@@ -292,6 +322,10 @@
+         if let Some(connection) = device.connection.take() {
+             connection.stop().await;
+         }
++        for peer in device.peers.values() {
++            peer.lock().await.reset();
++        }
++        device.peers_by_idx.lock().clear();
+     }
+ 
+     /// Suspend the device, stopping all tunnel activity.
+@@ -320,6 +354,10 @@
+             connection.stop().await;
+         }
+ 
++        for peer in device.peers.values() {
++            peer.lock().await.reset();
++        }
++        device.peers_by_idx.lock().clear();
+         device.suspended = true;
+     }
+ 
+@@ -381,7 +419,12 @@
+ 
+             if let Some((packet, endpoint_addr)) = initiation {
+                 let packet = WgKind::from(packet);
+-                DeviceState::<T>::register_handshake_idx(&device.peers_by_idx, &packet, peer_arc);
++                DeviceState::<T>::register_handshake_idx(
++                    &device.index_table,
++                    &device.peers_by_idx,
++                    &packet,
++                    peer_arc,
++                );
+                 drop(peer);
+ 
+                 // NOTE: Like `handle_timers`, this does not trigger DAITA events.
+@@ -489,7 +532,9 @@
+             rate_limiter,
+         );
+ 
+-        if let Some(timer_params) = peer_builder.danger_timer_params {
++        tunn.set_memory_budget(self.memory.clone());
++
++        if let Some(timer_params) = peer_builder.danger_timer_params.clone() {
+             tunn.dangerously_set_timer_params(timer_params);
+         }
+ 
+@@ -545,7 +590,11 @@
+             return Reconfigure::No;
+         }
+ 
+-        let rate_limiter = Arc::new(RateLimiter::new(&public_key, HANDSHAKE_RATE_LIMIT));
++        let mut limiter = RateLimiter::new(&public_key, HANDSHAKE_RATE_LIMIT);
++        if let Some(memory) = &self.memory {
++            limiter.set_source_limit(memory.limits().rate_limit_sources);
++        }
++        let rate_limiter = Arc::new(limiter);
+ 
+         for peer in self.peers.values_mut() {
+             peer.lock().await.tunnel.set_static_private(
+@@ -594,6 +643,7 @@
+ 
+     /// If `packet` is a handshake init or response, register its `sender_idx` in `peers_by_idx`.
+     fn register_handshake_idx(
++        index_table: &IndexTable,
+         peers_by_idx: &parking_lot::Mutex<HashMap<u32, Arc<Mutex<PeerState>>>>,
+         packet: &WgKind,
+         peer: &Arc<Mutex<PeerState>>,
+@@ -603,7 +653,9 @@
+             WgKind::HandshakeResp(p) => p.sender_idx.get(),
+             _ => return,
+         };
+-        peers_by_idx.lock().insert(sender_idx, Arc::clone(peer));
++        let mut entries = peers_by_idx.lock();
++        entries.retain(|idx, _| index_table.in_use(*idx));
++        entries.insert(sender_idx, Arc::clone(peer));
+     }
+ 
+     #[instrument(level = Level::TRACE, skip_all)]
+@@ -644,7 +696,12 @@
+                 match p.update_timers() {
+                     Ok(Some(packet)) => {
+                         // Register sender_idx from outgoing handshake packets
+-                        Self::register_handshake_idx(&device.peers_by_idx, &packet, peer);
++                        Self::register_handshake_idx(
++                            &device.index_table,
++                            &device.peers_by_idx,
++                            &packet,
++                            peer,
++                        );
+ 
+                         drop(p);
+ 
+@@ -745,7 +802,12 @@
+                 // Flush pending queue
+                 TunnResult::WriteToNetwork(packet) => {
+                     // Register sender_idx from outgoing handshake packets
+-                    Self::register_handshake_idx(&device_guard.peers_by_idx, &packet, &peer_arc);
++                    Self::register_handshake_idx(
++                        &device_guard.index_table,
++                        &device_guard.peers_by_idx,
++                        &packet,
++                        &peer_arc,
++                    );
+ 
+                     // TODO: does this end up with the packets being out-of-order?
+                     let packets =
+@@ -804,6 +866,12 @@
+                         continue;
+                     }
+ 
++                    // A full inner receive queue may need outgoing traffic
++                    // (TCP ACKs in particular) before it can drain. Never keep
++                    // the encryption or device lock across that backpressure.
++                    // Authentication and allowed-IP ownership are checked above.
++                    drop(peer);
++                    drop(device_guard);
+                     if let Err(e) = tun_tx.send(packet).await {
+                         tracing::trace!("buffered_tun_send.send failed");
+                         return Err(Error::IoError(e));
+@@ -888,7 +956,12 @@
+                 };
+ 
+                 // Register sender_idx from outgoing handshake packets
+-                Self::register_handshake_idx(&device_guard.peers_by_idx, &packet, &peer_arc);
++                Self::register_handshake_idx(
++                    &device_guard.index_table,
++                    &device_guard.peers_by_idx,
++                    &packet,
++                    &peer_arc,
++                );
+ 
+                 #[cfg(feature = "daita")]
+                 let packet = match daita {
+diff -ruN a/src/device/tests/mock.rs b/src/device/tests/mock.rs
+--- a/src/device/tests/mock.rs	2006-07-23 18:21:28
++++ b/src/device/tests/mock.rs	2026-12-10 03:48:41
+@@ -47,6 +47,12 @@
+ pub const TUN_MTU: u16 = 1360;
+ 
+ pub async fn device_pair() -> (MockDevice, MockDevice, MockEavesdropper) {
++    device_pair_with_limits(None).await
++}
++
++pub async fn device_pair_with_limits(
++    limits: Option<crate::device::DeviceLimits>,
++) -> (MockDevice, MockDevice, MockEavesdropper) {
+     let (mock_tun_a, mock_app_tx_a, mock_app_rx_a) = mock_tun();
+     let (mock_tun_b, mock_app_tx_b, mock_app_rx_b) = mock_tun();
+ 
+@@ -137,29 +143,33 @@
+         .with_endpoint((endpoint_b, port).into())
+         .with_allowed_ip(Ipv4Network::new(Ipv4Addr::UNSPECIFIED, 0).unwrap().into());
+ 
+-    let device_a = DeviceBuilder::new()
++    let builder_a = DeviceBuilder::new()
+         .with_private_key(privkey_a)
+         .with_ip(mock_tun_a.clone())
+         .with_udp(udp_alice)
+         .with_listen_port(port) // TODO: is this necessary?
+-        .with_peer(peer_b)
+-        .with_index_table(IndexTable::from_rng(StdRng::seed_from_u64(
++        .with_peer(peer_b);
++    let builder_a = match limits.clone() {
++        Some(limits) => builder_a.with_limits(limits),
++        None => builder_a.with_index_table(IndexTable::from_rng(StdRng::seed_from_u64(
+             ALICE_INDEX_SEED,
+-        )))
+-        .build()
+-        .await
+-        .expect("create mock device");
++        ))),
++    };
++    let device_a = builder_a.build().await.expect("create mock device");
+ 
+-    let device_b = DeviceBuilder::new()
++    let builder_b = DeviceBuilder::new()
+         .with_private_key(privkey_b)
+         .with_ip(mock_tun_b.clone())
+         .with_udp(udp_bob)
+         .with_listen_port(port) // TODO: is this necessary?
+-        .with_peer(peer_a)
+-        .with_index_table(IndexTable::from_rng(StdRng::seed_from_u64(BOB_INDEX_SEED)))
+-        .build()
+-        .await
+-        .expect("create mock device");
++        .with_peer(peer_a);
++    let builder_b = match limits {
++        Some(limits) => builder_b.with_limits(limits),
++        None => {
++            builder_b.with_index_table(IndexTable::from_rng(StdRng::seed_from_u64(BOB_INDEX_SEED)))
++        }
++    };
++    let device_b = builder_b.build().await.expect("create mock device");
+ 
+     let alice = MockDevice {
+         device: device_a,
+diff -ruN a/src/device/tests.rs b/src/device/tests.rs
+--- a/src/device/tests.rs	2006-07-23 18:21:28
++++ b/src/device/tests.rs	2026-12-10 03:48:41
+@@ -758,3 +758,30 @@
+         eavesdrop
+     };
+ }
++
++/// Backpressure at the inner IP reader must not retain the peer encryption lock.
++#[tokio::test]
++async fn stalled_tun_does_not_block_peer_send() {
++    let mut limits = crate::device::DeviceLimits::mobile();
++    limits.io_queue_packets = 1;
++    let (mut alice, bob, _eve) = mock::device_pair_with_limits(Some(limits)).await;
++    alice.app_tx.send(mock::packet(b"establish")).await;
++    let mut bob = bob;
++    timeout(Duration::from_secs(2), bob.app_rx.recv())
++        .await
++        .unwrap();
++
++    // Leave the application receive queue full, including its bounded adapter.
++    for _ in 0..8 {
++        alice.app_tx.send(mock::packet(b"blocked download")).await;
++    }
++    sleep(Duration::from_millis(50)).await;
++    let reverse = mock::packet(b"upload must remain live");
++    bob.app_tx.send(reverse.clone()).await;
++    let received = timeout(Duration::from_secs(1), alice.app_rx.recv())
++        .await
++        .expect("stalled receive held the peer lock and blocked outgoing traffic");
++    assert_eq!(received.as_bytes(), reverse.as_bytes());
++    alice.device.stop().await;
++    bob.device.stop().await;
++}
+diff -ruN a/src/tun/buffer.rs b/src/tun/buffer.rs
+--- a/src/tun/buffer.rs	2006-07-23 18:21:28
++++ b/src/tun/buffer.rs	2026-12-10 03:48:41
+@@ -11,6 +11,7 @@
+ 
+ //! Generic buffered IP send and receive implementations.
+ 
++use crate::packet::memory::MemoryBudget;
+ use std::{io, sync::Arc, time::Duration};
+ 
+ use crate::{
+@@ -34,13 +35,14 @@
+ /// Panics if one of the locks is already taken.
+ pub async fn channel<S: IpSend, R: IpRecv>(
+     capacity: usize,
++    memory: Option<MemoryBudget>,
+     pool: PacketBufPool,
+     send: Arc<Mutex<S>>,
+     recv: Arc<Mutex<R>>,
+ ) -> (BufferedIpSend, BufferedIpRecv<R>) {
+     let token = CancellationToken::new();
+-    let buffer_send = BufferedIpSend::new(capacity, send, token.clone());
+-    let buffer_recv = BufferedIpRecv::new(capacity, pool, recv, token).await;
++    let buffer_send = BufferedIpSend::new(capacity, send, token.clone(), memory.clone());
++    let buffer_recv = BufferedIpRecv::new(capacity, pool, recv, token, memory).await;
+     (buffer_send, buffer_recv)
+ }
+ 
+@@ -50,6 +52,7 @@
+ /// processed on another task. This means [`IpSend::send`] won't block unless the channel is full.
+ #[derive(Clone)]
+ pub struct BufferedIpSend {
++    memory: Option<MemoryBudget>,
+     tx: mpsc::Sender<Packet<Ip>>,
+     _task: Arc<Task>,
+ }
+@@ -63,7 +66,12 @@
+     ///
+     /// # Panics
+     /// Panics if the lock is already taken.
+-    fn new<I: IpSend>(capacity: usize, inner: Arc<Mutex<I>>, token: CancellationToken) -> Self {
++    fn new<I: IpSend>(
++        capacity: usize,
++        inner: Arc<Mutex<I>>,
++        token: CancellationToken,
++        memory: Option<MemoryBudget>,
++    ) -> Self {
+         let (tx, mut rx) = mpsc::channel::<Packet<Ip>>(capacity);
+ 
+         let drop_guard = token.clone().drop_guard();
+@@ -91,6 +99,7 @@
+         });
+ 
+         Self {
++            memory,
+             tx,
+             _task: Arc::new(task),
+         }
+@@ -99,6 +108,20 @@
+ 
+ impl IpSend for BufferedIpSend {
+     async fn send(&mut self, packet: Packet<Ip>) -> io::Result<()> {
++        let packet = if let Some(memory) = &self.memory {
++            let Some(packet) = memory.admit(
++                packet.into_bytes(),
++                memory.limits().max_ip_packet_size,
++                false,
++            ) else {
++                return Ok(());
++            };
++            packet
++                .try_into_ip()
++                .expect("IP packet remains valid after normalization")
++        } else {
++            packet
++        };
+         self.tx
+             .send(packet)
+             .await
+@@ -112,6 +135,7 @@
+ /// This will spawn a background task that continuously calls [`IpRecv::recv`] until the buffer is
+ /// full. Any call to [`IpRecv::recv`] on _this_ object will not block unless the buffer is empty.
+ pub struct BufferedIpRecv<I> {
++    bounded: bool,
+     rx: mpsc::Receiver<Packet<Ip>>,
+     rx_packet_buf: Vec<Packet<Ip>>,
+     _task: Arc<Task>,
+@@ -130,7 +154,9 @@
+         mut pool: PacketBufPool,
+         inner: Arc<Mutex<I>>,
+         token: CancellationToken,
++        memory: Option<MemoryBudget>,
+     ) -> Self {
++        let bounded = memory.is_some();
+         let (tx, rx) = mpsc::channel::<Packet<Ip>>(capacity);
+ 
+         // We use a timeout instead of a try_lock().expect() because there may still be an old
+@@ -149,6 +175,20 @@
+                 match inner.recv(&mut pool).await {
+                     Ok(packets) => {
+                         for packet in packets {
++                            let packet = if let Some(memory) = &memory {
++                                let Some(packet) = memory.admit(
++                                    packet.into_bytes(),
++                                    memory.limits().max_ip_packet_size,
++                                    false,
++                                ) else {
++                                    continue;
++                                };
++                                packet
++                                    .try_into_ip()
++                                    .expect("IP packet remains valid after normalization")
++                            } else {
++                                packet
++                            };
+                             if tx.send(packet).await.is_err() {
+                                 return;
+                             }
+@@ -170,6 +210,7 @@
+         });
+ 
+         Self {
++            bounded,
+             rx,
+             rx_packet_buf: vec![],
+             _task: Arc::new(task),
+@@ -184,7 +225,11 @@
+         &'a mut self,
+         _pool: &mut PacketBufPool,
+     ) -> io::Result<impl Iterator<Item = Packet<Ip>> + 'a> {
+-        let max_n = self.rx.max_capacity();
++        let max_n = if self.bounded {
++            1
++        } else {
++            self.rx.max_capacity()
++        };
+         let n = self.rx.recv_many(&mut self.rx_packet_buf, max_n).await;
+         if n == 0 {
+             // Channel is closed
+diff -ruN a/src/udp/buffer.rs b/src/udp/buffer.rs
+--- a/src/udp/buffer.rs	2006-07-23 18:21:28
++++ b/src/udp/buffer.rs	2026-12-10 03:48:41
+@@ -16,6 +16,7 @@
+ use futures::{FutureExt, select};
+ use tokio::{io, sync::mpsc};
+ 
++use crate::packet::memory::{MemoryBudget, is_control};
+ use crate::packet::{Packet, PacketBufPool};
+ use crate::task::Task;
+ use crate::udp::{UdpRecv, UdpSend};
+@@ -28,6 +29,7 @@
+ #[derive(Clone)]
+ pub struct BufferedUdpSend {
+     _send_task: Arc<Task>,
++    memory: Option<MemoryBudget>,
+ 
+     /// Channel where IPv4 packets are sent to `_send_task`
+     send_tx_v4: mpsc::Sender<(Packet, SocketAddr)>,
+@@ -38,7 +40,12 @@
+ 
+ impl BufferedUdpSend {
+     /// Wrap a [`UdpSend`] into a [`BufferedUdpSend`] with `capacity`.
+-    pub fn new(capacity: usize, udp_tx: impl UdpSend + 'static) -> Self {
++    pub(crate) fn with_memory(
++        capacity: usize,
++        udp_tx: impl UdpSend + 'static,
++        memory: Option<MemoryBudget>,
++    ) -> Self {
++        let bounded = memory.is_some();
+         let (send_tx_v4, mut send_rx_v4) = mpsc::channel::<(Packet, SocketAddr)>(capacity);
+         let (send_tx_v6, mut send_rx_v6) = mpsc::channel::<(Packet, SocketAddr)>(capacity);
+ 
+@@ -46,6 +53,11 @@
+             let mut buf_v4 = vec![];
+             let mut buf_v6 = vec![];
+             let max_packet_count = udp_tx.max_number_of_packets_to_send();
++            let max_packet_count = if bounded {
++                max_packet_count.clamp(1, capacity)
++            } else {
++                max_packet_count
++            };
+             let mut send_many_buf = Default::default();
+ 
+             loop {
+@@ -84,6 +96,7 @@
+ 
+         Self {
+             _send_task: Arc::new(send_task),
++            memory,
+             send_tx_v4,
+             send_tx_v6,
+         }
+@@ -94,6 +107,16 @@
+     type SendManyBuf = ();
+ 
+     async fn send_to(&self, packet: Packet, destination: SocketAddr) -> io::Result<()> {
++        let packet = if let Some(memory) = &self.memory {
++            let control = is_control(&packet);
++            let Some(packet) = memory.admit(packet, memory.limits().max_udp_packet_size, control)
++            else {
++                return Ok(());
++            };
++            packet
++        } else {
++            packet
++        };
+         let tx = match destination {
+             SocketAddr::V4(..) => &self.send_tx_v4,
+             SocketAddr::V6(..) => &self.send_tx_v6,
+@@ -125,10 +148,11 @@
+ 
+ impl BufferedUdpReceive {
+     /// Wrap a [`UdpRecv`] into a [`BufferedUdpReceive`] with `capacity`.
+-    pub fn new(
++    pub(crate) fn with_memory(
+         capacity: usize,
+         mut udp_rx: impl UdpRecv + 'static,
+         mut recv_pool: PacketBufPool,
++        memory: Option<MemoryBudget>,
+     ) -> Self {
+         let (recv_tx, recv_rx) = mpsc::channel(capacity);
+ 
+@@ -137,6 +161,25 @@
+             let mut packet_bufs = vec![];
+ 
+             loop {
++                if let Some(memory) = &memory {
++                    let (packet, src) = match udp_rx.recv_from(&mut recv_pool).await {
++                        Ok(received) => received,
++                        Err(err) => {
++                            let _ = recv_tx.send(Err(err)).await;
++                            return;
++                        }
++                    };
++                    let control = is_control(&packet);
++                    let Some(packet) =
++                        memory.admit(packet, memory.limits().max_udp_packet_size, control)
++                    else {
++                        continue;
++                    };
++                    if recv_tx.send(Ok((packet, src))).await.is_err() {
++                        return;
++                    }
++                    continue;
++                }
+                 // Read packets from the socket.
+                 if let Err(err) = udp_rx
+                     .recv_many_from(&mut recv_many_buf, &mut recv_pool, &mut packet_bufs)

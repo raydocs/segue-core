@@ -42,6 +42,7 @@ use crate::device::uapi::command::SetUnset;
 use crate::serialization::KeyBytes;
 use command::{Get, GetPeer, GetResponse, Peer, Request, Response, Set, SetPeer, SetResponse};
 use eyre::{Context, bail, eyre};
+use gotatun_crypto::x25519::{PublicKey, StaticSecret};
 use libc::EINVAL;
 #[cfg(unix)]
 use nix::unistd::{Gid, Uid};
@@ -56,7 +57,7 @@ use std::time::SystemTime;
 use tokio::sync::{RwLock, mpsc, oneshot};
 
 #[cfg(unix)]
-const SOCK_DIR: &str = "/var/run/wireguard/";
+const SOCK_DIR: &str = "/var/run/wireguard";
 
 /// A server that receives [`Request`]s. Should be passed to [`DeviceBuilder::with_uapi`].
 ///
@@ -536,12 +537,7 @@ async fn on_api_get(_: Get, d: &DeviceState<impl DeviceTransports>) -> GetRespon
 
     GetResponse {
         private_key: d.key_pair.as_ref().map(|k| KeyBytes(k.0.to_bytes())),
-        listen_port: Some(
-            d.connection
-                .as_ref()
-                .and_then(|con| con.listen_port)
-                .unwrap_or(0),
-        ),
+        listen_port: Some(d.port),
         fwmark: d.fwmark,
         peers,
         errno: 0,
@@ -573,9 +569,7 @@ async fn on_api_set(
     }
 
     if let Some(private_key) = private_key {
-        reconfigure |= device
-            .set_key(x25519_dalek::StaticSecret::from(private_key.0))
-            .await;
+        reconfigure |= device.set_key(StaticSecret::from(private_key.0)).await;
     }
 
     if let Some(listen_port) = listen_port {
@@ -618,7 +612,7 @@ async fn on_api_set(
             replace_allowed_ips,
         } = peer;
 
-        let public_key = x25519_dalek::PublicKey::from(public_key.0);
+        let public_key = PublicKey::from(public_key.0);
 
         if remove {
             // Completely remove a peer
@@ -641,7 +635,7 @@ async fn on_api_set(
 
                 crate::device::Peer {
                     public_key,
-                    preshared_key: peer.preshared_key(),
+                    preshared_key: peer.preshared_key().cloned(),
                     endpoint: peer.endpoint().addr,
                     keepalive: peer.persistent_keepalive(),
                     allowed_ips: if replace_allowed_ips {
@@ -667,7 +661,7 @@ async fn on_api_set(
 
         match preshared_key {
             Some(command::SetUnset::Set(psk)) => {
-                new_peer.preshared_key = Some(crate::PresharedKey::new(&psk.0));
+                new_peer.preshared_key = Some(psk.0.into());
             }
             Some(command::SetUnset::Unset) => {
                 new_peer.preshared_key = None;

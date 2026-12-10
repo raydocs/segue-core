@@ -11,7 +11,7 @@
 
 //! Generic buffered IP send and receive implementations.
 
-use crate::device::memory::MemoryBudget;
+use crate::packet::memory::MemoryBudget;
 use std::{io, sync::Arc, time::Duration};
 
 use crate::{

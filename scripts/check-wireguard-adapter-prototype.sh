@@ -6,36 +6,40 @@ unset NATIVE_WIREGUARD_BINARY
 readonly WORKSPACE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 readonly CHECKOUT="${XRAY_CORE_CHECKOUT:-"$WORKSPACE_ROOT/Xray-core"}"
 readonly TEST_ROOT="$(mktemp -d)"
-readonly GOTATUN_REV=dab390cdf9dcfb7a6fa85dd8798db92b681ad296
-readonly GOTATUN_SHA=2a2745851b2989b6d388330b3b9ccfa180ecd12260014b708e01489abae02722
 trap 'rm -rf "$TEST_ROOT"' EXIT
 
-
-if [[ -n "${GOTATUN_ARCHIVE:-}" ]]; then
-  cp "$GOTATUN_ARCHIVE" "$TEST_ROOT/gotatun.tar.gz"
-else
-  curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 --retry 3 \
-    "https://codeload.github.com/mullvad/gotatun/tar.gz/$GOTATUN_REV" \
-    --output "$TEST_ROOT/gotatun.tar.gz"
-fi
-printf '%s  %s\n' "$GOTATUN_SHA" "$TEST_ROOT/gotatun.tar.gz" | shasum -a 256 --check -
-tar -xzf "$TEST_ROOT/gotatun.tar.gz" -C "$TEST_ROOT"
-readonly SOURCE="$TEST_ROOT/gotatun-$GOTATUN_REV"
-patch --directory "$SOURCE" -p1 --fuzz=0 --batch --forward \
-  < "$WORKSPACE_ROOT/tools/wireguard-adapter-prototype/patches/gotatun-mobile-memory.patch"
-patch --directory "$SOURCE" -p1 --fuzz=0 --batch --forward \
-  < "$WORKSPACE_ROOT/tools/wireguard-adapter-prototype/patches/gotatun-psk-hygiene.patch"
-patch --directory "$SOURCE" -p1 --fuzz=0 --batch --forward \
-  < "$WORKSPACE_ROOT/tools/wireguard-adapter-prototype/patches/gotatun-mobile-build.patch"
-patch --directory "$SOURCE" -p1 --fuzz=0 --batch --forward \
-  < "$WORKSPACE_ROOT/tools/wireguard-adapter-prototype/patches/gotatun-mobile-progress.patch"
-patch --directory "$SOURCE" -p1 --fuzz=0 --batch --forward \
-  < "$WORKSPACE_ROOT/tools/wireguard-adapter-prototype/patches/gotatun-windows-oversized-udp.patch"
-python3 "$WORKSPACE_ROOT/tools/wireguard-adapter-prototype/prepare_vendor.py" \
-  "$SOURCE" "$TEST_ROOT/vendor"
-diff -ruN --exclude XRAY-PATCH.md "$TEST_ROOT/vendor" "$WORKSPACE_ROOT/vendor/gotatun"
+# GotaTun 0.11.0 and the two sub-crates Segue patches, as published on
+# crates.io (upstream commit 5cd41ce414c4bfb805f58f29cebc8f2eac9e73ee).
+# gotatun-crypto is used unchanged from the registry.
+# GOTATUN_CRATES optionally names a directory holding these .crate files.
+readonly CRATES='
+gotatun 0.11.0 c1d24dcf52b10064d1e4a2b6484bef201dd5fc1c8d7fab0759bfa212569694e5
+gotatun-noise 0.1.0 9133fc92d58494ddcc53952b40be1020c46303414405260a10abd4196b5936ed
+gotatun-packet 0.1.0 cf7921051f103446468150a29346d36d21cfd42fddcaf3f86febc9897abfebcf
+'
+mkdir -p "$TEST_ROOT/source"
+while read -r name version sha; do
+  [[ -n "$name" ]] || continue
+  archive="$TEST_ROOT/$name-$version.crate"
+  if [[ -n "${GOTATUN_CRATES:-}" ]]; then
+    cp "$GOTATUN_CRATES/$name-$version.crate" "$archive"
+  else
+    curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 --retry 3 \
+      --user-agent 'xray-rust-vendor-provenance/1.0' \
+      "https://static.crates.io/crates/$name/$name-$version.crate" --output "$archive"
+  fi
+  printf '%s  %s\n' "$sha" "$archive" | shasum -a 256 --check -
+  tar -xzf "$archive" -C "$TEST_ROOT"
+  mv "$TEST_ROOT/$name-$version" "$TEST_ROOT/source/$name"
+  patch --directory "$TEST_ROOT/source/$name" -p1 --fuzz=0 --batch --forward \
+    < "$WORKSPACE_ROOT/vendor/$name/XRAY-PATCH.diff"
+  diff -ruN --exclude XRAY-PATCH.diff --exclude XRAY-PATCH.md \
+    --exclude LICENSE --exclude LICENSE-CLOUDFLARE \
+    "$TEST_ROOT/source/$name" "$WORKSPACE_ROOT/vendor/$name"
+done <<<"$CRATES"
+readonly SOURCE="$TEST_ROOT/source"
 if [[ "${1:-}" == --verify-vendor-only ]]; then
-  echo "verified vendored GotaTun against checksum-pinned source, patch and manifest normalization"
+  echo "verified vendored GotaTun against checksum-pinned crates and patches"
   exit 0
 fi
 if [[ $# != 0 ]]; then
@@ -56,9 +60,25 @@ PY
 mkdir -p "$SOURCE/gotatun/examples"
 cp "$WORKSPACE_ROOT/tools/wireguard-adapter-prototype/main.rs" \
    "$SOURCE/gotatun/examples/xray_adapter_probe.rs"
+# The published manifest turns off example discovery.
+printf '\n[[example]]\nname = "xray_adapter_probe"\npath = "examples/xray_adapter_probe.rs"\n' \
+  >> "$SOURCE/gotatun/Cargo.toml"
 
 env -u GOFLAGS -u GOEXPERIMENT GOENV=off GOWORK=off CGO_ENABLED=0 \
   go -C "$CHECKOUT" build -mod=readonly -o "$TEST_ROOT/xray" ./main
+
+# The three patched crates form one test workspace; the committed lockfile
+# is upstream 0.11.0's, pruned of gotatun-cli and gotatun-crypto's path entry.
+cat > "$SOURCE/Cargo.toml" <<'TOML'
+[workspace]
+resolver = "2"
+members = ["gotatun", "gotatun-noise", "gotatun-packet"]
+
+[patch.crates-io]
+gotatun-noise = { path = "gotatun-noise" }
+gotatun-packet = { path = "gotatun-packet" }
+TOML
+cp "$WORKSPACE_ROOT/tools/wireguard-adapter-prototype/Cargo.lock" "$SOURCE/Cargo.lock"
 
 cd "$SOURCE"
 readonly BUILD_TARGET="${WIREGUARD_PROBE_TARGET_DIR:-"$WORKSPACE_ROOT/target/wireguard-adapter-prototype"}"
@@ -68,11 +88,11 @@ readonly RUNNER_ENV="CARGO_TARGET_$(printf '%s' "$HOST_TRIPLE" | tr '[:lower:]-'
 # adapter needs no privileges. Override the runner for library tests, and
 # build and execute the probe directly. Test/build on the current host.
 env -u CARGO_BUILD_TARGET "$RUNNER_ENV=env" CARGO_TARGET_DIR="$BUILD_TARGET" \
-  cargo +1.96.0 test --locked -p gotatun --no-default-features \
-  --features ring,device --lib
+  cargo +1.96.0 test --locked -p gotatun -p gotatun-noise -p gotatun-packet \
+  --no-default-features --features gotatun/aws-lc-rs,gotatun/device --lib
 env -u CARGO_BUILD_TARGET CARGO_TARGET_DIR="$BUILD_TARGET" \
   cargo +1.96.0 build --locked -p gotatun --no-default-features \
-  --features ring,device --example xray_adapter_probe
+  --features aws-lc-rs,device --example xray_adapter_probe
 XRAY_WIREGUARD_BINARY="$TEST_ROOT/xray" "$BUILD_TARGET/debug/examples/xray_adapter_probe"
 
 cd "$WORKSPACE_ROOT"

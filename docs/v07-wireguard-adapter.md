@@ -5,6 +5,11 @@ Reviewed 2026-09-08. Xray-core remains v26.7.28,
 
 ## Concrete engine candidate
 
+This section records the v0.7 adoption of 0.9.1. The vendored engine is now
+GotaTun 0.11.0, whose upstream changes replaced the PSK, build and Windows
+datagram patches below; the [patch notes](../tools/wireguard-adapter-prototype/patches/README.md)
+describe the three local changes it still carries.
+
 Use **GotaTun v0.9.1**, commit
 `dab390cdf9dcfb7a6fa85dd8798db92b681ad296`, as the vendored runtime engine
 reference. The [immutable release](https://github.com/mullvad/gotatun/releases/tag/v0.9.1)
@@ -90,7 +95,7 @@ remain release work. No crypto protocol is implemented anew in this repository.
 The [standalone probe](../tools/wireguard-adapter-prototype/main.rs) now implements
 GotaTun's `UdpTransportFactory`, `UdpSend`/`UdpRecv` and `IpSend`/`IpRecv` boundary
 against checksum-pinned v0.9.1 sources plus the
-[bounded-memory patch](../tools/wireguard-adapter-prototype/patches/gotatun-mobile-memory.patch).
+[bounded-memory patch](../tools/wireguard-adapter-prototype/patches/README.md#bounded-memory).
 Its external IP channels hold eight packets,
 MTU is 1420, socket creation has an explicit rejection gate before nonblocking
 conversion/I/O, and resume recreates that gated socket. It uses one peer and
@@ -130,7 +135,7 @@ Reproduce with Go 1.26.5 on PATH and Rust 1.96.0:
 bash scripts/check-wireguard-adapter-prototype.sh
 ```
 
-`GOTATUN_ARCHIVE` optionally supplies a local archive, still verified by checksum;
+`GOTATUN_CRATES` optionally names a directory of local `.crate` files, still verified by checksum;
 `WIREGUARD_PROBE_TARGET_DIR` selects a reusable build cache. Reference binaries
 cannot bypass the script's checkout/version guard.
 
@@ -279,7 +284,7 @@ probe configuration (current production bounds are listed above):
   included in the Go-oracle CI job. Only the local macOS run is reported here;
   Linux CI and physical Apple/Android results are not claimed.
 
-The subsequent [PSK ownership patch](../tools/wireguard-adapter-prototype/patches/gotatun-psk-hygiene.patch)
+The subsequent PSK ownership patch (upstream since 0.11.0)
 replaces plain PSK arrays in peer, update, inspection and Noise state with a
 redacted boxed zeroizing owner. KDF calls borrow its bytes. Three additional
 ownership/redaction tests join the existing PSK/rekey cases; the full engine suite
