@@ -11,9 +11,13 @@ runs:
     # Drop the ones an oracle shard does not use before the build.
     - name: Free disk space
       shell: bash
+      # Current images have ~106 GB free and a shard peaks near 7 GB, so the
+      # ~2 min cleanup runs only when an image ships with less room.
       run: |
-        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-        sudo docker image prune -af
+        if (( $(df --output=avail -BG / | tail -n 1 | tr -dc 0-9) < 40 )); then
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af
+        fi
         df -h
 
     # The pinned Xray-core v26.11.9 source requires Go 1.27.
