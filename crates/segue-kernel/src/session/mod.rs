@@ -132,7 +132,7 @@ pub struct Exit {
     /// Optional relay UDP accelerator endpoint (`dgram_listen`).
     pub dgram_relay: Option<SocketAddr>,
     /// Engine outbounds to the same node, in fallback order after
-    /// `carrier` ([`ladder`]): every one reaches the same relay, so a
+    /// `carrier` (the carrier ladder): every one reaches the same relay, so a
     /// session moves between them with RESUME.
     pub fallbacks: Vec<String>,
     /// Relay address as the carrier's server sees it.
