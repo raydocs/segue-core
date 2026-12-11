@@ -161,6 +161,10 @@ struct RawExit {
     /// Optional relay UDP accelerator endpoint (`dgram_listen`).
     #[serde(default)]
     dgram_relay: Option<SocketAddr>,
+    /// Engine outbounds to the same node, tried in order after `carrier`
+    /// when it fails (the session carrier ladder). At most 3.
+    #[serde(default)]
+    fallbacks: Vec<String>,
     /// The relay address as the carrier's server sees it.
     relay: SocketAddr,
     #[serde(default)]
@@ -349,8 +353,32 @@ pub struct KernelConfig {
     /// Home-role tags (outbounds and session routes): never carry UDP.
     pub home: BTreeSet<String>,
     pub control: Option<ControlConfig>,
+    /// Outbound tag -> [`carrier_kind`] code, for the control API.
+    pub carrier_kinds: BTreeMap<String, &'static str>,
     /// macOS utun address. `None`: SOCKS and DNS only.
     pub tun: Option<TunAddress>,
+}
+
+/// Most fallback carriers one exit may list after its `carrier`.
+const MAX_FALLBACKS: usize = 3;
+
+/// A fixed code for what kind of carrier an outbound object is, for the
+/// control API and telemetry (never the tag, which comes from the catalog):
+/// `reality` (VLESS over TCP with REALITY), `hy2` (Hysteria 2),
+/// `xhttp_reality` (VLESS over XHTTP with REALITY), else `other`.
+pub fn carrier_kind(outbound: &Value) -> &'static str {
+    fn s(v: Option<&Value>) -> &str {
+        v.and_then(Value::as_str).unwrap_or("")
+    }
+    let stream = outbound.get("streamSettings");
+    let network = s(stream.and_then(|x| x.get("network")));
+    let security = s(stream.and_then(|x| x.get("security")));
+    match (s(outbound.get("protocol")), network, security) {
+        ("hysteria" | "hysteria2", _, _) => "hy2",
+        ("vless", "tcp" | "raw" | "", "reality") => "reality",
+        ("vless", "xhttp", "reality") => "xhttp_reality",
+        _ => "other",
+    }
 }
 
 /// Remove and check the `role` key of an outbound object. True: home.
@@ -442,6 +470,24 @@ impl KernelConfig {
                     ));
                 }
             }
+            if e.fallbacks.len() > MAX_FALLBACKS {
+                return Err(format!(
+                    "exits[{i}]: fallbacks supports at most {MAX_FALLBACKS} outbound tags"
+                ));
+            }
+            for (k, f) in e.fallbacks.iter().enumerate() {
+                if !outbounds.contains_key(f) {
+                    return Err(format!("exits[{i}]: unknown fallback outbound {f:?}"));
+                }
+                if home.contains(f) {
+                    return Err(format!(
+                        "exits[{i}]: fallback {f:?} must not be a home-role outbound"
+                    ));
+                }
+                if *f == e.carrier || e.fallbacks[..k].contains(f) {
+                    return Err(format!("exits[{i}]: fallback {f:?} is listed twice"));
+                }
+            }
             if e.dgram_carriers.len() > 2 {
                 return Err(format!(
                     "exits[{i}]: dgram_carriers supports at most 2 outbound tags, got {}",
@@ -480,6 +526,7 @@ impl KernelConfig {
                 redundant_carrier: e.redundant_carrier.clone(),
                 dgram_carriers: e.dgram_carriers.clone(),
                 dgram_relay: e.dgram_relay,
+                fallbacks: e.fallbacks.clone(),
                 relay: e.relay,
                 node_id: e.node_id,
                 egress_group,
@@ -664,6 +711,10 @@ impl KernelConfig {
                 Some(addr)
             }
         };
+        let carrier_kinds = outbounds
+            .iter()
+            .map(|(tag, spec)| (tag.clone(), carrier_kind(spec)))
+            .collect();
         Ok(Self {
             listen: raw.listen,
             outbounds,
@@ -676,6 +727,7 @@ impl KernelConfig {
             exits,
             home,
             control,
+            carrier_kinds,
             tun,
         })
     }
@@ -1252,6 +1304,45 @@ mod tests {
         .err()
         .unwrap();
         assert!(err_home.contains("redundant_carrier"), "{err_home}");
+    }
+
+    #[test]
+    fn exit_fallbacks_must_exist_be_distinct_and_not_home() {
+        let cfg = |fallbacks: &str| {
+            KernelConfig::parse(&format!(
+                r#"{{"listen":"127.0.0.1:1080","default":{{"type":"direct"}},
+                    "outbounds":{{"r":{{"type":"direct"}},"h":{{"type":"direct"}},
+                                  "x":{{"type":"direct"}},"home":{{"type":"direct","role":"home"}}}},
+                    "exits":[{{"name":"la","carrier":"r","fallbacks":{fallbacks},"relay":"127.0.0.1:7443"}}]}}"#
+            ))
+        };
+        let ok = cfg(r#"["h","x"]"#).unwrap();
+        assert_eq!(ok.exits[0].rungs(), vec!["r", "h", "x"]);
+        for bad in [
+            r#"["missing"]"#,
+            r#"["home"]"#,
+            r#"["r"]"#,
+            r#"["h","h"]"#,
+            r#"["h","x","h","x"]"#,
+        ] {
+            assert!(cfg(bad).is_err(), "{bad} was accepted");
+        }
+    }
+
+    #[test]
+    fn carrier_kinds_are_fixed_codes() {
+        let k = |v: serde_json::Value| carrier_kind(&v);
+        let reality = serde_json::json!({"protocol":"vless",
+            "streamSettings":{"network":"tcp","security":"reality"}});
+        let hy2 = serde_json::json!({"protocol":"hysteria","settings":{"version":2}});
+        let xhttp = serde_json::json!({"protocol":"vless",
+            "streamSettings":{"network":"xhttp","security":"reality"}});
+        let h3 = serde_json::json!({"protocol":"vless",
+            "streamSettings":{"network":"xhttp","security":"tls"}});
+        assert_eq!(k(reality), "reality");
+        assert_eq!(k(hy2), "hy2");
+        assert_eq!(k(xhttp), "xhttp_reality");
+        assert_eq!(k(h3), "other");
     }
 
     #[test]

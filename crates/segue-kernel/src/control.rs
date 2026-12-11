@@ -15,7 +15,11 @@
 //! [`crate::session::ExitQuality`]). `srtt_ms` is `null` until the first
 //! control PING/PONG; `loss` is the fraction of sent bytes replayed onto a
 //! new carrier; `stalls` counts carriers given up with something expected
-//! on them.
+//! on them. `carrier` is the exit's carrier ladder: `{"rung", "kind",
+//! "fallbacks", "recoveries"}`, where `rung` indexes `carrier` then
+//! `fallbacks` in the exit's config, `kind` is a fixed code (`reality`,
+//! `hy2`, `xhttp_reality`, `other`), and the counters count moves down the
+//! ladder and climbs back after probes.
 //! | `POST /v1/connect` | | status |
 //! | `POST /v1/disconnect` | | status |
 //! | `POST /v1/exit` | `{"exit": "auto" \| "la" \| "ny" ...}` | status |
@@ -163,6 +167,12 @@ impl Control {
                             "srtt_ms": e.quality.srtt.map(|d| d.as_millis() as u64),
                             "loss": e.quality.loss,
                             "stalls": e.quality.stalls,
+                        },
+                        "carrier": {
+                            "rung": e.rung,
+                            "kind": e.carrier_kind,
+                            "fallbacks": e.fallbacks,
+                            "recoveries": e.recoveries,
                         },
                     })
                 })
@@ -464,6 +474,7 @@ mod tests {
                 redundant_carrier: None,
                 dgram_carriers: Vec::new(),
                 dgram_relay: None,
+                fallbacks: Vec::new(),
                 relay: "127.0.0.1:7443".parse().unwrap(),
                 node_id: i as u64 + 1,
                 egress_group: String::new(),
@@ -635,6 +646,7 @@ mod tests {
                 redundant_carrier: None,
                 dgram_carriers: Vec::new(),
                 dgram_relay: None,
+                fallbacks: Vec::new(),
                 relay: "127.0.0.1:1".parse().unwrap(),
                 node_id: 1,
                 egress_group: String::new(),

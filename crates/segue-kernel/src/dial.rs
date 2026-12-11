@@ -403,6 +403,7 @@ mod tests {
                 redundant_carrier: None,
                 dgram_carriers: Vec::new(),
                 dgram_relay: None,
+                fallbacks: Vec::new(),
                 relay: "127.0.0.1:9000".parse().unwrap(),
                 node_id: 1,
                 egress_group: String::new(),

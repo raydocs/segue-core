@@ -441,6 +441,7 @@ fn lab_full(
             redundant_carrier: None,
             dgram_carriers: Vec::new(),
             dgram_relay: None,
+            fallbacks: Vec::new(),
             relay: "127.0.0.1:7443".parse().unwrap(),
             node_id: 1,
             egress_group: String::new(),
@@ -451,6 +452,7 @@ fn lab_full(
             redundant_carrier: None,
             dgram_carriers: Vec::new(),
             dgram_relay: None,
+            fallbacks: Vec::new(),
             relay: "127.0.0.1:7444".parse().unwrap(),
             node_id: 2,
             egress_group: String::new(),
@@ -2951,6 +2953,7 @@ async fn standby_uses_redundant_carrier_without_racing() {
         redundant_carrier: Some("la-alt".into()),
         dgram_carriers: Vec::new(),
         dgram_relay: None,
+        fallbacks: Vec::new(),
         relay: "127.0.0.1:7443".parse().unwrap(),
         node_id: 1,
         egress_group: String::new(),
@@ -3035,6 +3038,7 @@ async fn dgram_skips_stream_encapsulated_udp_carrier() {
         redundant_carrier: None,
         dgram_carriers: Vec::new(),
         dgram_relay: Some("127.0.0.1:9".parse().unwrap()),
+        fallbacks: Vec::new(),
         relay: "127.0.0.1:7443".parse().unwrap(),
         node_id: 1,
         egress_group: String::new(),
@@ -3185,6 +3189,7 @@ async fn dgram_accelerates_ai_session_over_unreliable_udp_carrier() {
         redundant_carrier: None,
         dgram_carriers: vec!["la-udp".into()],
         dgram_relay: Some(relay_udp_addr),
+        fallbacks: Vec::new(),
         relay: "127.0.0.1:7443".parse().unwrap(),
         node_id: 1,
         egress_group: String::new(),
@@ -3329,4 +3334,150 @@ async fn network_change_clears_old_path_unproven_latch_and_keeps_ai_pin() {
     l.d.on_network_change();
     assert_eq!(l.d.posture(), Posture::Disconnected);
     assert!(!l.d.needs_recovery_probe());
+}
+
+/// Three carriers to la's one relay (REALITY, Hysteria 2, XHTTP REALITY),
+/// any of which can be blocked.
+struct LadderEngine {
+    inner: Arc<Engine>,
+    blocked: Mutex<BTreeSet<&'static str>>,
+    /// Dials succeed, but nothing ever arrives (Hysteria 2 on a QUIC
+    /// connection the path stopped passing).
+    dead: Mutex<BTreeSet<&'static str>>,
+    held: Mutex<Vec<tokio::io::DuplexStream>>,
+}
+
+#[async_trait]
+impl Dialer for LadderEngine {
+    async fn dial(
+        &self,
+        tag: Option<&str>,
+        addr: &TargetAddr,
+        port: u16,
+    ) -> Result<crate::dial::Stream, DialError> {
+        if tag.is_some_and(|t| self.blocked.lock().unwrap().contains(t)) {
+            return Err(DialError("mock: blocked".into()));
+        }
+        if tag.is_some_and(|t| self.dead.lock().unwrap().contains(t)) {
+            let (near, far) = tokio::io::duplex(64 << 10);
+            self.held.lock().unwrap().push(far);
+            return Ok(Box::new(near));
+        }
+        self.inner.dial(Some("reality-la"), addr, port).await
+    }
+
+    async fn dial_udp(
+        &self,
+        tag: Option<&str>,
+        addr: &TargetAddr,
+        port: u16,
+    ) -> Result<Datagrams, DialError> {
+        self.inner.dial_udp(tag, addr, port).await
+    }
+}
+
+fn ladder_status(d: &KernelDialer) -> (usize, &'static str, u64, u64) {
+    let q = &d.status().quality[0];
+    (q.rung, q.carrier_kind, q.fallbacks, q.recoveries)
+}
+
+/// One exit `la` with carriers r, h, x to la's relay.
+fn ladder_lab() -> (Lab, Arc<LadderEngine>, KernelDialer) {
+    let l = lab();
+    let engine = Arc::new(LadderEngine {
+        inner: l.engine.clone(),
+        blocked: Mutex::default(),
+        dead: Mutex::default(),
+        held: Mutex::default(),
+    });
+    let exit = Exit {
+        name: "la".into(),
+        carrier: "r".into(),
+        redundant_carrier: None,
+        dgram_carriers: Vec::new(),
+        dgram_relay: None,
+        fallbacks: vec!["h".into(), "x".into()],
+        relay: "127.0.0.1:7443".parse().unwrap(),
+        node_id: 1,
+        egress_group: String::new(),
+    };
+    let routes = [(
+        "ai".to_string(),
+        SegueRoute {
+            ticket: b"ticket".to_vec(),
+            exit_class: EXIT_AI,
+        },
+    )]
+    .into();
+    let kinds = [("r", "reality"), ("h", "hy2"), ("x", "xhttp_reality")]
+        .map(|(t, k)| (t.to_string(), k))
+        .into();
+    let d = KernelDialer::new(engine.clone(), vec![exit], routes, ["ai".into()].into())
+        .with_carrier_kinds(kinds);
+    (l, engine, d)
+}
+
+/// REALITY blocked and Hysteria 2 dialing onto a dead path: the session
+/// evidence moves the ladder on to XHTTP, and later AI flows open there
+/// (the carrier parked ahead on the dead rung is not handed to them).
+#[tokio::test(start_paused = true)]
+async fn a_carrier_that_dials_but_carries_nothing_falls_back_on_session_evidence() {
+    let (_l, engine, d) = ladder_lab();
+    let d = d.with_warm_carrier(true);
+    engine.blocked.lock().unwrap().insert("r");
+    engine.dead.lock().unwrap().insert("h");
+    // The flow that met the dead path may fail; the ladder must not stay.
+    let _ = d.dial(Some("ai"), &site(), 443).await;
+    assert_eq!(ladder_status(&d).1, "xhttp_reality");
+    tokio::time::sleep(STRICT_RETRY_AFTER).await;
+    for _ in 0..3 {
+        let s = d
+            .dial(Some("ai"), &site(), 443)
+            .await
+            .expect("next AI flow");
+        roundtrip(s).await;
+    }
+    assert_eq!(ladder_status(&d).1, "xhttp_reality");
+}
+
+/// REALITY blocked: the session opens on Hysteria 2 within the same dial.
+/// Both blocked: XHTTP. Unblocked: probes climb back to REALITY only after
+/// it won three rounds, and the exit (the AI pin) never changes.
+#[tokio::test(start_paused = true)]
+async fn the_carrier_ladder_falls_back_and_recovers() {
+    let (_l, engine, d) = ladder_lab();
+    engine.blocked.lock().unwrap().insert("r");
+    assert_eq!(ladder_status(&d), (0, "reality", 0, 0));
+
+    let s = d.dial(Some("ai"), &site(), 443).await.expect("hy2 open");
+    assert_eq!(ladder_status(&d), (1, "hy2", 1, 0));
+    assert_eq!(
+        d.fail_marks(0),
+        0,
+        "a carrier that fell back is not a failed exit"
+    );
+    roundtrip(s).await;
+
+    engine.blocked.lock().unwrap().insert("h");
+    let s = d.dial(Some("ai"), &site(), 443).await.expect("xhttp open");
+    assert_eq!(ladder_status(&d), (2, "xhttp_reality", 2, 0));
+    roundtrip(s).await;
+
+    // UDP back first: two probe rounds are not enough to climb.
+    engine.blocked.lock().unwrap().remove("h");
+    tokio::time::sleep(ladder::PROBE_EVERY * 2 + Duration::from_secs(1)).await;
+    assert_eq!(ladder_status(&d).0, 2, "climbed before three rounds");
+    tokio::time::sleep(ladder::PROBE_EVERY).await;
+    assert_eq!(ladder_status(&d), (1, "hy2", 2, 1));
+
+    // REALITY back: three more rounds, then the top rung.
+    engine.blocked.lock().unwrap().clear();
+    tokio::time::sleep(ladder::PROBE_EVERY * 3 + Duration::from_secs(1)).await;
+    assert_eq!(ladder_status(&d), (0, "reality", 2, 2));
+    assert_eq!(d.status().current_exit.as_deref(), Some("la"));
+    let s = d
+        .dial(Some("ai"), &site(), 443)
+        .await
+        .expect("reality open");
+    roundtrip(s).await;
 }

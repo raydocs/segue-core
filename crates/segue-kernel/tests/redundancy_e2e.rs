@@ -439,6 +439,7 @@ fn session_dialer(
             redundant_carrier: None,
             dgram_carriers: Vec::new(),
             dgram_relay: None,
+            fallbacks: Vec::new(),
             relay: proxy,
             node_id: 1,
             egress_group: String::new(),
