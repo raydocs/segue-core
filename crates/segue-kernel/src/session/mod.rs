@@ -72,6 +72,7 @@ use tokio::task::JoinHandle;
 
 mod choice;
 pub use choice::AutoChoice;
+mod ladder;
 mod race;
 mod warm;
 
@@ -130,6 +131,10 @@ pub struct Exit {
     pub dgram_carriers: Vec<String>,
     /// Optional relay UDP accelerator endpoint (`dgram_listen`).
     pub dgram_relay: Option<SocketAddr>,
+    /// Engine outbounds to the same node, in fallback order after
+    /// `carrier` (the carrier ladder): every one reaches the same relay, so a
+    /// session moves between them with RESUME.
+    pub fallbacks: Vec<String>,
     /// Relay address as the carrier's server sees it.
     pub relay: SocketAddr,
     /// Node id sent as `anchor_node_id`.
@@ -141,6 +146,13 @@ pub struct Exit {
 }
 
 impl Exit {
+    /// `carrier` then `fallbacks`: the exit's carrier ladder, best first.
+    pub fn rungs(&self) -> Vec<String> {
+        std::iter::once(self.carrier.clone())
+            .chain(self.fallbacks.iter().cloned())
+            .collect()
+    }
+
     /// The egress identity AI flows may move inside. Absent in config
     /// (empty here) means the exit's own name.
     pub fn group(&self) -> &str {
@@ -200,6 +212,8 @@ struct Health {
     /// Measured path quality (RTT, replay loss, stalls) for the exit
     /// choice (see [`crate::session::ExitChoice`] and [`Quality`]).
     quality: QualityTracker,
+    /// Which of the exit's carriers new dials use ([`ladder`]).
+    ladder: ladder::Ladder,
     /// Times [`mark_failed`] ran for this exit. Test-only: production
     /// posture cannot tell one failure from two once the exit is `Error`.
     #[cfg(test)]
@@ -239,6 +253,7 @@ impl Health {
             unproven: false,
             sessions: HashMap::new(),
             quality: QualityTracker::new(),
+            ladder: ladder::Ladder::new(1),
             #[cfg(test)]
             fail_marks: 0,
         }
@@ -402,6 +417,14 @@ impl Channel {
 pub struct ExitQuality {
     pub name: String,
     pub quality: Quality,
+    /// The carrier new dials use: its index in [`Exit::rungs`].
+    pub rung: usize,
+    /// That carrier's kind ([`crate::config::carrier_kind`]): a fixed code.
+    pub carrier_kind: &'static str,
+    /// Times the exit moved down its carrier ladder.
+    pub fallbacks: u64,
+    /// Times it climbed back after probes.
+    pub recoveries: u64,
 }
 
 /// Snapshot for the control API.
@@ -458,6 +481,8 @@ pub struct KernelDialer {
     /// ([`warm`]). Used only when `warm_carrier` is on.
     warm: Vec<Arc<warm::Warm>>,
     warm_carrier: bool,
+    /// Outbound tag -> carrier kind code, for the control API.
+    carrier_kinds: BTreeMap<String, &'static str>,
     /// AI sessions keep a standby carrier. Default on.
     standby_ai: bool,
     /// Standby dials started (one per dial, not per raced attempt).
@@ -545,8 +570,13 @@ impl KernelDialer {
     ) -> Self {
         let exits_len = exits.len();
         let posture_notify = Arc::new(Notify::new());
-        let health = (0..exits.len())
-            .map(|_| Health::with_notify(posture_notify.clone()))
+        let health = exits
+            .iter()
+            .map(|e| {
+                let mut h = Health::with_notify(posture_notify.clone());
+                h.ladder = ladder::Ladder::new(e.rungs().len());
+                h
+            })
             .collect();
         Self {
             engine,
@@ -575,6 +605,7 @@ impl KernelDialer {
             spare: None,
             warm: (0..exits_len).map(|_| Arc::default()).collect(),
             warm_carrier: false,
+            carrier_kinds: BTreeMap::new(),
             standby_ai: true,
             standby_dials: Arc::new(AtomicU64::new(0)),
             standby_bound: Arc::new(AtomicU64::new(0)),
@@ -614,6 +645,13 @@ impl KernelDialer {
     /// default; the kernel binary turns it on.
     pub fn with_warm_carrier(mut self, on: bool) -> Self {
         self.warm_carrier = on;
+        self
+    }
+
+    /// Outbound tag -> carrier kind code ([`crate::config::carrier_kind`]),
+    /// reported per exit by [`Self::status`].
+    pub fn with_carrier_kinds(mut self, kinds: BTreeMap<String, &'static str>) -> Self {
+        self.carrier_kinds = kinds;
         self
     }
 
@@ -832,9 +870,20 @@ impl KernelDialer {
             .exits
             .iter()
             .zip(&st.health)
-            .map(|(e, h)| ExitQuality {
-                name: e.name.clone(),
-                quality: h.quality.snapshot(),
+            .map(|(e, h)| {
+                let rung = h.ladder.current();
+                ExitQuality {
+                    name: e.name.clone(),
+                    quality: h.quality.snapshot(),
+                    rung,
+                    carrier_kind: e
+                        .rungs()
+                        .get(rung)
+                        .and_then(|t| self.carrier_kinds.get(t).copied())
+                        .unwrap_or("other"),
+                    fallbacks: h.ladder.fallbacks,
+                    recoveries: h.ladder.recoveries,
+                }
             })
             .collect();
         Status {
@@ -1144,14 +1193,8 @@ impl KernelDialer {
     fn connector_for(&self, i: usize, report: bool) -> Connector {
         let engine = self.engine.clone();
         let state = self.state.clone();
-        let carrier = if report {
-            self.exits[i].carrier.clone()
-        } else {
-            self.exits[i]
-                .redundant_carrier
-                .clone()
-                .unwrap_or_else(|| self.exits[i].carrier.clone())
-        };
+        let rungs = Arc::new(self.exits[i].rungs());
+        let redundant = self.exits[i].redundant_carrier.clone();
         let relay = self.exits[i].relay;
         let warm = (report && self.warm_carrier).then(|| {
             (
@@ -1160,6 +1203,7 @@ impl KernelDialer {
                 self.off.subscribe(),
             )
         });
+        let prober = self.prober(i);
         let second_started = Arc::clone(&self.race_second_started);
         let second_won = Arc::clone(&self.race_second_won);
         let spare = self.spare.clone();
@@ -1167,8 +1211,10 @@ impl KernelDialer {
         Arc::new(move || {
             let engine = engine.clone();
             let state = state.clone();
-            let carrier = carrier.clone();
+            let rungs = rungs.clone();
+            let redundant = redundant.clone();
             let warm = warm.clone();
+            let prober = prober.clone();
             let second_started = Arc::clone(&second_started);
             let second_won = Arc::clone(&second_won);
             let spare = spare.clone();
@@ -1176,11 +1222,14 @@ impl KernelDialer {
             Box::pin(async move {
                 // Background standby dials never run parallel carrier racing or
                 // record exit health failures: one dial against `redundant_carrier`
-                // (or `carrier` fallback) keeps connections <= 2 per AI flow.
+                // (or the ladder's current carrier) keeps connections <= 2 per AI flow.
                 if !report {
                     if standby_fail.load(std::sync::atomic::Ordering::Relaxed) {
                         return Err(std::io::Error::other("standby dial failed"));
                     }
+                    let carrier = redundant.unwrap_or_else(|| {
+                        rungs[state.lock().unwrap().health[i].ladder.current()].clone()
+                    });
                     let timed = tokio::time::timeout(
                         CARRIER_TIMEOUT,
                         engine.dial(Some(&carrier), &TargetAddr::Ip(relay.ip()), relay.port()),
@@ -1201,70 +1250,120 @@ impl KernelDialer {
                     };
                 }
                 if let Some((warm, dial, off)) = &warm {
+                    let ladder = &mut state.lock().unwrap().health[i].ladder;
+                    if ladder.warm_stale() {
+                        warm.discard();
+                    }
                     if let Some(parked) = warm.take() {
+                        // Parked since the last change: on the current rung.
+                        let rung = ladder.current();
+                        ladder.on_dialed(rung);
                         warm.fill(dial.clone(), off.clone());
                         return Ok(parked);
                     }
                 }
-                // The exit's smoothed RTT, copied out so the race does not
-                // hold the state lock. Unknown until the first control PING.
-                let srtt = state.lock().unwrap().health[i].quality.snapshot().srtt;
-                let dial_carrier = carrier.clone();
-                let raced = tokio::time::timeout(
-                    CARRIER_TIMEOUT,
-                    race::race(
-                        move || {
-                            let engine = engine.clone();
-                            let carrier = dial_carrier.clone();
-                            async move {
-                                engine
-                                    .dial(Some(&carrier), &TargetAddr::Ip(relay.ip()), relay.port())
-                                    .await
-                            }
+                // Down the ladder from its current rung: a rung that fails
+                // moves the ladder on and this dial tries the next one. Only
+                // when every rung failed is the exit marked failed.
+                let mut tried = 0;
+                let result = loop {
+                    // The exit's smoothed RTT, copied out so the race does not
+                    // hold the state lock. Unknown until the first control PING.
+                    let (rung, srtt) = {
+                        let mut st = state.lock().unwrap();
+                        let h = &mut st.health[i];
+                        h.ladder.used = Some(tokio::time::Instant::now());
+                        (h.ladder.current(), h.quality.snapshot().srtt)
+                    };
+                    tried += 1;
+                    let last = tried >= rungs.len();
+                    let carrier = rungs[rung].clone();
+                    let dial_carrier = carrier.clone();
+                    let engine = engine.clone();
+                    let raced = tokio::time::timeout(
+                        if last {
+                            CARRIER_TIMEOUT
+                        } else {
+                            ladder::FALLBACK_AFTER
                         },
-                        race::race_delay(srtt),
-                    ),
-                )
-                .await;
-                let (result, loser) = {
-                    let mut st = state.lock().unwrap();
-                    let h = &mut st.health[i];
-                    match raced {
-                        Ok(outcome) => {
-                            if outcome.second_started {
-                                second_started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            if outcome.attempt == 2 {
-                                second_won.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            let loser = outcome.loser;
-                            match outcome.value {
-                                Ok(stream) => {
-                                    // While sessions are failing, the carrier
-                                    // being up proves nothing (r9 F5): wait
-                                    // for a valid answer. A losing attempt's
-                                    // error is not a failure.
-                                    if !h.unproven {
-                                        h.ks_event(Event::ChannelUp);
-                                        h.last_fail = None;
+                        race::race(
+                            move || {
+                                let engine = engine.clone();
+                                let carrier = dial_carrier.clone();
+                                async move {
+                                    engine
+                                        .dial(
+                                            Some(&carrier),
+                                            &TargetAddr::Ip(relay.ip()),
+                                            relay.port(),
+                                        )
+                                        .await
+                                }
+                            },
+                            race::race_delay(srtt),
+                        ),
+                    )
+                    .await;
+                    let (result, loser) = {
+                        let mut st = state.lock().unwrap();
+                        let h = &mut st.health[i];
+                        let failed = match raced {
+                            Ok(outcome) => {
+                                if outcome.second_started {
+                                    second_started
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                if outcome.attempt == 2 {
+                                    second_won.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                match outcome.value {
+                                    Ok(stream) => {
+                                        // While sessions are failing, the carrier
+                                        // being up proves nothing (r9 F5): wait
+                                        // for a valid answer. A losing attempt's
+                                        // error is not a failure.
+                                        if !h.unproven {
+                                            h.ks_event(Event::ChannelUp);
+                                            h.last_fail = None;
+                                        }
+                                        h.ladder.on_dialed(rung);
+                                        Ok((Box::new(stream) as BoxCarrier, outcome.loser))
                                     }
-                                    (Ok(Box::new(stream) as BoxCarrier), loser)
+                                    Err(e) => {
+                                        eprintln!("segue-kernel: carrier {carrier} failed: {e}");
+                                        Err((std::io::Error::other(e.0), outcome.loser))
+                                    }
                                 }
-                                Err(e) => {
+                            }
+                            Err(_) => {
+                                eprintln!("segue-kernel: carrier {carrier} timed out");
+                                Err((std::io::ErrorKind::TimedOut.into(), None))
+                            }
+                        };
+                        match failed {
+                            Ok((stream, loser)) => (Some(Ok(stream)), loser),
+                            Err((e, loser)) => {
+                                if let Some(step) = h.ladder.on_fail(rung) {
+                                    eprintln!(
+                                        "segue-kernel: exit {i} carrier fallback {} -> {}",
+                                        step.from, step.to
+                                    );
+                                }
+                                if last {
                                     mark_failed(h);
-                                    eprintln!("segue-kernel: carrier {carrier} failed: {e}");
-                                    (Err(std::io::Error::other(e.0)), loser)
+                                    (Some(Err(e)), loser)
+                                } else {
+                                    (None, loser)
                                 }
                             }
                         }
-                        Err(_) => {
-                            mark_failed(h);
-                            eprintln!("segue-kernel: carrier {carrier} timed out");
-                            (Err(std::io::ErrorKind::TimedOut.into()), None)
-                        }
+                    };
+                    on_spare(&spare, loser);
+                    if let Some(result) = result {
+                        break result;
                     }
                 };
-                on_spare(&spare, loser);
+                prober();
                 if let (Ok(_), Some((warm, dial, off))) = (&result, &warm) {
                     warm.touch();
                     warm.fill(dial.clone(), off.clone());
@@ -1274,15 +1373,83 @@ impl KernelDialer {
         })
     }
 
-    /// A plain carrier dial for [`warm::Warm::fill`]: no race, and no
-    /// effect on the exit's health.
+    /// Starts exit `i`'s probe loop when its ladder is below the top rung
+    /// and no loop runs. Each round dials the better rungs best first and
+    /// feeds [`ladder::Ladder::on_probe`]. The loop ends at the top rung,
+    /// on disconnect, or [`ladder::PROBE_IDLE`] after the exit's last dial.
+    fn prober(&self, i: usize) -> Arc<dyn Fn() + Send + Sync> {
+        let engine = self.engine.clone();
+        let state = self.state.clone();
+        let rungs = Arc::new(self.exits[i].rungs());
+        let relay = self.exits[i].relay;
+        let off = self.off.subscribe();
+        Arc::new(move || {
+            {
+                let mut st = state.lock().unwrap();
+                let l = &mut st.health[i].ladder;
+                if l.current() == 0 || l.probing {
+                    return;
+                }
+                l.probing = true;
+            }
+            let engine = engine.clone();
+            let state = state.clone();
+            let rungs = rungs.clone();
+            let mut off = off.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(ladder::PROBE_EVERY) => {}
+                        _ = off.changed() => {}
+                    }
+                    let cur = {
+                        let mut st = state.lock().unwrap();
+                        let off = st.user_off;
+                        let l = &mut st.health[i].ladder;
+                        let idle = l.used.is_none_or(|t| t.elapsed() > ladder::PROBE_IDLE);
+                        if off || idle || l.current() == 0 {
+                            l.probing = false;
+                            return;
+                        }
+                        l.current()
+                    };
+                    let mut best = None;
+                    let target = TargetAddr::Ip(relay.ip());
+                    for (k, carrier) in rungs.iter().enumerate().take(cur) {
+                        let dial = engine.dial(Some(carrier), &target, relay.port());
+                        if let Ok(Ok(_)) = tokio::time::timeout(ladder::FALLBACK_AFTER, dial).await
+                        {
+                            best = Some(k);
+                            break;
+                        }
+                    }
+                    let step = state.lock().unwrap().health[i].ladder.on_probe(best);
+                    if let Some(step) = step {
+                        eprintln!(
+                            "segue-kernel: exit {i} carrier recovered {} -> {}",
+                            step.from, step.to
+                        );
+                    }
+                }
+            });
+        })
+    }
+
+    /// A plain carrier dial for [`warm::Warm::fill`] on the ladder's current
+    /// carrier: no race, and no effect on the exit's health.
     fn warm_dial(&self, i: usize) -> Connector {
         let engine = self.engine.clone();
-        let carrier = self.exits[i].carrier.clone();
+        let state = self.state.clone();
+        let rungs = Arc::new(self.exits[i].rungs());
         let relay = self.exits[i].relay;
         Arc::new(move || {
             let engine = engine.clone();
-            let carrier = carrier.clone();
+            let state = state.clone();
+            let (carrier, epoch) = {
+                let st = state.lock().unwrap();
+                let l = &st.health[i].ladder;
+                (rungs[l.current()].clone(), l.epoch())
+            };
             Box::pin(async move {
                 let target = TargetAddr::Ip(relay.ip());
                 match tokio::time::timeout(
@@ -1291,6 +1458,10 @@ impl KernelDialer {
                 )
                 .await
                 {
+                    // The ladder moved while this dialed: not worth parking.
+                    Ok(Ok(_)) if state.lock().unwrap().health[i].ladder.epoch() != epoch => {
+                        Err(std::io::Error::other("carrier ladder moved"))
+                    }
                     Ok(Ok(stream)) => Ok(Box::new(stream) as BoxCarrier),
                     Ok(Err(e)) => Err(std::io::Error::other(e.0)),
                     Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
@@ -1601,6 +1772,14 @@ fn session_health(h: &mut Health, id: u64, r: SessionHealth, now: Instant) {
             if !h.proven(now) {
                 h.unproven = true;
                 mark_failed(h);
+                // A carrier that dials but carries nothing (Hysteria 2 on
+                // a QUIC connection the path no longer passes) fails here.
+                if let Some(step) = h.ladder.on_session_fail() {
+                    eprintln!(
+                        "segue-kernel: carrier fallback {} -> {} (sessions failing)",
+                        step.from, step.to
+                    );
+                }
             }
         }
     }

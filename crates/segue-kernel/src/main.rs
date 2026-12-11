@@ -177,7 +177,8 @@ async fn run_session(config: &KernelConfig, log: &Arc<Log>) -> Result<Code, RunF
             config.segue.clone(),
             config.home.clone(),
         )
-        .with_warm_carrier(true),
+        .with_warm_carrier(true)
+        .with_carrier_kinds(config.carrier_kinds.clone()),
     );
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await

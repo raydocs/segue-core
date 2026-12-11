@@ -98,3 +98,34 @@ p99 is the worst stream's. TTFB is in ms over SOCKS.
   instead of 724 ms.
 - With `DEST=www.microsoft.com:443` over this machine's link, each REALITY
   handshake waited about 600 ms for the dest's ServerHello.
+
+## Carrier ladder (`ladder.py`)
+
+One exit with three carriers to the same relay, REALITY Vision, then
+Hysteria 2, then XHTTP REALITY, on the node `lima/lab.sh` set up. The script
+blocks them with iptables DROP rules in the VM (a blackhole, not a reset),
+opens new AI flows to `localhost:8091` over SOCKS, and reads the exit's
+`carrier` from `/v1/status`.
+
+```sh
+python3 ladder.py --kernel <segue-kernel> --run $LAB/run
+```
+
+Result 2026-12-11 (no netem, release build):
+
+| step | carrier | time to switch | next AI flow |
+|---|---|---:|---:|
+| start | reality | | 2 ms |
+| block REALITY | hy2 | 9.3 s | 3 ms |
+| a 40 s AI stream across that block | | | 2001/2001 events, no error |
+| unblock REALITY | reality | 59 s | 5 ms |
+| block UDP only | reality (no fallback) | | 3 ms |
+| block both | xhttp_reality | 6.7 s | 3 ms |
+| unblock UDP | hy2 | 66 s | 4 ms |
+| unblock REALITY | reality | 61 s | 5 ms |
+
+Switching down takes one carrier timeout (5 s per blocked rung) plus the
+session's own retry; switching back up waits for three probe rounds 20 s
+apart. With UDP blackholed, a Hysteria 2 dial still succeeds for up to the
+QUIC idle timeout (the engine reuses its connection), so the ladder also
+steps down when the exit's sessions fail on a rung that handed out a carrier.
