@@ -21,7 +21,22 @@ Loopback numbers say nothing about cross-border paths; those are measured
 separately. The ClientHello carries X25519MLKEM768 like current Chrome, which
 current REALITY servers require.
 
-## Build and run
+## Develop locally
+
+Run from the repository root with the pinned Rust toolchain:
+
+```sh
+scripts/dev.sh check                 # defaults to segue-cli
+scripts/dev.sh build
+scripts/dev.sh test segue-routing    # one package
+```
+
+On Linux x86-64 with glibc the helper downloads and verifies Subrosa on first
+use for the [validated commands](CONTRIBUTING.md#daily-rust-commands). It reads
+the existing Cargo workspace. Use `cargo check --locked -p segue-cli` directly
+to skip the download or switch back.
+
+## Build and run a release
 
 ```sh
 cargo build --locked --release -p segue-cli     # target/release/segue
@@ -63,7 +78,7 @@ docs/                       architecture, compatibility, evidence
 ## Testing
 
 ```sh
-cargo test --workspace --locked
+cargo test --workspace --exclude segue-fuzz --all-targets --locked
 python3 scripts/gen-dependency-licenses.py   # refresh licenses/DEPENDENCIES.md
 ```
 
