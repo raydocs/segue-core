@@ -7,7 +7,9 @@
 
 ## Repo rules and validation
 - Public clean-room repo (MPL-2.0): never commit secrets, live keys/endpoints, or real user data (synthetic RFC 5737/3849 and `.example` only). Keep `Cargo.lock` committed.
-- Default Rust validation (`rust-toolchain.toml` pins `1.96.0`; Go `1.27.4` for oracle scripts under `scripts/`; see `CONTRIBUTING.md`):
+- For daily native Rust work use `scripts/dev.sh {check|build|test} [package]` from the root (default `segue-cli`). It selects pinned Subrosa only for the paths in `CONTRIBUTING.md`. Keep Cargo manifests authoritative; do not run `sr import` or `sr fix`.
+- Check the exit status and distinguish reused passes from executed tests. For a Cargo fallback run `cargo <command> --locked -p <package>` directly and report any Subrosa failure separately.
+- Keep releases, cross builds, FFI and security checks on Cargo. Required Rust validation (`rust-toolchain.toml` pins `1.96.0`; Go `1.27.4` for oracle scripts under `scripts/`; see `CONTRIBUTING.md`):
   - `cargo fmt --all -- --check`
   - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings -W clippy::perf -W clippy::suspicious`
   - `cargo test --workspace --exclude segue-fuzz --all-targets --locked` (never run `--all-targets` on `segue-fuzz`, which launches libFuzzer mains)

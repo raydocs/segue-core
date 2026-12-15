@@ -11,9 +11,36 @@ protocol compatibility, and bounded resource use over feature breadth.
 - Never commit production endpoints, VPN profiles, credentials, private keys,
   personal signing settings, or unredacted logs.
 
-The default Rust validation is:
+### Daily Rust commands
+
+Use `scripts/dev.sh {check|build|test} [package]` for one native debug package
+(default `segue-cli`). On Linux x86-64 glibc, `segue-cli` and `segue-routing`
+use Subrosa 0.2.0 in [Cargo trial mode](https://subrosa.sh/docs-text/quickstart.md).
+Other packages and hosts, `CARGO_BUILD_TARGET`, `RUSTFLAGS` and
+`CARGO_ENCODED_RUSTFLAGS` select Cargo. Both paths use `--locked`.
+
+On first use the helper needs curl, tar, GNU coreutils and OpenSSH with
+`ssh-keygen -Y verify`. It [verifies the archive signature](https://subrosa.sh/docs-text/install.md)
+before extraction and checks the pinned executable digest on every run.
+The executable lives under `${XDG_CACHE_HOME:-$HOME/.cache}/segue-core/subrosa/0.2.0/`.
+Subrosa shares its store across worktrees. Run `debug/segue` under the
+`target/.subrosa/` directory printed by the build, not Cargo's `target/debug/segue`.
+
+`scripts/dev.sh test` requests `--verify-reuse` on Subrosa. A plain `sr test`
+can reuse a previous pass without running the case. See the
+[measurements and limitations](docs/subrosa.md) before widening the default.
+
+To roll back, run `cargo check --locked -p segue-cli` (or `cargo build` / `cargo test`
+with the same arguments). No manifest conversion or cache cleanup is needed.
+The helper propagates failures without retrying them under another tool.
+
+### Required validation
+
+Keep Cargo for full and security-sensitive validation, CI, release profiles,
+FFI, Android, Apple and other cross builds. Run the following before submitting:
 
 ```sh
+bash scripts/tests/dev.test.sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features --locked -- \
   -D warnings -W clippy::perf -W clippy::suspicious
