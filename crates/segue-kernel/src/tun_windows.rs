@@ -5,13 +5,12 @@
 //! before any Segue route exists; exit host routes go on the physical
 //! interface first; the four half-routes go on the adapter last. Routes are
 //! `CreateIpForwardEntry2` rows (see [`super::forward_row`]). A route that
-//! already exists is kept and adopted, as `EEXIST` is on macOS.
+//! already exists is borrowed and never enters the cleanup ledger.
 //!
 //! Teardown deletes the routes in reverse, ends the session and closes the
 //! adapter, which removes it. A killed process gets only the last part: the
 //! OS closes its handles, the adapter disappears and the half-routes with it.
-//! The exit host routes stay on the physical interface, harmless, until the
-//! next start adopts them.
+//! Exit host routes left after a hard kill cannot be distinguished from foreign rows.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
@@ -29,8 +28,9 @@ use tokio::sync::Notify;
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    CancelMibChangeNotify2, ConvertInterfaceLuidToIndex, CreateIpForwardEntry2,
-    CreateUnicastIpAddressEntry, DeleteIpForwardEntry2, FreeMibTable, GetBestRoute2, GetIfTable2,
+    CancelMibChangeNotify2, ConvertInterfaceGuidToLuid, ConvertInterfaceIndexToLuid,
+    ConvertInterfaceLuidToIndex, CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
+    DeleteIpForwardEntry2, FreeMibTable, GetBestRoute2, GetIfTable2, GetIpForwardEntry2,
     GetIpForwardTable2, GetIpInterfaceEntry, GetIpInterfaceTable, GetUnicastIpAddressTable,
     InitializeIpForwardEntry, InitializeIpInterfaceEntry, InitializeUnicastIpAddressEntry,
     NotifyIpInterfaceChange, NotifyRouteChange2, SetInterfaceDnsSettings, SetIpInterfaceEntry,
@@ -48,8 +48,9 @@ use windows_sys::Win32::Networking::WinSock::{
 
 use super::{
     exclusion_routes, exit_targets, forward_row, retry_while, windows_adapter_addresses,
-    windows_split_defaults, ExitTargets, InterfaceBind, PhysicalPath, RefreshOutcome, RibEntry,
-    RoutePlan, RouteSpec, RouteTracker, TunAddress, TunSession,
+    windows_routes::CreatedRoutes, windows_split_defaults, ExitTargets, InterfaceBind,
+    PhysicalPath, RefreshOutcome, RibEntry, RoutePlan, RouteSpec, RouteTracker, TunAddress,
+    TunSession,
 };
 
 /// `ERROR_NOT_FOUND`: the route is already gone (the adapter took it along).
@@ -213,7 +214,7 @@ pub struct LiveTun {
     session: Option<Arc<Session>>,
     adapter: Option<Arc<Adapter>>,
     adapter_index: u32,
-    routes: Vec<RouteSpec>,
+    routes: CreatedRoutes,
     tracker: Option<RouteTracker>,
 }
 
@@ -244,68 +245,29 @@ impl LiveTun {
             RoutePlan::Offline => Ok(RefreshOutcome::Offline),
             RoutePlan::Apply(mutation) => {
                 // Install new exclusions before deleting superseded ones:
-                // `(InterfaceIndex, DestinationPrefix, NextHop)` is distinct
-                // across interfaces and gateways in IP Helper.
+                self.routes.install(
+                    mutation
+                        .add_exclusions
+                        .iter()
+                        .chain(&mutation.repair_splits),
+                    create_route,
+                    delete_route,
+                )?;
                 for add in &mutation.add_exclusions {
-                    match write_route(add, true) {
-                        Ok(()) => tracker.record_added(add),
-                        Err(e) if super::route_add_already_present(&e) => {
-                            tracker.record_added(add);
-                        }
-                        Err(e) => {
-                            self.routes = tracker.owned_routes();
-                            return Err(io::Error::new(e.kind(), format!("route add {add}: {e}")));
-                        }
-                    }
+                    tracker.record_added(add);
                 }
                 for old in &mutation.remove_exclusions {
-                    match write_route(old, false) {
-                        Ok(()) => tracker.record_removed(old),
-                        Err(e) => {
-                            let code = e.raw_os_error().map(|c| c as u32);
-                            if code == Some(ERROR_NOT_FOUND) || code == Some(ERROR_FILE_NOT_FOUND) {
-                                tracker.record_removed(old);
-                            } else {
-                                self.routes = tracker.owned_routes();
-                                return Err(io::Error::new(
-                                    e.kind(),
-                                    format!("route delete {old}: {e}"),
-                                ));
-                            }
-                        }
-                    }
+                    self.routes.remove(old, delete_route)?;
+                    tracker.record_removed(old);
                 }
-                for split in &mutation.repair_splits {
-                    match on_adapter(|| write_route(split, true)) {
-                        Ok(()) => {}
-                        Err(e) if super::route_add_already_present(&e) => {}
-                        Err(e) => {
-                            self.routes = tracker.owned_routes();
-                            return Err(io::Error::new(
-                                e.kind(),
-                                format!("route add {split}: {e}"),
-                            ));
-                        }
-                    }
-                }
-                let outcome = tracker.commit(mutation);
-                self.routes = tracker.owned_routes();
-                Ok(outcome)
+                Ok(tracker.commit(mutation))
             }
         }
     }
 
     pub fn shutdown(&mut self) {
         self.tracker = None;
-        let routes = std::mem::take(&mut self.routes);
-        for spec in routes.into_iter().rev() {
-            if let Err(e) = write_route(&spec, false) {
-                let code = e.raw_os_error().map(|c| c as u32);
-                if code != Some(ERROR_NOT_FOUND) && code != Some(ERROR_FILE_NOT_FOUND) {
-                    eprintln!("segue-kernel: delete route {spec}: {e}");
-                }
-            }
-        }
+        self.routes.clear(delete_route);
         // The packet pump holds the session too; the caller stops it first,
         // so these are the last references. Session before adapter.
         self.session.take();
@@ -326,7 +288,7 @@ fn win32(rc: u32, what: &str) -> io::Result<()> {
 
 struct Configured {
     adapter_index: u32,
-    routes: Vec<RouteSpec>,
+    routes: CreatedRoutes,
     notes: Vec<String>,
     v4_path: PhysicalPath,
     v6_path: Option<PhysicalPath>,
@@ -344,9 +306,24 @@ pub fn bring_up(
     let dll = Wintun::load().map_err(|e| format!("wintun: {e}"))?;
     let adapter = Adapter::create_or_open(&dll, ADAPTER_NAME, TUNNEL_TYPE, ADAPTER_GUID)
         .map_err(|e| format!("wintun adapter: {e}"))?;
+    let luid = adapter.luid();
+    let mut expected = NET_LUID_LH { Value: 0 };
+    on_adapter(|| {
+        // SAFETY: the GUID is fixed and expected is a writable LUID.
+        let rc =
+            unsafe { ConvertInterfaceGuidToLuid(&GUID::from_u128(ADAPTER_GUID), &mut expected) };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        Ok(())
+    })
+    .map_err(|e| format!("wintun adapter identity: {e}"))?;
+    // SAFETY: the successful lookup initialized the union.
+    if luid == 0 || luid != unsafe { expected.Value } {
+        return Err("wintun adapter: unexpected identity".into());
+    }
     let session = Session::start(&adapter, segue_wintun::ring::DEFAULT_RING_CAPACITY)
         .map_err(|e| format!("wintun session: {e}"))?;
-    let luid = adapter.luid();
     // On failure both handles drop here, which removes the adapter and any
     // route configure() left on it; configure() removes its own host routes.
     let cfg = configure(luid, addr, outbounds, relays, dll.driver_version())?;
@@ -450,8 +427,11 @@ fn configure(
     let splits = windows_split_defaults(addr, index);
     let mut specs = exclusions.clone();
     specs.extend(splits.iter().cloned());
-    let installed = install(&specs, &mut notes).map_err(|e| e.to_string())?;
-    notes.push(format!("installed {} routes", installed.len()));
+    let mut installed = CreatedRoutes::default();
+    installed
+        .install(&specs, create_route, delete_route)
+        .map_err(|e| e.to_string())?;
+    notes.push(format!("configured {} routes", specs.len()));
     Ok(Configured {
         adapter_index: index,
         routes: installed,
@@ -481,35 +461,7 @@ fn resolve_targets(mut targets: ExitTargets) -> ExitTargets {
     targets
 }
 
-/// Routes this process owns afterwards. An already-present route is adopted
-/// but not deleted if a later add fails.
-fn install(specs: &[RouteSpec], notes: &mut Vec<String>) -> io::Result<Vec<RouteSpec>> {
-    let mut owned = Vec::new();
-    let mut created = Vec::new();
-    for spec in specs {
-        match on_adapter(|| write_route(spec, true)) {
-            Ok(()) => {
-                owned.push(spec.clone());
-                created.push(spec.clone());
-            }
-            Err(e) if super::route_add_already_present(&e) => {
-                notes.push(format!("route already exists, kept: {spec}"));
-                owned.push(spec.clone());
-            }
-            Err(e) => {
-                for added in created.iter().rev() {
-                    let _ = write_route(added, false);
-                }
-                return Err(io::Error::new(e.kind(), format!("route add {spec}: {e}")));
-            }
-        }
-    }
-    Ok(owned)
-}
-
-/// `CreateIpForwardEntry2` (`add`) or `DeleteIpForwardEntry2`. The raw
-/// Win32 code is kept so callers can recognise "already exists".
-fn write_route(spec: &RouteSpec, add: bool) -> io::Result<()> {
+fn route_row(spec: &RouteSpec) -> io::Result<MIB_IPFORWARD_ROW2> {
     let row = forward_row(spec).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     // SAFETY: plain data; InitializeIpForwardEntry sets the defaults.
     let mut mib: MIB_IPFORWARD_ROW2 = unsafe { std::mem::zeroed() };
@@ -521,19 +473,48 @@ fn write_route(spec: &RouteSpec, add: bool) -> io::Result<()> {
     mib.NextHop = sockaddr_inet(row.next_hop);
     mib.Metric = row.metric;
     mib.Protocol = MIB_IPPROTO_NETMGMT;
-    // SAFETY: `mib` is fully initialised for the duration of the call.
-    let rc = unsafe {
-        if add {
-            CreateIpForwardEntry2(&mib)
-        } else {
-            DeleteIpForwardEntry2(&mib)
+    Ok(mib)
+}
+
+fn create_route(spec: &RouteSpec) -> io::Result<Option<u64>> {
+    let mut mib = route_row(spec)?;
+    on_adapter(|| {
+        // SAFETY: mib is initialized; use the same LUID for creation and cleanup.
+        let rc = unsafe { ConvertInterfaceIndexToLuid(mib.InterfaceIndex, &mut mib.InterfaceLuid) };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
         }
-    };
+        // SAFETY: the lookup initialized the LUID.
+        let rc = unsafe { CreateIpForwardEntry2(&mib) };
+        if rc == 0 {
+            return Ok(Some(unsafe { mib.InterfaceLuid.Value }));
+        }
+        let err = io::Error::from_raw_os_error(rc as i32);
+        if super::route_add_already_present(&err) {
+            Ok(None)
+        } else {
+            Err(err)
+        }
+    })
+}
+
+fn delete_route(spec: &RouteSpec, luid: u64) -> io::Result<()> {
+    let mut mib = route_row(spec)?;
+    mib.InterfaceLuid.Value = luid;
+    let metric = mib.Metric;
+    // SAFETY: a complete route key, with the original LUID rather than a recycled index.
+    let mut rc = unsafe { GetIpForwardEntry2(&mut mib) };
     if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::from_raw_os_error(rc as i32))
+        if mib.Protocol != MIB_IPPROTO_NETMGMT || mib.Metric != metric {
+            return Ok(());
+        }
+        // SAFETY: the row was just read back from IP Helper.
+        rc = unsafe { DeleteIpForwardEntry2(&mib) };
     }
+    if rc == ERROR_NOT_FOUND || rc == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    win32(rc, "delete route")
 }
 
 fn sockaddr_inet(ip: IpAddr) -> SOCKADDR_INET {

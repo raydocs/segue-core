@@ -153,6 +153,10 @@ fn run_loaded(args: &RunArgs, log: &Arc<Log>) -> Result<Code, RunFailure> {
 }
 
 async fn run_session(config: &KernelConfig, log: &Arc<Log>) -> Result<Code, RunFailure> {
+    // A busy proxy port must fail before we touch the machine's routes.
+    let listener = tokio::net::TcpListener::bind(config.listen)
+        .await
+        .map_err(|e| RunFailure::runtime(format!("listen {}: {e}", config.listen)))?;
     let relays: Vec<_> = config.exits.iter().map(|e| e.relay.ip()).collect();
     // Route install is synchronous and must finish before any dial, while the
     // system default route is still the physical one. Nothing else is running
@@ -180,9 +184,6 @@ async fn run_session(config: &KernelConfig, log: &Arc<Log>) -> Result<Code, RunF
         .with_warm_carrier(true)
         .with_carrier_kinds(config.carrier_kinds.clone()),
     );
-    let listener = tokio::net::TcpListener::bind(config.listen)
-        .await
-        .map_err(|e| RunFailure::runtime(format!("listen {}: {e}", config.listen)))?;
     let listen_at = listener
         .local_addr()
         .map_err(|e| RunFailure::runtime(format!("listen: {e}")))?;

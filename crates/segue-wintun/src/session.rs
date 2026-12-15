@@ -179,7 +179,8 @@ impl Adapter {
             // SAFETY: `name_w` is NUL-terminated.
             let opened = unsafe { (dll.open_adapter)(name_w.as_ptr()) };
             if opened.is_null() {
-                return Err(create);
+                let open = last_error("WintunOpenAdapter");
+                return Err(io::Error::new(open.kind(), format!("{create}; {open}")));
             }
             opened
         } else {
