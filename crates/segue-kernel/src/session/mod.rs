@@ -311,6 +311,15 @@ struct State {
 }
 
 impl State {
+    /// The watch version catches an off/on pair even when the final value
+    /// is unchanged. Check under the state lock before publishing a dial.
+    fn check_connection(&self, off: &watch::Receiver<bool>) -> std::io::Result<()> {
+        if self.user_off || self.revoked.is_some() || off.has_changed().unwrap_or(true) {
+            return Err(std::io::Error::other("connection ended"));
+        }
+        Ok(())
+    }
+
     /// Exit for a new session. A named choice is that exit. Under Auto,
     /// the quality-based choice ([`AutoChoice`]) decides among the exits
     /// that are up, preferring lower loss then lower RTT with hysteresis;
@@ -769,12 +778,20 @@ impl KernelDialer {
     }
 
     /// Start exit `i`'s control stream unless it is running.
-    fn ensure_channel(&self, i: usize, ticket: &[u8]) {
+    fn ensure_channel(
+        &self,
+        i: usize,
+        ticket: &[u8],
+        off: &watch::Receiver<bool>,
+    ) -> Result<(), DialError> {
+        let st = self.state.lock().unwrap();
+        st.check_connection(off)
+            .map_err(|e| DialError(e.to_string()))?;
         let ch = &self.channels[i];
         let mut task = ch.task.lock().unwrap();
         if task.as_ref().is_some_and(|h| !h.is_finished()) || ch.rejected.lock().unwrap().is_some()
         {
-            return;
+            return Ok(());
         }
         let hello = CtrlHello {
             version: VERSION,
@@ -789,11 +806,18 @@ impl KernelDialer {
         let name = self.exits[i].name.clone();
         let state = self.state.clone();
         let revoked = self.revoked.clone();
+        let mut cancelled = revoked.subscribe();
+        let off = off.clone();
+        let warm = self.warm.clone();
         let rejected = ch.rejected.clone();
         *task = Some(tokio::spawn(async move {
             let (tx, mut rx) = mpsc::unbounded_channel();
             let hints = async move {
                 while let Some(h) = rx.recv().await {
+                    let mut st = state.lock().unwrap();
+                    if st.check_connection(&off).is_err() {
+                        return;
+                    }
                     match h {
                         ControlHint::Stall {
                             session_id,
@@ -810,29 +834,28 @@ impl KernelDialer {
                         // A control PING/PONG round trip: the exit's RTT
                         // sample for the quality-based exit choice.
                         ControlHint::Rtt(rtt) => {
-                            state.lock().unwrap().health[i].quality.on_rtt(rtt);
+                            st.health[i].quality.on_rtt(rtt);
                         }
                         // The relay resets the sessions too, but its RSTs
                         // ride the data carriers, which may be dead while
                         // this stream works: reset every session locally and
                         // refuse new ones (r5 N10).
-                        ControlHint::Revoked(c) => {
-                            eprintln!("segue-kernel: exit {name}: device revoked (code {c})");
-                            state.lock().unwrap().revoked = Some(c);
-                            revoked.send_replace(Some(c));
-                        }
-                        // The relay refused the control stream for good
-                        // (r11 R3): no Dead, no reconnect loop. A refused
-                        // device is a revocation like the one above.
-                        ControlHint::Rejected(c) => {
-                            eprintln!(
-                                "segue-kernel: exit {name}: control stream refused (code {c}), not retried"
-                            );
-                            *rejected.lock().unwrap() = Some(c);
-                            if c == code::REVOKED {
-                                state.lock().unwrap().revoked = Some(c);
-                                revoked.send_replace(Some(c));
+                        ControlHint::Revoked(c) | ControlHint::Rejected(c) => {
+                            if matches!(h, ControlHint::Rejected(_)) {
+                                eprintln!("segue-kernel: exit {name}: control stream refused (code {c}), not retried");
+                                *rejected.lock().unwrap() = Some(c);
+                                if c != code::REVOKED {
+                                    return;
+                                }
                             }
+                            eprintln!("segue-kernel: exit {name}: device revoked (code {c})");
+                            st.revoked = Some(c);
+                            revoked.send_replace(Some(c));
+                            // A failed refill can leave a probe parked without a watcher.
+                            for w in &warm {
+                                w.reset();
+                            }
+                            return;
                         }
                     }
                 }
@@ -850,11 +873,14 @@ impl KernelDialer {
                 }
             };
             tokio::select! {
+                biased;
+                _ = cancelled.changed() => {}
                 _ = async { tokio::join!(run_control(connect, hello, timing, tx), hints) } => {}
                 // No sessions on this exit: no control stream (no idle wake-ups).
                 _ = idle => {}
             }
         }));
+        Ok(())
     }
 
     pub fn posture(&self) -> Posture {
@@ -970,10 +996,17 @@ impl KernelDialer {
         st.user_off = true;
         for h in &mut st.health {
             h.ks_event(Event::UserDisconnect);
+            h.sessions.clear();
+            h.ladder.probing = false;
+            h.ladder.on_probe(None);
         }
         self.off.send_replace(true);
+        for w in &self.warm {
+            w.reset();
+        }
         for c in &self.channels {
             c.stop();
+            c.sessions.lock().unwrap().clear();
         }
     }
 
@@ -997,15 +1030,20 @@ impl KernelDialer {
     /// on the new interface, and moves every live session to a fresh carrier
     /// with `RESUME`. AI exit pinning (`ai_pin`) is preserved.
     pub fn on_network_change(&self) {
+        let off = self.off.subscribe();
         self.engine.on_network_change();
-        // A carrier parked on the old path may not have noticed it is gone.
-        for w in &self.warm {
-            w.discard();
-        }
         {
             let mut st = self.state.lock().unwrap();
-            if st.user_off || st.revoked.is_some() {
+            if st.check_connection(&off).is_err() {
                 return;
+            }
+            // A carrier parked on the old path may not have noticed it is gone.
+            for w in &self.warm {
+                w.discard();
+            }
+            for ch in &self.channels {
+                ch.stop();
+                ch.epoch.send_modify(|e| *e = e.wrapping_add(1));
             }
             for h in &mut st.health {
                 h.network = h.network.wrapping_add(1);
@@ -1024,11 +1062,11 @@ impl KernelDialer {
             .find(|r| !r.ticket.is_empty())
             .map(|r| r.ticket.clone());
         for (i, ch) in self.channels.iter().enumerate() {
-            ch.stop();
-            ch.epoch.send_modify(|e| *e = e.wrapping_add(1));
             if !ch.sessions.lock().unwrap().is_empty() {
                 if let Some(ticket) = ticket.as_deref() {
-                    self.ensure_channel(i, ticket);
+                    if self.ensure_channel(i, ticket, &off).is_err() {
+                        return;
+                    }
                 }
             }
         }
@@ -1038,6 +1076,8 @@ impl KernelDialer {
     /// reality before any flow arrives (after connect / set_exit). Under
     /// Auto, a failed exit moves the pick on, so each exit is tried once.
     pub async fn probe(&self) -> Result<(), DialError> {
+        let mut off = self.off.subscribe();
+        let mut revoked = self.revoked.subscribe();
         let mut last = DialError("no exits configured".into());
         for _ in 0..self.exits.len() {
             let (i, auto) = {
@@ -1045,14 +1085,27 @@ impl KernelDialer {
                 if st.user_off {
                     return Err(DialError("disconnected".into()));
                 }
+                if let Some(c) = st.revoked {
+                    return Err(DialError(format!("device revoked (code {c})")));
+                }
                 (st.pick(), st.choice.is_none())
             };
             let network = self.warm[i].network();
-            match (self.connector(i))().await {
+            let result = tokio::select! {
+                biased;
+                _ = off.changed() => return Err(DialError("disconnected".into())),
+                _ = revoked.changed() => return Err(DialError("device revoked".into())),
+                result = (self.connector(i))() => result,
+            };
+            match result {
                 Ok(carrier) => {
+                    let st = self.state.lock().unwrap();
+                    if st.check_connection(&off).is_err() {
+                        return Err(DialError("probe cancelled".into()));
+                    }
                     if self.warm_carrier {
                         self.warm[i].park(carrier, network);
-                        self.warm[i].fill(self.warm_dial(i), self.off.subscribe());
+                        self.warm[i].fill(self.warm_dial(i), off, revoked);
                     }
                     return Ok(());
                 }
@@ -1119,28 +1172,22 @@ impl KernelDialer {
         let flows = self.session_cfg.dgram.flows.clamp(1, 2);
         let engine = self.engine.clone();
         let state = self.state.clone();
+        let off = self.off.subscribe();
         Some(DgramCtl {
             open: Arc::new(move |idx| {
                 let engine = engine.clone();
                 let state = state.clone();
+                let off = off.clone();
                 let tag = carriers[idx % carriers.len()].clone();
                 Box::pin(async move {
-                    let allowed = {
-                        let st = state.lock().unwrap();
-                        !st.user_off && st.revoked.is_none()
-                    };
-                    if !allowed {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            "tunnel off or revoked",
-                        ));
-                    }
+                    state.lock().unwrap().check_connection(&off)?;
                     let target_addr = TargetAddr::Ip(relay.ip());
                     let port = relay.port();
                     let udp = engine
                         .dial_udp(Some(&tag), &target_addr, port)
                         .await
                         .map_err(|e| std::io::Error::other(e.0))?;
+                    state.lock().unwrap().check_connection(&off)?;
                     if !udp.loses_datagrams() {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::Unsupported,
@@ -1202,11 +1249,12 @@ impl KernelDialer {
         let rungs = Arc::new(self.exits[i].rungs());
         let redundant = self.exits[i].redundant_carrier.clone();
         let relay = self.exits[i].relay;
+        let off = self.off.subscribe();
         let warm = (report && self.warm_carrier).then(|| {
             (
                 self.warm[i].clone(),
                 self.warm_dial(i),
-                self.off.subscribe(),
+                self.revoked.subscribe(),
             )
         });
         let prober = self.prober(i);
@@ -1219,6 +1267,7 @@ impl KernelDialer {
             let state = state.clone();
             let rungs = rungs.clone();
             let redundant = redundant.clone();
+            let off = off.clone();
             let warm = warm.clone();
             let prober = prober.clone();
             let second_started = Arc::clone(&second_started);
@@ -1235,6 +1284,7 @@ impl KernelDialer {
                     }
                     let (carrier, network) = {
                         let st = state.lock().unwrap();
+                        st.check_connection(&off)?;
                         let h = &st.health[i];
                         (
                             redundant.unwrap_or_else(|| rungs[h.ladder.current()].clone()),
@@ -1249,6 +1299,7 @@ impl KernelDialer {
                     return match timed {
                         Ok(Ok(stream)) => {
                             let mut st = state.lock().unwrap();
+                            st.check_connection(&off)?;
                             let h = &mut st.health[i];
                             if h.network == network && !h.unproven {
                                 h.ks_event(Event::ChannelUp);
@@ -1260,8 +1311,10 @@ impl KernelDialer {
                         Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
                     };
                 }
-                if let Some((warm, dial, off)) = &warm {
-                    let ladder = &mut state.lock().unwrap().health[i].ladder;
+                if let Some((warm, dial, revoked)) = &warm {
+                    let mut st = state.lock().unwrap();
+                    st.check_connection(&off)?;
+                    let ladder = &mut st.health[i].ladder;
                     if ladder.warm_stale() {
                         warm.discard();
                     }
@@ -1269,7 +1322,7 @@ impl KernelDialer {
                         // Parked since the last change: on the current rung.
                         let rung = ladder.current();
                         ladder.on_dialed(rung);
-                        warm.fill(dial.clone(), off.clone());
+                        warm.fill(dial.clone(), off.clone(), revoked.clone());
                         return Ok(parked);
                     }
                 }
@@ -1282,6 +1335,7 @@ impl KernelDialer {
                     // hold the state lock. Unknown until the first control PING.
                     let (rung, srtt, network) = {
                         let mut st = state.lock().unwrap();
+                        st.check_connection(&off)?;
                         let h = &mut st.health[i];
                         h.ladder.used = Some(tokio::time::Instant::now());
                         (h.ladder.current(), h.quality.snapshot().srtt, h.network)
@@ -1291,6 +1345,8 @@ impl KernelDialer {
                     let carrier = rungs[rung].clone();
                     let dial_carrier = carrier.clone();
                     let engine = engine.clone();
+                    let attempt_off = off.clone();
+                    let attempt_state = state.clone();
                     let raced = tokio::time::timeout(
                         if last {
                             CARRIER_TIMEOUT
@@ -1301,7 +1357,14 @@ impl KernelDialer {
                             move || {
                                 let engine = engine.clone();
                                 let carrier = dial_carrier.clone();
+                                let off = attempt_off.clone();
+                                let state = attempt_state.clone();
                                 async move {
+                                    state
+                                        .lock()
+                                        .unwrap()
+                                        .check_connection(&off)
+                                        .map_err(|e| DialError(e.to_string()))?;
                                     engine
                                         .dial(
                                             Some(&carrier),
@@ -1317,6 +1380,7 @@ impl KernelDialer {
                     .await;
                     let (result, loser) = {
                         let mut st = state.lock().unwrap();
+                        st.check_connection(&off)?;
                         let h = &mut st.health[i];
                         if h.network != network {
                             // Leave the original caller its result, but don't start a
@@ -1386,9 +1450,9 @@ impl KernelDialer {
                     }
                 };
                 prober();
-                if let (Ok(_), Some((warm, dial, off))) = (&result, &warm) {
+                if let (Ok(_), Some((warm, dial, revoked))) = (&result, &warm) {
                     warm.touch();
-                    warm.fill(dial.clone(), off.clone());
+                    warm.fill(dial.clone(), off, revoked.clone());
                 }
                 result
             })
@@ -1405,9 +1469,13 @@ impl KernelDialer {
         let rungs = Arc::new(self.exits[i].rungs());
         let relay = self.exits[i].relay;
         let off = self.off.subscribe();
+        let revoked = self.revoked.subscribe();
         Arc::new(move || {
             {
                 let mut st = state.lock().unwrap();
+                if st.check_connection(&off).is_err() {
+                    return;
+                }
                 let l = &mut st.health[i].ladder;
                 if l.current() == 0 || l.probing {
                     return;
@@ -1418,18 +1486,23 @@ impl KernelDialer {
             let state = state.clone();
             let rungs = rungs.clone();
             let mut off = off.clone();
+            let mut revoked = revoked.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
+                        biased;
+                        _ = off.changed() => return,
+                        _ = revoked.changed() => return,
                         _ = tokio::time::sleep(ladder::PROBE_EVERY) => {}
-                        _ = off.changed() => {}
                     }
                     let (cur, network) = {
                         let mut st = state.lock().unwrap();
-                        let off = st.user_off || st.revoked.is_some();
+                        if st.check_connection(&off).is_err() {
+                            return;
+                        }
                         let l = &mut st.health[i].ladder;
                         let idle = l.used.is_none_or(|t| t.elapsed() > ladder::PROBE_IDLE);
-                        if off || idle || l.current() == 0 {
+                        if idle || l.current() == 0 {
                             l.probing = false;
                             return;
                         }
@@ -1439,13 +1512,21 @@ impl KernelDialer {
                     let target = TargetAddr::Ip(relay.ip());
                     for (k, carrier) in rungs.iter().enumerate().take(cur) {
                         let dial = engine.dial(Some(carrier), &target, relay.port());
-                        if let Ok(Ok(_)) = tokio::time::timeout(ladder::FALLBACK_AFTER, dial).await
-                        {
+                        let result = tokio::select! {
+                            biased;
+                            _ = off.changed() => return,
+                            _ = revoked.changed() => return,
+                            result = tokio::time::timeout(ladder::FALLBACK_AFTER, dial) => result,
+                        };
+                        if let Ok(Ok(_)) = result {
                             best = Some(k);
                             break;
                         }
                     }
                     let mut st = state.lock().unwrap();
+                    if st.check_connection(&off).is_err() {
+                        return;
+                    }
                     let h = &mut st.health[i];
                     if h.network != network {
                         continue;
@@ -1511,10 +1592,10 @@ impl KernelDialer {
         let start = Instant::now();
         let mut tries = 0;
         let mut pin = None;
+        let off = self.off.subscribe();
         loop {
-            let mut exit = None;
             match self
-                .open_once(r, addr, port, pin, &mut exit, first_data)
+                .open_once(r, addr, port, &mut pin, &off, first_data)
                 .await
             {
                 Err((e, Some(c)))
@@ -1536,7 +1617,6 @@ impl KernelDialer {
                     // because nothing tried it). Its OPENED, or data
                     // moving, is what restores the exit. The pin holds only
                     // while the user's exit choice is unchanged.
-                    pin = exit;
                 }
                 res => return res.map_err(|(e, _)| e),
             }
@@ -1548,14 +1628,14 @@ impl KernelDialer {
         r: &SegueRoute,
         addr: &TargetAddr,
         port: u16,
-        pin: Option<(usize, u64)>,
-        exit: &mut Option<(usize, u64)>,
+        pin: &mut Option<(usize, u64)>,
+        off: &watch::Receiver<bool>,
         first_data: &[u8],
     ) -> Result<(crate::dial::Stream, usize), (DialError, Option<u8>)> {
         let groups: Vec<String> = self.exits.iter().map(|e| e.group().to_string()).collect();
         let i = {
             let mut st = self.state.lock().unwrap();
-            if st.user_off {
+            if st.user_off || off.has_changed().unwrap_or(true) {
                 return Err((DialError("refused: disconnected".into()), None));
             }
             if let Some(c) = st.revoked {
@@ -1582,7 +1662,7 @@ impl KernelDialer {
             } else {
                 pinned.unwrap_or_else(|| st.pick())
             };
-            *exit = Some((i, st.choice_gen));
+            *pin = Some((i, st.choice_gen));
             let h = &st.health[i];
             // Posture decides. Protection comes from the route's exit class,
             // not from a second AI check. A strict Refuse is immediate while
@@ -1650,7 +1730,13 @@ impl KernelDialer {
         let ch = &self.channels[i];
         let sid = s.session_id();
         let (stall_tx, stall_rx) = mpsc::unbounded_channel();
-        ch.sessions.lock().unwrap().insert(sid, stall_tx);
+        let rep = HealthReporter::new(self.state.clone(), i);
+        {
+            let st = self.state.lock().unwrap();
+            st.check_connection(off)
+                .map_err(|e| (DialError(e.to_string()), None))?;
+            ch.sessions.lock().unwrap().insert(sid, stall_tx);
+        }
         let sessions = ch.sessions.clone();
         let (open_tx, open_rx) = tokio::sync::oneshot::channel();
         let (closed_tx, mut closed_rx) = tokio::sync::oneshot::channel();
@@ -1660,14 +1746,15 @@ impl KernelDialer {
             closed: Some(closed_tx),
             opened: Some(open_tx),
             cancel: Some(self.revoked.subscribe()),
-            health: Some({
-                let rep = HealthReporter::new(self.state.clone(), i);
-                Arc::new(move |r| rep.report(r))
-            }),
+            health: Some(Arc::new(move |r| rep.report(r))),
             quality: Some({
                 let state = self.state.clone();
+                let off = off.clone();
                 Arc::new(move |e: QualityEvent| {
-                    state.lock().unwrap().health[i].quality.on_event(e);
+                    let mut st = state.lock().unwrap();
+                    if st.check_connection(&off).is_ok() {
+                        st.health[i].quality.on_event(e);
+                    }
                 })
             }),
             standby: self.standby_ctl(i, r.exit_class),
@@ -1682,12 +1769,14 @@ impl KernelDialer {
             } else {
                 Box::pin(run_client_ctl(s, far, self.connector(i), ctl))
             };
-        let mut off = self.off.subscribe();
+        let mut disconnect = off.clone();
         tokio::spawn(async move {
             tokio::select! {
+                // Even if the user turned Segue back on before this task ran,
+                // a disconnect retires this session and its carriers.
+                biased;
+                _ = disconnect.changed() => {}
                 _ = run => {}
-                // Dropping the session drops its carriers and the app pipe.
-                _ = off.wait_for(|off| *off) => {}
             }
             sessions.lock().unwrap().remove(&sid);
         });
@@ -1698,12 +1787,12 @@ impl KernelDialer {
             o = open_rx => match o {
                 Ok(()) => {
                     // Only a working route gets (and keeps) a control stream.
-                    self.ensure_channel(i, &r.ticket);
+                    self.ensure_channel(i, &r.ticket, off).map_err(|e| (e, None))?;
                     Ok((Box::new(SessionStream::new(app, closed_rx)), consumed))
                 }
-                Err(_) => Err(self.refused(i, (&mut closed_rx).await.ok())),
+                Err(_) => Err(self.refused(i, (&mut closed_rx).await.ok(), off)),
             },
-            c = &mut closed_rx => Err(self.refused(i, c.ok())),
+            c = &mut closed_rx => Err(self.refused(i, c.ok(), off)),
             _ = tokio::time::sleep(OPEN_WAIT) => Err((DialError("session open timed out".into()), None)),
         }
     }
@@ -1715,10 +1804,18 @@ impl KernelDialer {
     /// health failure (r11 R5), aggregated like a session's `Failed`;
     /// others (the target, the site, capacity) are not, and none of them
     /// proves the exit.
-    fn refused(&self, i: usize, reason: Option<CloseReason>) -> (DialError, Option<u8>) {
+    fn refused(
+        &self,
+        i: usize,
+        reason: Option<CloseReason>,
+        off: &watch::Receiver<bool>,
+    ) -> (DialError, Option<u8>) {
         let (e, c) = closed_err(reason);
+        let mut st = self.state.lock().unwrap();
+        if off.has_changed().unwrap_or(true) {
+            return (DialError("refused: disconnected".into()), None);
+        }
         if c.is_some_and(refusal_fails_exit) {
-            let mut st = self.state.lock().unwrap();
             let h = &mut st.health[i];
             if !h.proven(Instant::now()) {
                 h.unproven = true;
@@ -1834,7 +1931,9 @@ impl HealthReporter {
 
     fn report(&self, r: SessionHealth) {
         let mut st = self.state.lock().unwrap();
-        session_health(&mut st.health[self.i], self.id, r, Instant::now());
+        if st.health[self.i].sessions.contains_key(&self.id) {
+            session_health(&mut st.health[self.i], self.id, r, Instant::now());
+        }
     }
 }
 

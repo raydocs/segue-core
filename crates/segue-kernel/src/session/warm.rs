@@ -97,23 +97,40 @@ impl Warm {
         self.inner.lock().unwrap().used = Some(Instant::now());
     }
 
+    /// Disconnect invalidates the fill task even if the user reconnects
+    /// before it runs. A fresh start can fill immediately.
+    pub(crate) fn reset(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.slot = None;
+        g.filling = false;
+        g.used = None;
+        g.network = g.network.wrapping_add(1);
+    }
+
     /// Keep one carrier parked until the exit has been idle for [`WINDOW`]
     /// or the user disconnects. One task per exit; a failed dial ends it and
     /// the next use starts it again.
-    pub(crate) fn fill(self: &Arc<Self>, dial: Connector, mut off: watch::Receiver<bool>) {
+    pub(crate) fn fill(
+        self: &Arc<Self>,
+        dial: Connector,
+        off: watch::Receiver<bool>,
+        mut revoked: watch::Receiver<Option<u8>>,
+    ) {
         {
             let mut g = self.inner.lock().unwrap();
-            if g.filling {
+            if g.filling
+                || off.has_changed().unwrap_or(true)
+                || *off.borrow()
+                || revoked.borrow().is_some()
+            {
                 return;
             }
             g.filling = true;
         }
         let warm = Arc::clone(self);
         tokio::spawn(async move {
+            let mut disconnect = off.clone();
             loop {
-                if *off.borrow() {
-                    break;
-                }
                 let (expires, wanted, network) = {
                     let g = warm.inner.lock().unwrap();
                     (
@@ -126,7 +143,13 @@ impl Warm {
                     if !wanted {
                         break;
                     }
-                    match dial().await {
+                    let result = tokio::select! {
+                        biased;
+                        _ = disconnect.changed() => return,
+                        _ = revoked.changed() => break,
+                        result = async { dial().await } => result,
+                    };
+                    match result {
                         Ok(carrier) => {
                             let mut g = warm.inner.lock().unwrap();
                             if g.slot.is_none() && g.network == network {
@@ -138,6 +161,9 @@ impl Warm {
                     continue;
                 };
                 tokio::select! {
+                    biased;
+                    _ = disconnect.changed() => return,
+                    _ = revoked.changed() => break,
                     () = warm.taken.notified() => {}
                     () = tokio::time::sleep_until(expires) => {
                         let mut g = warm.inner.lock().unwrap();
@@ -145,12 +171,14 @@ impl Warm {
                             g.slot = None;
                         }
                     }
-                    _ = off.changed() => {}
                 }
             }
             let mut g = warm.inner.lock().unwrap();
+            if off.has_changed().unwrap_or(true) {
+                return;
+            }
             g.filling = false;
-            if *off.borrow() {
+            if revoked.borrow().is_some() {
                 g.slot = None;
             }
         });
@@ -198,7 +226,8 @@ mod tests {
             })
         };
         let (_off_tx, off) = watch::channel(false);
-        warm.fill(dial, off);
+        let (_revoked_tx, revoked) = watch::channel(None);
+        warm.fill(dial, off, revoked);
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(dials.load(Ordering::SeqCst), 1);
         warm.discard();
