@@ -2564,6 +2564,73 @@ async fn a_new_session_takes_the_carrier_dialed_ahead() {
     roundtrip(second).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn revocation_stops_background_carriers_until_a_fresh_connect() {
+    let mut l = lab();
+    l.d = l.d.with_warm_carrier(true);
+    l.d.set_exit("ny").unwrap();
+    l.d.probe().await.unwrap();
+    l.d.set_exit("la").unwrap();
+    let _live = l.d.dial(Some("overseas"), &site(), 443).await.unwrap();
+    spin_until(|| l.la_controls.load(Ordering::SeqCst) > 0 && l.d.warm.iter().all(|w| w.parked()))
+        .await;
+    l.la_ctrl
+        .send(RelayCtrl::ResetDevice {
+            device: 0,
+            close_code: code::REVOKED,
+        })
+        .await
+        .unwrap();
+    spin_until(|| l.d.status().revoked.is_some() && !l.d.has_live_sessions()).await;
+    let before = l.la_dials.load(Ordering::SeqCst);
+    let parked = l.d.warm.iter().filter(|w| w.parked()).count();
+    tokio::time::sleep(warm::TTL * 2 + Duration::from_secs(1)).await;
+    let extra = l.la_dials.load(Ordering::SeqCst) - before;
+    l.d.on_network_change();
+    l.d.connect();
+    let probe = l.d.probe().await;
+    assert_eq!((parked, extra, probe.is_ok()), (0, 0, false));
+    assert_eq!(l.la_dials.load(Ordering::SeqCst), before);
+    l.d.disconnect();
+    l.d.connect();
+    l.d.probe().await.unwrap();
+    assert!(l.d.warm[0].parked());
+}
+
+#[tokio::test(start_paused = true)]
+async fn immediate_reconnect_retires_the_previous_session() {
+    let l = lab();
+    l.d.set_exit("la").unwrap();
+    let _live = l.d.dial(Some("overseas"), &site(), 443).await.unwrap();
+    l.d.disconnect();
+    l.d.connect();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(!l.d.has_live_sessions());
+    roundtrip(l.d.dial(Some("overseas"), &site(), 443).await.unwrap()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_probe_in_flight_cannot_warm_the_next_connection() {
+    let l = lab();
+    let d = l.d.with_warm_carrier(true);
+    d.set_exit("la").unwrap();
+    *l.la_hang_next.lock().unwrap() = Some(Duration::from_secs(1));
+    let probe = d.probe();
+    tokio::pin!(probe);
+    tokio::select! {
+        _ = &mut probe => panic!("probe completed before disconnect"),
+        _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+    }
+    assert_eq!(l.la_dials.load(Ordering::SeqCst), 1);
+    d.disconnect();
+    d.connect();
+    assert!(probe.await.is_err());
+    assert!(!d.warm[0].parked());
+    assert_eq!(l.la_dials.load(Ordering::SeqCst), 1);
+    d.probe().await.unwrap();
+    assert!(d.warm[0].parked());
+}
+
 /// A connect probe dialed on the old network and finishing after a network
 /// change does not park its carrier: the next session would take a carrier
 /// on the dead path.
@@ -3490,6 +3557,24 @@ async fn a_carrier_that_dials_but_carries_nothing_falls_back_on_session_evidence
         roundtrip(s).await;
     }
     assert_eq!(ladder_status(&d).1, "xhttp_reality");
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_the_dialer_releases_the_recovery_loop() {
+    let (l, engine, d) = ladder_lab();
+    engine.blocked.lock().unwrap().insert("r");
+    d.probe().await.unwrap();
+    assert_eq!(ladder_status(&d).0, 1);
+    engine.blocked.lock().unwrap().clear();
+    let before = l.la_dials.load(Ordering::SeqCst);
+    let weak = Arc::downgrade(&engine);
+    drop(engine);
+    drop(d);
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(l.la_dials.load(Ordering::SeqCst) - before, 0);
+    assert!(weak.upgrade().is_none());
 }
 
 #[tokio::test(start_paused = true)]
