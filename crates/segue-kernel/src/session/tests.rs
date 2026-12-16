@@ -3658,6 +3658,80 @@ fn ladder_lab() -> (Lab, Arc<LadderEngine>, KernelDialer) {
     (l, engine, d)
 }
 
+// Run the rebind in the same poll as a real hint, before it can take
+// the state lock. Aborting the control task cannot preempt this poll.
+type HintHook = Box<dyn FnMut(&ControlHint)>;
+thread_local! {
+    pub(super) static BEFORE_HINT: std::cell::RefCell<Option<HintHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rebind_between_receiving_and_applying_a_control_hint() {
+    let mut results = Vec::new();
+    for case in 0..3 {
+        let l = lab();
+        let d = Arc::new(l.d);
+        d.set_exit("la").unwrap();
+        let dialer = d.clone();
+        BEFORE_HINT.set(Some(Box::new(move |h| {
+            if matches!(
+                (case, h),
+                (0, ControlHint::Rtt(_)) | (1, ControlHint::Dead) | (2, ControlHint::Revoked(_))
+            ) {
+                dialer.on_network_change();
+                dialer.channels[0].stop();
+            }
+        })));
+        let _s = d.dial(Some("overseas"), &site(), 443).await.unwrap();
+        spin_until(|| {
+            d.status().quality[0].quality.srtt.is_some() || *d.channels[0].epoch.borrow() != 0
+        })
+        .await;
+        if case == 1 {
+            for (_, control, close) in l.la_holes.lock().unwrap().iter() {
+                if control.load(Ordering::SeqCst) {
+                    close.send_replace(true);
+                }
+            }
+        } else if case == 2 {
+            l.la_ctrl
+                .send(RelayCtrl::ResetDevice {
+                    device: 0,
+                    close_code: code::REVOKED,
+                })
+                .await
+                .unwrap();
+        }
+        spin_until(|| d.state.lock().unwrap().health[0].network != 0).await;
+        BEFORE_HINT.set(None);
+        results.push((
+            d.status().quality[0].quality.srtt.is_some(),
+            *d.channels[0].epoch.borrow(),
+            d.status().revoked.is_some(),
+        ));
+    }
+    assert_eq!(
+        results,
+        [(false, 1, false), (true, 1, false), (true, 1, true)]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_rebind_does_not_demote_a_working_carrier() {
+    let (l, _engine, d) = ladder_lab();
+    let d = d.with_standby_ai(false);
+    let s = d.dial(Some("ai"), &site(), 443).await.unwrap();
+    spin_until(|| l.la_controls.load(Ordering::SeqCst) == 1).await;
+    d.on_network_change();
+    spin_until(|| {
+        l.la_controls.load(Ordering::SeqCst) == 2 && l.la_carriers.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    roundtrip(s).await;
+    let q = d.status().quality[0].clone();
+    assert_eq!((q.quality.stalls, q.fallbacks, q.rung), (0, 0, 0));
+}
+
 /// REALITY blocked and Hysteria 2 dialing onto a dead path: the session
 /// evidence moves the ladder on to XHTTP, and later AI flows open there
 /// (the carrier parked ahead on the dead rung is not handed to them).

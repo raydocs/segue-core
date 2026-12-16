@@ -957,7 +957,11 @@ impl ClientSession {
         if self.need_attach {
             return;
         }
-        self.carrier_lost(now, false);
+        // We chose to leave. A short, idle attachment is not the peer
+        // repeatedly accepting RESUME and immediately closing the carrier.
+        if !self.confirmed || self.send.pending() || self.rx_partial {
+            self.carrier_lost(now, false);
+        }
         self.move_carrier(now);
     }
 

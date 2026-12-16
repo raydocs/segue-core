@@ -163,6 +163,29 @@ fn relay_with_session(t0: Instant) -> (RelayTable, ClientSession) {
 }
 
 #[test]
+fn a_short_idle_attachment_is_not_a_failure_unless_the_peer_drops_it() {
+    use segue_session::quality::QualityEvent;
+    let now = Instant::now();
+    let (_, mut idle) = relay_with_session(now);
+    idle.reattach(now);
+    assert_eq!(idle.take_quality(), None);
+    assert_eq!(idle.fruitless_carriers(), 0);
+    assert!(idle.wants_attach(now));
+
+    let (_, mut closed) = relay_with_session(now);
+    closed.on_carrier_closed(1, now);
+    assert_eq!(closed.take_quality(), Some(QualityEvent::CarrierLost));
+    assert_eq!(closed.fruitless_carriers(), 1);
+    assert!(!closed.wants_attach(now));
+
+    let (_, mut pending) = relay_with_session(now);
+    assert_eq!(pending.write(b"x"), 1);
+    pending.reattach(now);
+    assert_eq!(pending.take_quality(), Some(QualityEvent::CarrierLost));
+    assert_eq!(pending.fruitless_carriers(), 1);
+}
+
+#[test]
 fn session_is_reset_at_max_lifetime_even_when_resumed() {
     let t0 = Instant::now();
     let life = Config::default().timing.max_lifetime;

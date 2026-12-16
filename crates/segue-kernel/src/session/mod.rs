@@ -800,6 +800,7 @@ impl KernelDialer {
         };
         let connect = self.connector(i);
         let timing = self.control.clone();
+        let network = st.health[i].network;
         let epoch = ch.epoch.clone();
         let sessions = ch.sessions.clone();
         let sessions_idle = ch.sessions.clone();
@@ -814,9 +815,22 @@ impl KernelDialer {
             let (tx, mut rx) = mpsc::unbounded_channel();
             let hints = async move {
                 while let Some(h) = rx.recv().await {
+                    #[cfg(test)]
+                    tests::BEFORE_HINT.with(|f| {
+                        if let Some(run) = f.borrow_mut().as_mut() {
+                            run(&h);
+                        }
+                    });
                     let mut st = state.lock().unwrap();
                     if st.check_connection(&off).is_err() {
                         return;
+                    }
+                    // A rebind aborts the task, but cannot interrupt a hint
+                    // already waiting for the lock. Credentials outlive paths.
+                    if st.health[i].network != network
+                        && matches!(h, ControlHint::Rtt(_) | ControlHint::Dead)
+                    {
+                        continue;
                     }
                     match h {
                         ControlHint::Stall {
