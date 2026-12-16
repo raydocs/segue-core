@@ -282,6 +282,8 @@ pub struct ClientSession {
     backoff_until: Option<Instant>,
     backoff: std::time::Duration,
     last_rx: Instant,
+    /// First DATA or FIN sent after the uplink drained. Not receive evidence.
+    unacked_since: Instant,
     /// The current carrier acknowledged new data or delivered new data
     /// since it was attached.
     progressed: bool,
@@ -400,6 +402,7 @@ impl ClientSession {
             detached_since: None,
             backoff_until: None,
             last_rx: now,
+            unacked_since: now,
             progressed: false,
             fruitless: 0,
             rx_partial: false,
@@ -547,6 +550,12 @@ impl ClientSession {
         } else {
             self.cfg.timing.t_stall
         }
+    }
+
+    fn uplink_stall_at(&self) -> Option<Instant> {
+        self.send
+            .unacked()
+            .then(|| self.last_rx.max(self.unacked_since) + self.stall_limit())
     }
 
     /// The current carrier was lost and a spare is already bound: keep the
@@ -1867,6 +1876,11 @@ impl ClientSession {
                 return Some(TxNext::Frame(self.recv.force_ack()));
             }
         }
+        // Idle time before the first outstanding byte is not a stall.
+        // Further writes cannot buy more time on a silent carrier.
+        if !self.send.unacked() && self.send.has_sendable() {
+            self.unacked_since = now;
+        }
         Some(TxNext::Send)
     }
 
@@ -2160,9 +2174,7 @@ impl ClientSession {
             put(self.backoff_until);
         }
         if self.confirmed {
-            if self.send.unacked() {
-                put(Some(self.last_rx + self.stall_limit()));
-            }
+            put(self.uplink_stall_at());
             put(self.stall_hint_at());
             if writable {
                 put(self.recv.ack_deadline());
@@ -2255,8 +2267,8 @@ impl ClientSession {
         // re-attaches. An AI session waits `t_stall_ai` (see [`Self::stall_limit`])
         // with or without a spare; a hard loss does not.
         if self.confirmed
-            && (self.send.unacked() || spare_ahead)
-            && now >= self.last_rx + stall_limit
+            && (self.uplink_stall_at().is_some_and(|due| now >= due)
+                || (spare_ahead && now >= self.last_rx + stall_limit))
         {
             self.note_move(MoveReason::Stall, now);
             if !self.promote_redundant(now, true) {

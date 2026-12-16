@@ -353,6 +353,42 @@ fn relay_counts_t_live_and_the_stall_hint_it_queues() {
 }
 
 #[test]
+fn an_acknowledged_request_can_wait_then_stall_on_a_new_burst() {
+    let t0 = Instant::now();
+    let mut c = with_unacked(t0);
+    c.on_frame(
+        1,
+        Frame::Ack {
+            recv_offset: 36,
+            max_offset: 1 << 20,
+        },
+        t0,
+    )
+    .unwrap();
+    assert!(!c.send_half().unacked());
+    // The relay accepted the request, but the site has not replied.
+    let later = t0 + Duration::from_secs(21);
+    c.handle_timeout(later);
+    assert_eq!(c.carrier(), Some(1));
+    assert_eq!(c.write(b"a"), 1);
+    while c.poll_transmit(1, later).is_some() {}
+    let due = later + Duration::from_secs(5);
+    assert_eq!(c.poll_timeout(), Some(due));
+    let before = due - Duration::from_millis(1);
+    assert_eq!(c.write(b"b"), 1);
+    assert!(matches!(
+        c.poll_transmit(1, before),
+        Some(Frame::Data { .. })
+    ));
+    c.handle_timeout(before);
+    assert_eq!(c.carrier(), Some(1));
+    assert_eq!(c.poll_timeout(), Some(due));
+    c.handle_timeout(due);
+    assert_eq!(c.move_stats().stall, 1);
+    assert!(c.carrier().is_none());
+}
+
+#[test]
 fn a_non_ai_session_still_stalls_at_one_second() {
     let t0 = Instant::now();
     let mut c = client_class(t0, 0);
