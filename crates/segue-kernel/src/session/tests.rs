@@ -3804,6 +3804,44 @@ async fn idle_rebind_does_not_demote_a_working_carrier() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_blackhole_after_idle_still_gets_the_normal_stall_budget() {
+    let (l, engine, d) = ladder_lab();
+    let d = d.with_standby_ai(false);
+    engine.blocked.lock().unwrap().insert("r");
+    let mut live = d.dial(Some("ai"), &site(), 443).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    l.blackhole_la(false);
+    let start = tokio::time::Instant::now();
+    live.write_all(b"b").await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(8), live.read_u8())
+            .await
+            .unwrap()
+            .unwrap(),
+        b'b'
+    );
+    assert!(start.elapsed() >= Duration::from_secs(5));
+    assert_eq!(ladder_status(&d).0, 2);
+    assert_eq!(l.la_carriers.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_write_after_idle_keeps_the_healthy_carrier() {
+    for ms in [1000, 4900, 5100, 20000] {
+        let (l, engine, d) = ladder_lab();
+        let d = d.with_standby_ai(false);
+        engine.blocked.lock().unwrap().insert("r");
+        let mut live = d.dial(Some("ai"), &site(), 443).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        assert_eq!(ladder_status(&d), (1, "hy2", 1, 0));
+        live.write_all(b"a").await.unwrap();
+        assert_eq!(live.read_u8().await.unwrap(), b'a');
+        assert_eq!(ladder_status(&d), (1, "hy2", 1, 0), "idle {ms} ms");
+        assert_eq!(l.la_carriers.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn empty_dials_cannot_restore_a_blackholed_carrier() {
     let (_l, engine, d) = ladder_lab();
     let d = d.with_standby_ai(false);
