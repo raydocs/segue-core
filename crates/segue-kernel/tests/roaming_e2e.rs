@@ -25,7 +25,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use segue_kernel::dial::{DialError, Dialer, EngineDialer, Stream};
 use segue_kernel::rules::{Action, RuleSet};
-use segue_kernel::session::{Exit, KernelDialer, SegueRoute};
+use segue_kernel::session::{Exit, KernelDialer, SegueRoutes};
 use segue_kernel::socks::{serve, Kernel, REP_OK};
 use segue_kernel::tun_setup::InterfaceBind;
 use segue_relay::cidr::Cidr;
@@ -474,13 +474,9 @@ async fn spawn_socks(dialer: Arc<dyn Dialer>, tag: &str) -> SocketAddr {
 }
 
 fn session_dialer(engine: Arc<dyn Dialer>, proxy: SocketAddr, ticket: Vec<u8>) -> Arc<dyn Dialer> {
-    let mut routes = BTreeMap::new();
-    routes.insert(
-        "ov".into(),
-        SegueRoute {
-            ticket,
-            exit_class: segue_kernel::session::EXIT_OVERSEAS,
-        },
+    let routes = SegueRoutes::new(
+        ticket,
+        [("ov".into(), segue_kernel::session::EXIT_OVERSEAS)],
     );
     let dialer = KernelDialer::new(
         engine,
@@ -986,20 +982,12 @@ async fn silent_network_switch_reattaches_stream_and_keeps_ai_cidr_locked() {
         network_notifications: notifications.clone(),
     });
 
-    let mut routes = BTreeMap::new();
-    routes.insert(
-        "ov".into(),
-        SegueRoute {
-            ticket: ticket(&env),
-            exit_class: segue_kernel::session::EXIT_OVERSEAS,
-        },
-    );
-    routes.insert(
-        "ai-home".into(),
-        SegueRoute {
-            ticket: ticket(&env),
-            exit_class: segue_kernel::session::EXIT_AI,
-        },
+    let routes = SegueRoutes::new(
+        ticket(&env),
+        [
+            ("ov".into(), segue_kernel::session::EXIT_OVERSEAS),
+            ("ai-home".into(), segue_kernel::session::EXIT_AI),
+        ],
     );
     let dialer = Arc::new(
         KernelDialer::new(

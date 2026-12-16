@@ -179,6 +179,46 @@ fn auth(e: &Env) -> TicketAuth {
 }
 
 #[test]
+fn offline_scope_of_signed_ticket_revocation() {
+    for revoked in [42, 43] {
+        let e = env("127.0.0.1:1", false, "198.51.100.0/24");
+        let auth = auth(&e);
+        let target = Target::Domain("echo.example".into(), 443);
+        let tickets = [42, 43].map(|id| {
+            let mut c = claims(id, vec![ExitClass::Overseas]);
+            let first = e.signer.sign(&c);
+            c.not_after += 60;
+            let second = e.signer.sign(&c);
+            assert_ne!(first, second);
+            for t in [&first, &second] {
+                assert_eq!(auth.resume(t), Ok(id));
+            }
+            (id, [first, second])
+        });
+        std::fs::write(
+            e.relay.cfg.revocation_file.as_ref().unwrap(),
+            revocation_text(2, now(), &[revoked]),
+        )
+        .unwrap();
+        assert_eq!(e.relay.revoked.reload().unwrap(), vec![revoked]);
+        for (id, pair) in tickets {
+            let expected = if revoked == id {
+                Err(code::REVOKED)
+            } else {
+                Ok(id)
+            };
+            for t in pair {
+                assert_eq!(auth.resume(&t), expected);
+                assert_eq!(
+                    auth.open(&t, &target, Kind::Tcp).map(|g| g.device),
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn ticket_accept_reject_expired_revoked() {
     let e = env("127.0.0.1:1", false, "198.51.100.0/24");
     let a = auth(&e);

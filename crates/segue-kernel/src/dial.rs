@@ -408,7 +408,7 @@ mod tests {
                 node_id: 1,
                 egress_group: String::new(),
             }],
-            BTreeMap::new(),
+            Default::default(),
             Default::default(),
         ));
         drop(dialer);

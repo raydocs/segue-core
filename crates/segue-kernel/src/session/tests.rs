@@ -458,15 +458,10 @@ fn lab_full(
             egress_group: String::new(),
         },
     ];
-    let route = |c| SegueRoute {
-        ticket: b"ticket".to_vec(),
-        exit_class: c,
-    };
-    let routes = [
-        ("overseas".to_string(), route(EXIT_OVERSEAS)),
-        ("ai".to_string(), route(EXIT_AI)),
-    ]
-    .into();
+    let routes = SegueRoutes::new(
+        b"ticket".to_vec(),
+        [("overseas".into(), EXIT_OVERSEAS), ("ai".into(), EXIT_AI)],
+    );
     let home = ["ai".to_string(), "home-out".to_string()].into();
     let mut d = KernelDialer::new(engine.clone(), exits, routes, home);
     if let Some(p) = pool {
@@ -783,14 +778,7 @@ async fn udp_never_reaches_home_or_session_routes() {
 #[tokio::test]
 async fn no_exits_refuses_session_routes() {
     let engine = Arc::new(Engine::default());
-    let routes = [(
-        "overseas".to_string(),
-        SegueRoute {
-            ticket: vec![1],
-            exit_class: EXIT_OVERSEAS,
-        },
-    )]
-    .into();
+    let routes = SegueRoutes::new(vec![1], [("overseas".into(), EXIT_OVERSEAS)]);
     let d = KernelDialer::new(engine, Vec::new(), routes, BTreeSet::new());
     assert!(d.dial(Some("overseas"), &site(), 443).await.is_err());
     assert_eq!(d.status().current_exit, None);
@@ -3199,14 +3187,7 @@ async fn standby_uses_redundant_carrier_without_racing() {
         node_id: 1,
         egress_group: String::new(),
     }];
-    let routes = [(
-        "ai".to_string(),
-        SegueRoute {
-            ticket: b"ticket".to_vec(),
-            exit_class: EXIT_AI,
-        },
-    )]
-    .into();
+    let routes = SegueRoutes::new(b"ticket".to_vec(), [("ai".into(), EXIT_AI)]);
     let dialer = KernelDialer::new(engine, exits, routes, ["ai".to_string()].into());
     // Establish an SRTT sample via control PING first so `race_delay(srtt)` is finite (~200 ms),
     // then force a 400 ms handshake delay on `la-alt` before the standby dial runs.
@@ -3284,14 +3265,7 @@ async fn dgram_skips_stream_encapsulated_udp_carrier() {
         node_id: 1,
         egress_group: String::new(),
     }];
-    let routes = [(
-        "ai".to_string(),
-        SegueRoute {
-            ticket: b"ticket".to_vec(),
-            exit_class: EXIT_AI,
-        },
-    )]
-    .into();
+    let routes = SegueRoutes::new(b"ticket".to_vec(), [("ai".into(), EXIT_AI)]);
     let dialer = KernelDialer::new(engine.clone(), exits, routes, ["ai".to_string()].into());
     let mut s = dialer.dial(Some("ai"), &site(), 443).await.unwrap();
     spin_until(|| !engine.udp.lock().unwrap().is_empty()).await;
@@ -3435,14 +3409,7 @@ async fn dgram_accelerates_ai_session_over_unreliable_udp_carrier() {
         node_id: 1,
         egress_group: String::new(),
     }];
-    let routes = [(
-        "ai".to_string(),
-        SegueRoute {
-            ticket: b"ticket".to_vec(),
-            exit_class: EXIT_AI,
-        },
-    )]
-    .into();
+    let routes = SegueRoutes::new(b"ticket".to_vec(), [("ai".into(), EXIT_AI)]);
     let dialer = KernelDialer::new(engine.clone(), exits, routes, ["ai".to_string()].into());
     let mut s = dialer.dial(Some("ai"), &site(), 443).await.unwrap();
     spin_until(|| tx_pkts.load(Ordering::SeqCst) > 0 && rx_pkts.load(Ordering::SeqCst) > 0).await;
@@ -3642,14 +3609,7 @@ fn ladder_lab() -> (Lab, Arc<LadderEngine>, KernelDialer) {
         node_id: 1,
         egress_group: String::new(),
     };
-    let routes = [(
-        "ai".to_string(),
-        SegueRoute {
-            ticket: b"ticket".to_vec(),
-            exit_class: EXIT_AI,
-        },
-    )]
-    .into();
+    let routes = SegueRoutes::new(b"ticket".to_vec(), [("ai".into(), EXIT_AI)]);
     let kinds = [("r", "reality"), ("h", "hy2"), ("x", "xhttp_reality")]
         .map(|(t, k)| (t.to_string(), k))
         .into();
@@ -3663,6 +3623,108 @@ fn ladder_lab() -> (Lab, Arc<LadderEngine>, KernelDialer) {
 type HintHook = Box<dyn FnMut(&ControlHint)>;
 thread_local! {
     pub(super) static BEFORE_HINT: std::cell::RefCell<Option<HintHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[tokio::test(start_paused = true)]
+async fn single_source_rejects_mixed_paths_before_dial_and_rotates_as_a_unit() {
+    use crate::config::KernelConfig;
+    use std::fs;
+    struct Record(Arc<Mutex<Vec<Vec<u8>>>>);
+    impl Authorizer for Record {
+        fn open(&self, t: &[u8], _: &Target, _: Kind) -> Result<segue_session::relay::Grant, u8> {
+            self.resume(t).map(segue_session::relay::Grant::all)
+        }
+        fn resume(&self, t: &[u8]) -> Result<u64, u8> {
+            self.0.lock().unwrap().push(t.to_vec());
+            Ok(0)
+        }
+    }
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let l = lab_with(Box::new(Record(log.clone())));
+    let dir = std::env::temp_dir().join(format!("segue-snapshot-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("t");
+    fs::write(&path, "old").unwrap();
+    fs::write(dir.join("other"), "old").unwrap();
+    let load = |ai: &str, ov: &str| {
+        let doc = serde_json::json!({
+            "listen":"127.0.0.1:1080", "default":{"type":"direct"},
+            "outbounds":{"reality-la":{"protocol":"freedom"},"hy2-ny":{"protocol":"freedom"}},
+            "exits":[{"name":"la","carrier":"reality-la","node_id":1,"relay":"127.0.0.1:7443"},
+                     {"name":"ny","carrier":"hy2-ny","node_id":2,"relay":"127.0.0.1:7444"}],
+            "segue":{"ai":{"exit_class":"ai","ticket_file":ai},
+                     "overseas":{"exit_class":"overseas","ticket_file":ov}}
+        });
+        KernelConfig::parse_in(&doc.to_string(), &dir).map(|c| {
+            assert!(Arc::ptr_eq(
+                &c.segue["ai"].ticket,
+                &c.segue["overseas"].ticket
+            ));
+            KernelDialer::new(l.engine.clone(), c.exits, c.segue, c.home).with_standby_ai(false)
+        })
+    };
+    for other in ["old", "different"] {
+        fs::write(dir.join("other"), other).unwrap();
+        for (a, b) in [
+            ("t", "other"),
+            ("other", "t"),
+            ("missing", "t"),
+            ("t", "missing"),
+        ] {
+            assert_eq!(
+                load(a, b).err().as_deref(),
+                Some("all segue routes must use the same ticket_file")
+            );
+        }
+    }
+    assert_eq!(l.la_dials.load(Ordering::SeqCst), 0);
+    assert_eq!(l.engine.nodes["hy2-ny"].dials.load(Ordering::SeqCst), 0);
+    let old = Arc::new(load("t", "./t").unwrap());
+    old.set_exit("la").unwrap();
+    let live = old.dial(Some("overseas"), &site(), 443).await.unwrap();
+    spin_until(|| l.la_controls.load(Ordering::SeqCst) == 1).await;
+    fs::write(dir.join("next"), "new\n").unwrap();
+    fs::rename(dir.join("next"), &path).unwrap();
+    let new = load("t", path.to_str().unwrap()).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    old.on_network_change();
+    spin_until(|| l.la_controls.load(Ordering::SeqCst) == 2).await;
+    roundtrip(live).await;
+    assert!(!log.lock().unwrap().is_empty());
+    assert!(log.lock().unwrap().iter().all(|t| t == b"old"));
+    let retired = old.clone();
+    BEFORE_HINT.set(Some(Box::new(move |h| {
+        if matches!(h, ControlHint::Revoked(_)) {
+            retired.disconnect();
+        }
+    })));
+    let revoke = || {
+        l.la_ctrl.send(RelayCtrl::ResetDevice {
+            device: 0,
+            close_code: code::REVOKED,
+        })
+    };
+    revoke().await.unwrap();
+    spin_until(|| old.state.lock().unwrap().user_off).await;
+    BEFORE_HINT.set(None);
+    assert!(old.status().revoked.is_none());
+    log.lock().unwrap().clear();
+    new.set_exit("ny").unwrap();
+    roundtrip(new.dial(Some("overseas"), &site(), 443).await.unwrap()).await;
+    new.set_exit("la").unwrap();
+    let live = new.dial(Some("ai"), &site(), 443).await.unwrap();
+    spin_until(|| l.la_controls.load(Ordering::SeqCst) == 3).await;
+    new.on_network_change();
+    spin_until(|| l.la_controls.load(Ordering::SeqCst) == 4).await;
+    roundtrip(live).await;
+    assert!(!log.lock().unwrap().is_empty());
+    assert!(log.lock().unwrap().iter().all(|t| t == b"new"));
+    assert!(new.status().revoked.is_none());
+    revoke().await.unwrap();
+    spin_until(|| new.status().revoked == Some(code::REVOKED)).await;
+    for tag in ["ai", "overseas"] {
+        assert!(new.dial(Some(tag), &site(), 443).await.is_err());
+    }
 }
 
 #[tokio::test(start_paused = true)]
