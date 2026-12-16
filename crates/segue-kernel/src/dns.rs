@@ -39,7 +39,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -107,20 +106,23 @@ struct CacheEntry {
     expires: Instant,
 }
 
+#[derive(Default)]
+struct NetworkState {
+    generation: u64,
+    interfaces: (u32, u32),
+    cache: HashMap<(String, u16), CacheEntry>,
+    refreshing: HashSet<(String, u16)>,
+}
+
 pub struct SmartDns {
     /// Rules, chnroute and the foreign route come from the policy in force.
     policy: Arc<PolicyStore>,
     pool: Arc<FakeIpPool>,
     s: DnsSettings,
-    cache: Mutex<HashMap<(String, u16), CacheEntry>>,
-    refreshing: Mutex<HashSet<(String, u16)>>,
+    network: Mutex<NetworkState>,
     upstream_limit: tokio::sync::Semaphore,
     /// Upstream exchanges started (tests use it to check cache hits).
     pub upstream_queries: std::sync::atomic::AtomicUsize,
-    /// `IP_BOUND_IF` / `IP_UNICAST_IF` index for domestic IPv4 sockets. 0: unbound.
-    bind_if: AtomicU32,
-    /// `IPV6_BOUND_IF` / `IPV6_UNICAST_IF` index for domestic IPv6 sockets. 0: unbound.
-    bind_if_v6: AtomicU32,
 }
 
 /// The parsed single question of a query.
@@ -175,12 +177,9 @@ impl SmartDns {
             policy,
             pool,
             s,
-            cache: Mutex::new(HashMap::new()),
-            refreshing: Mutex::new(HashSet::new()),
+            network: Mutex::default(),
             upstream_limit: tokio::sync::Semaphore::new(MAX_UPSTREAM_IN_FLIGHT),
             upstream_queries: Default::default(),
-            bind_if: AtomicU32::new(0),
-            bind_if_v6: AtomicU32::new(0),
         }
     }
 
@@ -192,10 +191,14 @@ impl SmartDns {
     }
 
     /// Pin domestic IPv4 and IPv6 upstream sockets to their physical interface
-    /// indices.
+    /// indices. A new network can reuse both indices, so every rebind
+    /// invalidates domestic answers, including pending cache writes.
     pub fn set_upstream_interfaces(&self, v4_index: u32, v6_index: u32) {
-        self.bind_if.store(v4_index, Ordering::Relaxed);
-        self.bind_if_v6.store(v6_index, Ordering::Relaxed);
+        let mut network = self.network.lock().expect("dns network");
+        network.generation += 1;
+        network.interfaces = (v4_index, v6_index);
+        network.cache.clear();
+        network.refreshing.clear();
     }
 
     /// Answer one DNS message. None means "drop it" (not even a header).
@@ -280,9 +283,9 @@ impl SmartDns {
     async fn resolve_cached(self: &Arc<Self>, q: &Question<'_>) -> Vec<u8> {
         let key = (q.name.clone(), q.qtype);
         let now = Instant::now();
-        let hit = {
-            let cache = self.cache.lock().expect("dns cache");
-            cache.get(&key).and_then(|e| {
+        let (generation, hit) = {
+            let network = self.network.lock().expect("dns network");
+            let hit = network.cache.get(&key).and_then(|e| {
                 if now <= e.expires {
                     Some((
                         e.value.clone(),
@@ -294,17 +297,20 @@ impl SmartDns {
                 } else {
                     None
                 }
-            })
+            });
+            (network.generation, hit)
         };
         if let Some((value, ttl, stale)) = hit {
             if stale {
-                self.spawn_refresh(key);
+                self.spawn_refresh(key, generation);
             }
             return self.render(q, value, ttl).await;
         }
         match self.resolve(&q.name, q.qtype).await {
             Some((value, ttl)) => {
-                self.store(key, value.clone(), ttl);
+                if !self.store(generation, key, value.clone(), ttl) {
+                    return self.after_wait(q, || respond(q, RCODE_SERVFAIL, &[], 0));
+                }
                 self.render(q, value, ttl.max(1)).await
             }
             None => self.after_wait(q, || respond(q, RCODE_SERVFAIL, &[], 0)),
@@ -343,32 +349,38 @@ impl SmartDns {
         }
     }
 
-    fn spawn_refresh(self: &Arc<Self>, key: (String, u16)) {
-        if !self
-            .refreshing
-            .lock()
-            .expect("refreshing")
-            .insert(key.clone())
+    fn spawn_refresh(self: &Arc<Self>, key: (String, u16), generation: u64) {
         {
-            return;
+            let mut network = self.network.lock().expect("dns network");
+            if network.generation != generation || !network.refreshing.insert(key.clone()) {
+                return;
+            }
         }
         let me = self.clone();
         tokio::spawn(async move {
             // A refresh is an upstream query too: none without a policy.
             if !me.policy.current().refuse_all {
                 if let Some((value, ttl)) = me.resolve(&key.0, key.1).await {
-                    me.store(key.clone(), value, ttl);
+                    me.store(generation, key.clone(), value, ttl);
                 }
             }
-            me.refreshing.lock().expect("refreshing").remove(&key);
+            let mut network = me.network.lock().expect("dns network");
+            if network.generation == generation {
+                network.refreshing.remove(&key);
+            }
         });
     }
 
-    fn store(&self, key: (String, u16), value: Raw, ttl: u32) {
-        if self.s.cache_size == 0 {
-            return;
+    /// False if the answer belongs to a previous network.
+    fn store(&self, generation: u64, key: (String, u16), value: Raw, ttl: u32) -> bool {
+        let mut network = self.network.lock().expect("dns network");
+        if network.generation != generation {
+            return false;
         }
-        let mut cache = self.cache.lock().expect("dns cache");
+        if self.s.cache_size == 0 {
+            return true;
+        }
+        let cache = &mut network.cache;
         if cache.len() >= self.s.cache_size && !cache.contains_key(&key) {
             let now = Instant::now();
             cache.retain(|_, e| e.expires > now);
@@ -389,6 +401,7 @@ impl SmartDns {
                 expires: Instant::now() + Duration::from_secs(u64::from(ttl)),
             },
         );
+        true
     }
 
     /// Ask the domestic resolvers. None on upstream failure.
@@ -443,8 +456,7 @@ impl SmartDns {
         self.upstream_queries
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let packet = Arc::new(packet);
-        let bind_v4 = self.bind_if.load(Ordering::Relaxed);
-        let bind_v6 = self.bind_if_v6.load(Ordering::Relaxed);
+        let (bind_v4, bind_v6) = self.network.lock().expect("dns network").interfaces;
         let mut set: JoinSet<std::io::Result<Vec<u8>>> = JoinSet::new();
         for &server in &self.s.domestic {
             let bind_if = if server.is_ipv6() { bind_v6 } else { bind_v4 };
@@ -2152,9 +2164,96 @@ mod tests {
         ))
     }
 
+    #[tokio::test]
+    async fn rebind_isolates_late_dns_answers_even_on_the_same_interface() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns = dns_multi(vec![server.local_addr().unwrap()], Duration::from_secs(3));
+        let lookup = || {
+            let dns = dns.clone();
+            tokio::spawn(async move {
+                let query = query_for_test(7, "handoff.example", TYPE_A);
+                let reply = dns.handle(&query, Transport::Udp(512)).await.unwrap();
+                answers_for_test(&reply).unwrap().1
+            })
+        };
+        let receive = || async {
+            let mut buf = [0; 512];
+            let (len, peer) =
+                tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            (buf[..len].to_vec(), peer)
+        };
+        let old = lookup();
+        let (first, a) = receive().await;
+        dns.set_upstream_interfaces(0, 0);
+        let new = lookup();
+        let (second, b) = receive().await;
+        let answer = |packet: &[u8], code| respond(&parse_question(packet).unwrap(), code, &[], 60);
+        server.send_to(&answer(&second, RCODE_OK), b).await.unwrap();
+        assert_eq!(new.await.unwrap(), RCODE_OK);
+        server
+            .send_to(&answer(&first, RCODE_NXDOMAIN), a)
+            .await
+            .unwrap();
+        let late = old.await.unwrap();
+        assert_eq!(lookup().await.unwrap(), RCODE_OK);
+        assert_eq!(late, RCODE_SERVFAIL);
+        assert!(cached(&dns, "handoff.example").is_some());
+        dns.set_upstream_interfaces(0, 0);
+        assert!(cached(&dns, "handoff.example").is_none());
+    }
+
+    #[tokio::test]
+    async fn late_refresh_cannot_release_the_next_networks_refresh() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns = dns_multi(vec![server.local_addr().unwrap()], Duration::from_secs(5));
+        let key = ("refresh.example".to_owned(), TYPE_AAAA);
+        let query = query_for_test(8, &key.0, key.1);
+        let stale_lookup = || async {
+            let entry = CacheEntry {
+                value: Raw {
+                    rcode: RCODE_OK,
+                    ips: vec![],
+                },
+                expires: Instant::now() - Duration::from_secs(1),
+            };
+            dns.network.lock().unwrap().cache.insert(key.clone(), entry);
+            let reply = dns.handle(&query, Transport::Udp(512)).await.unwrap();
+            assert_eq!(answers_for_test(&reply).unwrap().1, RCODE_OK);
+            let mut buf = [0; 512];
+            let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+            (
+                respond(
+                    &parse_question(&buf[..len]).unwrap(),
+                    RCODE_NXDOMAIN,
+                    &[],
+                    60,
+                ),
+                peer,
+            )
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (reply, peer) = stale_lookup().await;
+            dns.set_upstream_interfaces(0, 0);
+            let _pending = stale_lookup().await;
+            server.send_to(&reply, peer).await.unwrap();
+            while dns.upstream_limit.available_permits() != MAX_UPSTREAM_IN_FLIGHT - 1 {
+                tokio::task::yield_now().await;
+            }
+            let network = dns.network.lock().unwrap();
+            assert_eq!(network.cache[&key].value.rcode, RCODE_OK);
+            assert!(network.refreshing.contains(&key));
+        })
+        .await
+        .unwrap();
+    }
+
     fn cached(dns: &SmartDns, name: &str) -> Option<Vec<IpAddr>> {
-        let cache = dns.cache.lock().unwrap();
-        cache
+        let network = dns.network.lock().unwrap();
+        network
+            .cache
             .get(&(name.to_owned(), TYPE_A))
             .map(|e| e.value.ips.clone())
     }
