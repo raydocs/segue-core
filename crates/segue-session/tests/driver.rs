@@ -70,7 +70,7 @@ struct Outcome {
     connects: usize,
 }
 
-async fn transfer(up: Vec<u8>, down: Vec<u8>, budgets: Vec<usize>) -> Outcome {
+async fn transfer(up: Vec<u8>, down: Vec<u8>, budgets: Vec<usize>, buffered: bool) -> Outcome {
     let mut cfg = Config::default();
     // Re-attach only when a carrier is really cut: a loaded test machine
     // can delay ACKs past the 1 s stall bound, which would add a carrier
@@ -109,7 +109,11 @@ async fn transfer(up: Vec<u8>, down: Vec<u8>, budgets: Vec<usize>) -> Outcome {
                     .send(Box::new(relay_end))
                     .await
                     .map_err(|_| std::io::Error::other("relay gone"))?;
-                Ok(Box::new(client_end) as BoxCarrier)
+                if buffered {
+                    Ok(Box::new(tokio::io::BufWriter::new(client_end)) as BoxCarrier)
+                } else {
+                    Ok(Box::new(client_end) as BoxCarrier)
+                }
             })
         })
     };
@@ -161,10 +165,25 @@ async fn transfer(up: Vec<u8>, down: Vec<u8>, budgets: Vec<usize>) -> Outcome {
 async fn duplex_transfer_without_faults() {
     let o = tokio::time::timeout(
         Duration::from_secs(30),
-        transfer(pattern(1 << 20, 1), pattern(2 << 20, 2), vec![]),
+        transfer(pattern(1 << 20, 1), pattern(2 << 20, 2), vec![], false),
     )
     .await
     .expect("transfer timed out");
+    assert_eq!(o.reason, CloseReason::Clean);
+    assert_eq!(o.carriers, 1);
+    assert_eq!(o.connects, 1);
+}
+
+#[tokio::test]
+async fn buffered_carrier_makes_progress_without_another_write() {
+    // The whole request fits in the buffer. Waiting for the next write
+    // or carrier shutdown to flush it would deadlock the exchange.
+    let o = tokio::time::timeout(
+        Duration::from_secs(3),
+        transfer(pattern(513, 1), pattern(257, 2), vec![], true),
+    )
+    .await
+    .expect("buffered transfer stalled");
     assert_eq!(o.reason, CloseReason::Clean);
     assert_eq!(o.carriers, 1);
     assert_eq!(o.connects, 1);
@@ -176,7 +195,7 @@ async fn duplex_disconnect_mid_transfer_resumes_without_loss_or_duplication() {
     let budgets = vec![300_001, 250_003, 411_007, 199_999, 333_331];
     let o = tokio::time::timeout(
         Duration::from_secs(60),
-        transfer(pattern(2 << 20, 3), pattern(3 << 20, 4), budgets),
+        transfer(pattern(2 << 20, 3), pattern(3 << 20, 4), budgets, false),
     )
     .await
     .expect("transfer timed out");
