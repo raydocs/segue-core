@@ -3781,6 +3781,64 @@ async fn a_recovery_probe_never_guesses_between_device_tickets() {
     assert_eq!(ladder_status(&d).0, 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn recovery_uses_configured_tickets_even_after_one_route_goes_idle() {
+    for shared in [false, true] {
+        let (l, engine, mut d) = ladder_lab();
+        d.routes.insert(
+            "overseas".into(),
+            SegueRoute {
+                ticket: if shared {
+                    b"ticket".to_vec()
+                } else {
+                    b"other".to_vec()
+                },
+                exit_class: EXIT_OVERSEAS,
+            },
+        );
+        let d = d.with_standby_ai(false);
+        engine.blocked.lock().unwrap().insert("r");
+        let live = d.dial(Some("ai"), &site(), 443).await.unwrap();
+        let other = d.dial(Some("overseas"), &site(), 443).await.unwrap();
+        let count = || d.channels[0].sessions.lock().unwrap().len();
+        spin_until(|| l.la_controls.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(count(), 2);
+        assert_eq!(ladder_status(&d), (1, "hy2", 1, 0));
+        engine.blocked.lock().unwrap().clear();
+        let dials = l.la_dials.load(Ordering::SeqCst);
+        tokio::time::sleep(ladder::PROBE_EVERY * 2 + Duration::from_secs(1)).await;
+        assert_eq!(ladder_status(&d).0, 1);
+        assert_eq!(
+            l.la_dials.load(Ordering::SeqCst) - dials,
+            if shared { 2 } else { 0 }
+        );
+        roundtrip(other).await;
+        spin_until(|| count() == 1).await;
+        // Closing the other session can itself reattach on the current rung.
+        let dials = l.la_dials.load(Ordering::SeqCst);
+        tokio::time::sleep(ladder::PROBE_EVERY * 4).await;
+        assert_eq!(
+            l.la_dials.load(Ordering::SeqCst) - dials,
+            usize::from(shared)
+        );
+        assert_eq!(
+            l.la_controls.load(Ordering::SeqCst),
+            if shared { 4 } else { 1 }
+        );
+        assert_eq!(
+            ladder_status(&d),
+            if shared {
+                (0, "reality", 1, 1)
+            } else {
+                (1, "hy2", 1, 0)
+            }
+        );
+        assert_eq!(d.status().revoked, None);
+        assert_eq!(count(), 1);
+        roundtrip(live).await;
+    }
+}
+
 fn recovery_frames() -> (Vec<u8>, Vec<u8>) {
     use segue_session::codec::{ty, CtrlHelloReply, Frame};
     let reply = CtrlHelloReply {

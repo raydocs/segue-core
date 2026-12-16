@@ -127,9 +127,19 @@ Result 2026-12-11 (no netem, release build):
 Switching down takes one carrier timeout (5 s per blocked rung) plus the
 session's own retry. The kernel now waits 20 s between rounds and requires
 three consecutive valid CTRL_HELLO replies on the same network to climb.
-Each candidate gets 5 s for the dial and reply together. The probe opens no
-site and does not move live streams. It runs only when the routes share a
-device ticket, since a background probe has no route to select credentials.
+Each candidate gets 5 s for the dial and reply together. The probe confirms
+only a control round trip to the relay. It opens no site, does not move live
+streams and cannot verify end-to-end AI traffic or its protection.
+
+Background promotion requires the same nonempty ticket bytes on **all
+configured session routes**. With different tickets, the dialer still fails
+over on errors but never guesses which credentials to probe with. Closing a
+session, switching networks or toggling the same dialer off and on does not
+remove that restriction. To restore probing, load a new dialer configuration
+whose routes all use one valid device ticket. After a fallback, an active
+exit can then earn the three replies above. Probing stops after 180 s without
+a dial; the next dial below the top rung can start it again.
+
 With UDP blackholed, a Hysteria 2 dial still succeeds for up to the
 QUIC idle timeout (the engine reuses its connection), so the ladder also
 steps down when the exit's sessions fail on a rung that handed out a carrier.
