@@ -3781,32 +3781,108 @@ async fn a_recovery_probe_never_guesses_between_device_tickets() {
     assert_eq!(ladder_status(&d).0, 1);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_recovery_reply_cannot_hide_a_batched_revocation() {
+fn recovery_frames() -> (Vec<u8>, Vec<u8>) {
     use segue_session::codec::{ty, CtrlHelloReply, Frame};
-    let (near, mut far) = tokio::io::duplex(1024);
-    let mut bytes = CtrlHelloReply {
+    let reply = CtrlHelloReply {
         node_id: 1,
         instance_id: 1,
         ticket_expired: false,
     }
     .to_frame()
     .to_bytes();
-    Frame::Control {
+    let reset = Frame::Control {
         ty: ty::REVOKED,
         payload: vec![code::REVOKED],
     }
-    .encode(&mut bytes);
-    far.write_all(&bytes).await.unwrap();
+    .to_bytes();
+    (reply, reset)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recovery_reply_cannot_hide_a_batched_revocation() {
+    let (reply, reset) = recovery_frames();
     let hello = CtrlHello {
         version: VERSION,
         ticket: b"ticket".to_vec(),
         held_anchors: vec![1],
     };
-    assert_eq!(
-        ladder::check_relay(Box::new(near), &hello).await,
-        Some(Err(code::REVOKED))
-    );
+    for prefix in 0..=reset.len() {
+        let (near, mut far) = tokio::io::duplex(1024);
+        far.write_all(&[reply.as_slice(), &reset[..prefix]].concat())
+            .await
+            .unwrap();
+        let probe = ladder::check_relay(Box::new(near), &hello);
+        tokio::pin!(probe);
+        if prefix == 0 {
+            // A complete answer with no partial frame must finish immediately.
+            let now = tokio::time::Instant::now();
+            assert_eq!(probe.await, Some(Ok(())));
+            assert_eq!(now.elapsed(), Duration::ZERO);
+            continue;
+        }
+        if prefix < reset.len() {
+            tokio::select! {
+                biased;
+                result = &mut probe => panic!("accepted {prefix} reset bytes: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            far.write_all(&reset[prefix..]).await.unwrap();
+        }
+        assert_eq!(probe.await, Some(Err(code::REVOKED)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn incomplete_recovery_frame_at_eof_is_not_a_win() {
+    let (reply, reset) = recovery_frames();
+    let (near, mut far) = tokio::io::duplex(1024);
+    far.write_all(&[reply.as_slice(), &reset[..1]].concat())
+        .await
+        .unwrap();
+    far.shutdown().await.unwrap();
+    let hello = CtrlHello {
+        version: VERSION,
+        ticket: b"ticket".to_vec(),
+        held_anchors: vec![1],
+    };
+    assert_eq!(ladder::check_relay(Box::new(near), &hello).await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn partial_recovery_frame_shares_the_dial_deadline_and_cancellation() {
+    for cancel in [false, true] {
+        let (_l, engine, d) = ladder_lab();
+        engine.blocked.lock().unwrap().insert("r");
+        d.probe().await.unwrap();
+        engine.blocked.lock().unwrap().clear();
+        engine.dead.lock().unwrap().insert("r");
+        tokio::time::sleep(ladder::PROBE_EVERY + Duration::from_millis(10)).await;
+        let mut far = engine.held.lock().unwrap().pop().unwrap();
+        let (reply, reset) = recovery_frames();
+        tokio::time::sleep(ladder::FALLBACK_AFTER - Duration::from_secs(1)).await;
+        far.write_all(&[reply.as_slice(), &reset[..2]].concat())
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        let mut request = [0; 512];
+        assert!(far.read(&mut request).await.unwrap() > 0);
+        let start = tokio::time::Instant::now();
+        if cancel {
+            d.disconnect();
+            d.connect();
+        }
+        assert_eq!(far.read(&mut request).await.unwrap(), 0);
+        if cancel {
+            assert_eq!(start.elapsed(), Duration::ZERO);
+        } else {
+            assert!(
+                (Duration::from_millis(900)..=Duration::from_secs(1)).contains(&start.elapsed()),
+                "{:?}",
+                start.elapsed()
+            );
+        }
+        assert_eq!(ladder_status(&d).0, 1);
+    }
 }
 
 #[tokio::test(start_paused = true)]

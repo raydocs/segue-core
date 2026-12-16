@@ -37,6 +37,7 @@ pub(super) async fn check_relay(
 ) -> Option<Result<(), u8>> {
     stream.write_all(&hello.to_frame().to_bytes()).await.ok()?;
     let mut decoder = FrameDecoder::new();
+    let mut reply = None;
     let mut buf = [0; 512];
     loop {
         let n = stream.read(&mut buf).await.ok()?;
@@ -44,34 +45,32 @@ pub(super) async fn check_relay(
             return None;
         }
         decoder.push(&buf[..n]);
-        let Some(frame) = decoder.next_frame().ok()? else {
-            continue;
-        };
-        return match frame {
-            Frame::Control {
-                ty: ty::CTRL_HELLO,
-                payload,
-            } => {
-                // A reset can arrive in the same read as the acceptance.
-                while let Some(next) = decoder.next_frame().ok()? {
-                    if matches!(
-                        next,
-                        Frame::Control {
-                            ty: ty::REVOKED,
-                            ..
-                        }
-                    ) {
-                        return Some(Err(code::REVOKED));
-                    }
+        while let Some(frame) = decoder.next_frame().ok()? {
+            match frame {
+                Frame::Control {
+                    ty: ty::REVOKED, ..
+                } => return Some(Err(code::REVOKED)),
+                Frame::Reject(r) if reply.is_none() && control_reject_is_terminal(r.code) => {
+                    return Some(Err(r.code));
                 }
-                (!CtrlHelloReply::parse(&payload).ok()?.ticket_expired).then_some(Ok(()))
+                Frame::Control {
+                    ty: ty::CTRL_HELLO,
+                    payload,
+                } if reply.is_none() => {
+                    reply = Some(CtrlHelloReply::parse(&payload).ok()?);
+                }
+                _ if reply.is_none() => return None,
+                _ => {}
             }
-            Frame::Control {
-                ty: ty::REVOKED, ..
-            } => Some(Err(code::REVOKED)),
-            Frame::Reject(r) if control_reject_is_terminal(r.code) => Some(Err(r.code)),
-            _ => None,
-        };
+        }
+        // A trailing partial frame may revoke the device. Finish it within
+        // the caller's dial deadline, without waiting for an unstarted frame.
+        if decoder.buffered() != 0 {
+            continue;
+        }
+        if let Some(answer) = reply {
+            return (!answer.ticket_expired).then_some(Ok(()));
+        }
     }
 }
 
