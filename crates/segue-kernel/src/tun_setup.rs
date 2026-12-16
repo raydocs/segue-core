@@ -1097,6 +1097,20 @@ fn v4_locals_of(local: &BTreeSet<IpAddr>) -> BTreeSet<Ipv4Addr> {
         .collect()
 }
 
+// Track renumbering without rebinding every time a temporary address rotates
+// on the same SLAAC prefix. Link-local addresses don't identify the uplink.
+fn v6_prefixes_of(local: &BTreeSet<IpAddr>) -> BTreeSet<u64> {
+    local
+        .iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V6(v6) if usable_v6(*v6) && !v6.is_unicast_link_local() => {
+                Some((v6.to_bits() >> 64) as u64)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Darwin: an IPv4 default route via the physical gateway, scoped to that
 /// interface (`RTF_IFSCOPE`). A socket pinned with `IP_BOUND_IF` to the
 /// primary interface (domestic DNS upstreams, direct dials) is looked up in
@@ -1171,6 +1185,7 @@ pub struct RouteMutation {
     pub v4: Option<PhysicalPath>,
     pub v6: Option<PhysicalPath>,
     pub new_v4_locals: BTreeSet<Ipv4Addr>,
+    pub new_v6_prefixes: BTreeSet<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1191,6 +1206,7 @@ pub struct RouteTracker {
     current_v4: Option<PhysicalPath>,
     current_v6: Option<PhysicalPath>,
     current_v4_locals: BTreeSet<Ipv4Addr>,
+    current_v6_prefixes: BTreeSet<u64>,
     scoped_default: bool,
 }
 
@@ -1215,6 +1231,7 @@ impl RouteTracker {
             current_v4: v4,
             current_v6: v6,
             current_v4_locals: v4_locals_of(local),
+            current_v6_prefixes: v6_prefixes_of(local),
             scoped_default: false,
         }
     }
@@ -1303,8 +1320,10 @@ impl RouteTracker {
             .cloned()
             .collect();
         let new_v4_locals = v4_locals_of(local);
+        let new_v6_prefixes = v6_prefixes_of(local);
         let path_changed = self.current_v4 != v4 || self.current_v6 != v6;
-        let locals_changed = self.current_v4_locals != new_v4_locals;
+        let locals_changed = self.current_v4_locals != new_v4_locals
+            || (v6.is_some() && self.current_v6_prefixes != new_v6_prefixes);
         if !path_changed
             && !locals_changed
             && remove_exclusions.is_empty()
@@ -1322,6 +1341,7 @@ impl RouteTracker {
             v4,
             v6,
             new_v4_locals,
+            new_v6_prefixes,
         })
     }
 
@@ -1352,6 +1372,7 @@ impl RouteTracker {
         self.current_v4 = mutation.v4;
         self.current_v6 = mutation.v6;
         self.current_v4_locals = mutation.new_v4_locals;
+        self.current_v6_prefixes = mutation.new_v6_prefixes;
         RefreshOutcome::Rebound {
             v4_index,
             v6_index,
@@ -3812,6 +3833,7 @@ mod tests {
         let local_wifi = BTreeSet::from([
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             "192.168.1.105".parse().unwrap(),
+            "2001:db8:1::42".parse().unwrap(),
         ]);
         let splits = split_defaults(&addr, 12);
         let init_excl =
@@ -3869,6 +3891,21 @@ mod tests {
             excluded_interface: false,
         });
         assert_eq!(tracker.plan(&local_wifi, &rib, false), RoutePlan::Unchanged);
+
+        let mut renumbered = local_wifi.clone();
+        renumbered.insert("fe80::20".parse().unwrap());
+        renumbered.insert("2001:db8:1::43".parse().unwrap());
+        assert_eq!(tracker.plan(&renumbered, &rib, false), RoutePlan::Unchanged);
+        renumbered.remove(&"2001:db8:1::42".parse::<IpAddr>().unwrap());
+        renumbered.remove(&"2001:db8:1::43".parse::<IpAddr>().unwrap());
+        renumbered.insert("2001:db8:2::42".parse().unwrap());
+        let RoutePlan::Apply(change) = tracker.plan(&renumbered, &rib, false) else {
+            panic!("IPv6 renumbering on the same gateway must rebind carriers");
+        };
+        assert!(change.add_exclusions.is_empty() && change.remove_exclusions.is_empty());
+        assert!(change.repair_splits.is_empty());
+        tracker.commit(change);
+        assert_eq!(tracker.plan(&renumbered, &rib, false), RoutePlan::Unchanged);
 
         // Ethernet (if 8, metric 25, IPv4-only) plugs in alongside Wi-Fi (if 5,
         // metric 50, still holding Segue's /32 exclusion on Windows where
