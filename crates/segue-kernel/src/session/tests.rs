@@ -2586,6 +2586,36 @@ async fn a_probe_dialed_before_a_network_change_is_not_parked() {
     assert!(!parked, "a carrier from the old network was parked");
 }
 
+#[tokio::test(start_paused = true)]
+async fn late_probe_does_not_report_on_the_new_network() {
+    for up in [false, true] {
+        let l = lab();
+        l.d.set_exit("la").unwrap();
+        l.la_up.store(up, Ordering::SeqCst);
+        *l.la_hang_next.lock().unwrap() = Some(Duration::from_secs(1));
+        let d = Arc::new(l.d);
+        let old = tokio::spawn({
+            let d = d.clone();
+            async move { d.probe().await }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(l.la_dials.load(Ordering::SeqCst), 1);
+        d.on_network_change();
+        let before = (d.fail_marks(0), d.posture());
+        let _ = old.await.unwrap();
+        assert_eq!((d.fail_marks(0), d.posture()), before, "old path up={up}");
+        assert_eq!(d.probe().await.is_ok(), up);
+        assert_eq!(
+            d.posture(),
+            if up {
+                Posture::Connected
+            } else {
+                Posture::Error
+            }
+        );
+    }
+}
+
 /// Both attempts of one race fail: the exit is marked failed once, not
 /// once per attempt.
 #[tokio::test(start_paused = true)]
@@ -3460,6 +3490,21 @@ async fn a_carrier_that_dials_but_carries_nothing_falls_back_on_session_evidence
         roundtrip(s).await;
     }
     assert_eq!(ladder_status(&d).1, "xhttp_reality");
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_samples_must_come_from_one_network() {
+    let (_l, engine, d) = ladder_lab();
+    engine.blocked.lock().unwrap().insert("r");
+    d.probe().await.unwrap();
+    engine.blocked.lock().unwrap().clear();
+    tokio::time::sleep(ladder::PROBE_EVERY * 2 + Duration::from_secs(1)).await;
+    assert_eq!(ladder_status(&d).0, 1);
+    d.on_network_change();
+    tokio::time::sleep(ladder::PROBE_EVERY).await;
+    assert_eq!(ladder_status(&d).0, 1, "old samples counted after rebind");
+    tokio::time::sleep(ladder::PROBE_EVERY * 2).await;
+    assert_eq!(ladder_status(&d).0, 0);
 }
 
 /// REALITY blocked: the session opens on Hysteria 2 within the same dial.

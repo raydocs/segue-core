@@ -199,6 +199,8 @@ impl ExitChoice {
 struct Health {
     ks: KillSwitch,
     posture_notify: Arc<Notify>,
+    /// Dials that started before the last rebind cannot report on this path.
+    network: u64,
     last_fail: Option<Instant>,
     /// The exit was judged down on session evidence (r9 F5) and no
     /// session has had a valid answer since. A carrier connect alone does
@@ -249,6 +251,7 @@ impl Health {
         Self {
             ks: KillSwitch::new(),
             posture_notify,
+            network: 0,
             last_fail: None,
             unproven: false,
             sessions: HashMap::new(),
@@ -1005,6 +1008,9 @@ impl KernelDialer {
                 return;
             }
             for h in &mut st.health {
+                h.network = h.network.wrapping_add(1);
+                // A recovery streak must be earned entirely on the new path.
+                h.ladder.on_probe(None);
                 h.last_fail = None;
                 h.unproven = false;
                 for m in h.sessions.values_mut() {
@@ -1227,9 +1233,14 @@ impl KernelDialer {
                     if standby_fail.load(std::sync::atomic::Ordering::Relaxed) {
                         return Err(std::io::Error::other("standby dial failed"));
                     }
-                    let carrier = redundant.unwrap_or_else(|| {
-                        rungs[state.lock().unwrap().health[i].ladder.current()].clone()
-                    });
+                    let (carrier, network) = {
+                        let st = state.lock().unwrap();
+                        let h = &st.health[i];
+                        (
+                            redundant.unwrap_or_else(|| rungs[h.ladder.current()].clone()),
+                            h.network,
+                        )
+                    };
                     let timed = tokio::time::timeout(
                         CARRIER_TIMEOUT,
                         engine.dial(Some(&carrier), &TargetAddr::Ip(relay.ip()), relay.port()),
@@ -1239,7 +1250,7 @@ impl KernelDialer {
                         Ok(Ok(stream)) => {
                             let mut st = state.lock().unwrap();
                             let h = &mut st.health[i];
-                            if !h.unproven {
+                            if h.network == network && !h.unproven {
                                 h.ks_event(Event::ChannelUp);
                                 h.last_fail = None;
                             }
@@ -1269,11 +1280,11 @@ impl KernelDialer {
                 let result = loop {
                     // The exit's smoothed RTT, copied out so the race does not
                     // hold the state lock. Unknown until the first control PING.
-                    let (rung, srtt) = {
+                    let (rung, srtt, network) = {
                         let mut st = state.lock().unwrap();
                         let h = &mut st.health[i];
                         h.ladder.used = Some(tokio::time::Instant::now());
-                        (h.ladder.current(), h.quality.snapshot().srtt)
+                        (h.ladder.current(), h.quality.snapshot().srtt, h.network)
                     };
                     tried += 1;
                     let last = tried >= rungs.len();
@@ -1307,6 +1318,17 @@ impl KernelDialer {
                     let (result, loser) = {
                         let mut st = state.lock().unwrap();
                         let h = &mut st.health[i];
+                        if h.network != network {
+                            // Leave the original caller its result, but don't start a
+                            // fallback or change the health of the replacement path.
+                            return match raced {
+                                Ok(outcome) => outcome
+                                    .value
+                                    .map(|stream| Box::new(stream) as BoxCarrier)
+                                    .map_err(|e| std::io::Error::other(e.0)),
+                                Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
+                            };
+                        }
                         let failed = match raced {
                             Ok(outcome) => {
                                 if outcome.second_started {
@@ -1402,16 +1424,16 @@ impl KernelDialer {
                         _ = tokio::time::sleep(ladder::PROBE_EVERY) => {}
                         _ = off.changed() => {}
                     }
-                    let cur = {
+                    let (cur, network) = {
                         let mut st = state.lock().unwrap();
-                        let off = st.user_off;
+                        let off = st.user_off || st.revoked.is_some();
                         let l = &mut st.health[i].ladder;
                         let idle = l.used.is_none_or(|t| t.elapsed() > ladder::PROBE_IDLE);
                         if off || idle || l.current() == 0 {
                             l.probing = false;
                             return;
                         }
-                        l.current()
+                        (l.current(), st.health[i].network)
                     };
                     let mut best = None;
                     let target = TargetAddr::Ip(relay.ip());
@@ -1423,7 +1445,12 @@ impl KernelDialer {
                             break;
                         }
                     }
-                    let step = state.lock().unwrap().health[i].ladder.on_probe(best);
+                    let mut st = state.lock().unwrap();
+                    let h = &mut st.health[i];
+                    if h.network != network {
+                        continue;
+                    }
+                    let step = h.ladder.on_probe(best);
                     if let Some(step) = step {
                         eprintln!(
                             "segue-kernel: exit {i} carrier recovered {} -> {}",
