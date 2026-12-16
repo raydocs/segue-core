@@ -310,6 +310,102 @@ fn a_relay_stall_hint_counts_even_when_it_promotes() {
 }
 
 #[test]
+fn a_silent_download_spare_does_not_need_a_second_relay_hint() {
+    let t0 = Instant::now();
+    let swap = t0 + Duration::from_secs(5);
+    let due = swap + Duration::from_secs(5);
+    for answered in [false, true] {
+        let mut c = active(t0);
+        bind_spare(&mut c, t0);
+        assert!(!c.send_half().unacked());
+        c.on_stall(c.gen(), t0);
+        c.handle_timeout(swap);
+        assert_eq!(c.carrier(), Some(2));
+        if answered {
+            c.on_frame(
+                2,
+                Frame::Ack {
+                    recv_offset: 0,
+                    max_offset: 1 << 20,
+                },
+                swap + Duration::from_secs(1),
+            )
+            .unwrap();
+        }
+        c.handle_timeout(due - Duration::from_millis(1));
+        assert_eq!(c.carrier(), Some(2));
+        c.handle_timeout(due);
+        if answered {
+            c.handle_timeout(due + Duration::from_secs(30));
+            assert_eq!(c.carrier(), Some(2), "idle after a reply");
+        } else {
+            assert!(c.wants_attach(due + segue_session::client::RECONNECT_BACKOFF));
+            // Count abandoned carriers, not incoming control messages.
+            assert_eq!(c.move_stats().relay_stall, 2);
+        }
+    }
+}
+
+#[test]
+fn a_spare_that_delivered_before_promotion_can_go_idle() {
+    let t0 = Instant::now();
+    for hint_first in [false, true] {
+        let mut c = active(t0);
+        bind_spare(&mut c, t0);
+        if hint_first {
+            c.on_stall(c.gen(), t0 + Duration::from_millis(4700));
+        }
+        c.on_frame(
+            2,
+            Frame::Data {
+                offset: 0,
+                data: vec![1; 32],
+                pad: 0,
+            },
+            t0 + Duration::from_millis(4800),
+        )
+        .unwrap();
+        assert_eq!(c.recv_half().recv_offset(), 32);
+        if !hint_first {
+            c.on_stall(c.gen(), t0 + Duration::from_millis(4900));
+        }
+        c.handle_timeout(t0 + Duration::from_secs(5));
+        assert_eq!(c.carrier(), Some(2));
+        c.handle_timeout(t0 + Duration::from_secs(10));
+        assert_eq!(c.carrier(), Some(2));
+        assert_eq!(c.move_stats().relay_stall, 1);
+    }
+}
+
+#[test]
+fn only_a_new_relay_hint_can_preempt_the_promoted_carriers_first_upload() {
+    let t0 = Instant::now();
+    for second_hint in [false, true] {
+        let mut c = active(t0);
+        bind_spare(&mut c, t0);
+        c.on_stall(c.gen(), t0);
+        c.handle_timeout(t0 + Duration::from_secs(5));
+        if second_hint {
+            c.on_stall(c.gen(), t0 + Duration::from_secs(9));
+        }
+        let sent = t0 + Duration::from_millis(9900);
+        assert_eq!(c.write(b"a"), 1);
+        while c.poll_transmit(2, sent).is_some() {}
+        assert!(c.send_half().unacked());
+        c.handle_timeout(t0 + Duration::from_secs(10));
+        if second_hint {
+            assert!(c.carrier().is_none());
+            assert_eq!(c.move_stats().relay_stall, 2);
+        } else {
+            assert_eq!(c.carrier(), Some(2));
+            c.handle_timeout(sent + Duration::from_secs(5));
+            assert!(c.carrier().is_none());
+            assert_eq!(c.move_stats().stall, 1);
+        }
+    }
+}
+
+#[test]
 fn relay_counts_t_live_and_the_stall_hint_it_queues() {
     let t0 = Instant::now();
     let mut c = client(t0);
