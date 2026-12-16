@@ -3552,6 +3552,7 @@ struct LadderEngine {
     /// Dials succeed, but nothing ever arrives (Hysteria 2 on a QUIC
     /// connection the path stopped passing).
     dead: Mutex<BTreeSet<&'static str>>,
+    dead_dial_delay: Mutex<Duration>,
     held: Mutex<Vec<tokio::io::DuplexStream>>,
 }
 
@@ -3567,6 +3568,10 @@ impl Dialer for LadderEngine {
             return Err(DialError("mock: blocked".into()));
         }
         if tag.is_some_and(|t| self.dead.lock().unwrap().contains(t)) {
+            let delay = *self.dead_dial_delay.lock().unwrap();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             let (near, far) = tokio::io::duplex(64 << 10);
             self.held.lock().unwrap().push(far);
             return Ok(Box::new(near));
@@ -3591,11 +3596,15 @@ fn ladder_status(d: &KernelDialer) -> (usize, &'static str, u64, u64) {
 
 /// One exit `la` with carriers r, h, x to la's relay.
 fn ladder_lab() -> (Lab, Arc<LadderEngine>, KernelDialer) {
-    let l = lab();
+    ladder_with(lab())
+}
+
+fn ladder_with(l: Lab) -> (Lab, Arc<LadderEngine>, KernelDialer) {
     let engine = Arc::new(LadderEngine {
         inner: l.engine.clone(),
         blocked: Mutex::default(),
         dead: Mutex::default(),
+        dead_dial_delay: Mutex::default(),
         held: Mutex::default(),
     });
     let exit = Exit {
@@ -3792,6 +3801,269 @@ async fn idle_rebind_does_not_demote_a_working_carrier() {
     roundtrip(s).await;
     let q = d.status().quality[0].clone();
     assert_eq!((q.quality.stalls, q.fallbacks, q.rung), (0, 0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_dials_cannot_restore_a_blackholed_carrier() {
+    let (_l, engine, d) = ladder_lab();
+    let d = d.with_standby_ai(false);
+    engine.dead.lock().unwrap().insert("r");
+    let mut live = d.dial(Some("ai"), &site(), 443).await.unwrap();
+    live.write_all(b"a").await.unwrap();
+    assert_eq!(live.read_u8().await.unwrap(), b'a');
+    assert_eq!(ladder_status(&d).0, 1);
+    tokio::time::sleep(Duration::from_secs(80)).await;
+    let before = ladder_status(&d);
+    let start = tokio::time::Instant::now();
+    let target = site();
+    let (a, b) = tokio::join!(
+        d.dial(Some("ai"), &target, 443),
+        d.dial(Some("ai"), &target, 443)
+    );
+    roundtrip(a.unwrap()).await;
+    roundtrip(b.unwrap()).await;
+    assert_eq!(before, (1, "hy2", 1, 0));
+    assert_eq!(ladder_status(&d), before);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    engine.dead.lock().unwrap().clear();
+    tokio::time::sleep(Duration::from_secs(75)).await;
+    assert_eq!(ladder_status(&d), (0, "reality", 1, 1));
+    roundtrip(live).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_retries_when_a_control_slot_opens() {
+    use segue_session::relay::MAX_CTRL_PER_DEVICE;
+    let (l, engine, d) = ladder_lab();
+    let d = d.with_standby_ai(false);
+    engine.blocked.lock().unwrap().insert("r");
+    let mut live = d.dial(Some("ai"), &site(), 443).await.unwrap();
+    let mut peers = Vec::new();
+    for _ in 1..MAX_CTRL_PER_DEVICE {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let hello = CtrlHello {
+            version: VERSION,
+            ticket: b"ticket".to_vec(),
+            held_anchors: vec![1],
+        };
+        tokio::spawn(run_control(
+            l.d.connector(0),
+            hello,
+            ControlTiming::default(),
+            tx,
+        ));
+        peers.push(rx);
+    }
+    spin_until(|| l.la_controls.load(Ordering::SeqCst) == MAX_CTRL_PER_DEVICE).await;
+    engine.blocked.lock().unwrap().clear();
+    // Keep a healthy flow sending through both the failed probes and recovery.
+    for round in 1..=6 {
+        for n in 0..20 {
+            live.write_all(&[n]).await.unwrap();
+            assert_eq!(live.read_u8().await.unwrap(), n);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if round < 6 {
+            assert_eq!(ladder_status(&d), (1, "hy2", 1, 0));
+        }
+        assert_eq!(
+            l.la_controls.load(Ordering::SeqCst),
+            MAX_CTRL_PER_DEVICE + round
+        );
+        if round == 3 {
+            drop(peers.pop().unwrap());
+        }
+    }
+    assert_eq!(ladder_status(&d), (0, "reality", 1, 1));
+    assert_eq!(l.la_carriers.load(Ordering::SeqCst), 1);
+    roundtrip(live).await;
+    for mut peer in peers {
+        assert!(matches!(peer.try_recv(), Ok(ControlHint::Rtt(_))));
+        while let Ok(h) = peer.try_recv() {
+            assert!(matches!(h, ControlHint::Rtt(_)));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_keeps_the_shared_ticket_after_one_route_goes_idle() {
+    let (l, engine, mut d) = ladder_lab();
+    d.routes = l.d.routes.clone();
+    let d = d.with_standby_ai(false);
+    engine.blocked.lock().unwrap().insert("r");
+    let live = d.dial(Some("ai"), &site(), 443).await.unwrap();
+    let other = d.dial(Some("overseas"), &site(), 443).await.unwrap();
+    let count = || d.channels[0].sessions.lock().unwrap().len();
+    spin_until(|| l.la_controls.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(count(), 2);
+    engine.blocked.lock().unwrap().clear();
+    tokio::time::sleep(ladder::PROBE_EVERY * 2 + Duration::from_secs(1)).await;
+    assert_eq!(ladder_status(&d), (1, "hy2", 1, 0));
+    roundtrip(other).await;
+    spin_until(|| count() == 1).await;
+    tokio::time::sleep(ladder::PROBE_EVERY * 4).await;
+    assert_eq!(l.la_controls.load(Ordering::SeqCst), 4);
+    assert_eq!(ladder_status(&d), (0, "reality", 1, 1));
+    assert_eq!(count(), 1);
+    roundtrip(live).await;
+}
+
+fn recovery_frames() -> (Vec<u8>, Vec<u8>) {
+    use segue_session::codec::{ty, CtrlHelloReply, Frame};
+    let reply = CtrlHelloReply {
+        node_id: 1,
+        instance_id: 1,
+        ticket_expired: false,
+    }
+    .to_frame()
+    .to_bytes();
+    let reset = Frame::Control {
+        ty: ty::REVOKED,
+        payload: vec![code::REVOKED],
+    }
+    .to_bytes();
+    (reply, reset)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recovery_reply_cannot_hide_a_batched_revocation() {
+    let (reply, reset) = recovery_frames();
+    let hello = CtrlHello {
+        version: VERSION,
+        ticket: b"ticket".to_vec(),
+        held_anchors: vec![1],
+    };
+    for prefix in 0..=reset.len() {
+        let (near, mut far) = tokio::io::duplex(1024);
+        far.write_all(&[reply.as_slice(), &reset[..prefix]].concat())
+            .await
+            .unwrap();
+        let probe = ladder::check_relay(Box::new(near), &hello);
+        tokio::pin!(probe);
+        if prefix == 0 {
+            // A complete answer with no partial frame must finish immediately.
+            let now = tokio::time::Instant::now();
+            assert_eq!(probe.await, Some(Ok(())));
+            assert_eq!(now.elapsed(), Duration::ZERO);
+            continue;
+        }
+        if prefix < reset.len() {
+            tokio::select! {
+                biased;
+                result = &mut probe => panic!("accepted {prefix} reset bytes: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            far.write_all(&reset[prefix..]).await.unwrap();
+        }
+        assert_eq!(probe.await, Some(Err(code::REVOKED)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn incomplete_recovery_frame_at_eof_is_not_a_win() {
+    let (reply, reset) = recovery_frames();
+    let hello = CtrlHello {
+        version: VERSION,
+        ticket: b"ticket".to_vec(),
+        held_anchors: vec![1],
+    };
+    let bytes = [reply.as_slice(), &reset].concat();
+    for end in (0..reply.len()).chain(reply.len() + 1..bytes.len()) {
+        let (near, mut far) = tokio::io::duplex(1024);
+        far.write_all(&bytes[..end]).await.unwrap();
+        far.shutdown().await.unwrap();
+        assert_eq!(ladder::check_relay(Box::new(near), &hello).await, None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_requires_a_complete_unexpired_reply_for_this_exit() {
+    let hello = CtrlHello {
+        version: VERSION,
+        ticket: b"ticket".to_vec(),
+        held_anchors: vec![1],
+    };
+    for (node_id, ticket_expired, expected) in [
+        (0, false, Some(Ok(()))),
+        (1, false, Some(Ok(()))),
+        (2, false, None),
+        (1, true, None),
+    ] {
+        let reply = segue_session::codec::CtrlHelloReply {
+            node_id,
+            instance_id: 1,
+            ticket_expired,
+        }
+        .to_frame()
+        .to_bytes();
+        let (near, mut far) = tokio::io::duplex(1024);
+        let probe = ladder::check_relay(Box::new(near), &hello);
+        tokio::pin!(probe);
+        for byte in reply {
+            tokio::select! {
+                biased;
+                result = &mut probe => panic!("early reply: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            far.write_all(&[byte]).await.unwrap();
+        }
+        assert_eq!(probe.await, expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn partial_recovery_frame_shares_the_dial_deadline_and_cancellation() {
+    for cancel in [false, true] {
+        let (_l, engine, d) = ladder_lab();
+        engine.blocked.lock().unwrap().insert("r");
+        d.probe().await.unwrap();
+        engine.blocked.lock().unwrap().clear();
+        engine.dead.lock().unwrap().insert("r");
+        let delay = Duration::from_secs(3);
+        *engine.dead_dial_delay.lock().unwrap() = delay;
+        tokio::time::sleep(ladder::PROBE_EVERY + delay + Duration::from_millis(10)).await;
+        let mut far = engine.held.lock().unwrap().pop().unwrap();
+        let (reply, reset) = recovery_frames();
+        tokio::time::sleep(ladder::FALLBACK_AFTER - delay - Duration::from_secs(1)).await;
+        far.write_all(&[reply.as_slice(), &reset[..2]].concat())
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        let mut request = [0; 512];
+        assert!(far.read(&mut request).await.unwrap() > 0);
+        let start = tokio::time::Instant::now();
+        if cancel {
+            d.disconnect();
+            d.connect();
+        }
+        assert_eq!(far.read(&mut request).await.unwrap(), 0);
+        if cancel {
+            assert_eq!(start.elapsed(), Duration::ZERO);
+        } else {
+            assert!(
+                (Duration::from_millis(900)..=Duration::from_secs(1)).contains(&start.elapsed()),
+                "{:?}",
+                start.elapsed()
+            );
+        }
+        assert_eq!(ladder_status(&d).0, 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recovery_handshake_honors_terminal_refusals() {
+    for c in [code::REVOKED, code::AUTH] {
+        let (l, engine, d) = ladder_with(lab_with(Box::new(NoControl(c))));
+        engine.blocked.lock().unwrap().insert("r");
+        d.probe().await.unwrap();
+        engine.blocked.lock().unwrap().clear();
+        tokio::time::sleep(ladder::PROBE_EVERY * 4).await;
+        assert_eq!(l.la_controls.load(Ordering::SeqCst), 1);
+        assert_eq!(l.la_sites.load(Ordering::SeqCst), 0);
+        assert_eq!(d.status().revoked, (c == code::REVOKED).then_some(c));
+        assert_eq!(ladder_status(&d).0, 1);
+    }
 }
 
 /// REALITY blocked and Hysteria 2 dialing onto a dead path: the session
