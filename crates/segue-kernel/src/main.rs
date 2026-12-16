@@ -296,13 +296,7 @@ async fn run_session(config: &KernelConfig, log: &Arc<Log>) -> Result<Code, RunF
     };
     #[cfg(not(any(unix, windows)))]
     let mut tun_task: Option<TunDrive> = None;
-    let route_watch = match tun.watch() {
-        Ok(w) => w,
-        Err(e) => {
-            log.line(format!("route watcher unavailable: {e}"));
-            None
-        }
-    };
+    let route_watch = route_source(tun.watch(), log);
     let tun = Arc::new(Mutex::new(tun));
     let route_task = route_watch.map(|watch| {
         tokio::spawn(follow_routes(
@@ -537,8 +531,43 @@ impl Drop for AbortTask {
     }
 }
 
+enum RouteSource {
+    Watching(RouteWatch),
+    Polling,
+}
+
+fn route_source(result: io::Result<Option<RouteWatch>>, log: &Log) -> Option<RouteSource> {
+    match result {
+        Ok(w) => w.map(RouteSource::Watching),
+        Err(e) => {
+            log.line(format!("route watcher unavailable: {e}"));
+            Some(RouteSource::Polling)
+        }
+    }
+}
+
+impl RouteSource {
+    async fn changed(&mut self) -> io::Result<()> {
+        match self {
+            Self::Watching(watch) => watch.changed().await,
+            Self::Polling => std::future::pending().await,
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn watch_failure_keeps_recovery_alive_but_socks_only_does_not_poll() {
+    let log = Log::stderr();
+    assert!(route_source(Ok(None), &log).is_none());
+    let mut source = route_source(Err(io::Error::other("registration failed")), &log).unwrap();
+    assert!(matches!(source, RouteSource::Polling));
+    assert!(tokio::time::timeout(WAKE_CHECK_INTERVAL, source.changed())
+        .await
+        .is_err());
+}
+
 async fn follow_routes(
-    mut watch: RouteWatch,
+    mut watch: RouteSource,
     tun: Arc<Mutex<TunSession>>,
     dialer: Arc<KernelDialer>,
     smart: Option<Arc<SmartDns>>,
@@ -551,7 +580,6 @@ async fn follow_routes(
     let mut offline = false;
     let mut probe_budget: u8 = 0;
     let mut probe_task = AbortTask(None);
-    let mut watch_broken = false;
 
     loop {
         let check = if offline || probe_budget > 0 {
@@ -565,22 +593,29 @@ async fn follow_routes(
                 log.line("system wake signalled; refreshing routes and carriers");
                 false
             }
-            res = watch.changed(), if !watch_broken => {
-                match res {
-                    Ok(()) => true,
-                    Err(e) => {
-                        log.line(format!("route watcher: {e}"));
-                        watch_broken = true;
-                        continue;
-                    }
+            res = watch.changed() => {
+                if let Err(e) = res {
+                    log.line(format!("route watcher: {e}"));
+                    watch = RouteSource::Polling;
+                    continue;
                 }
+                tokio::time::sleep(ROUTE_SETTLE).await;
+                if let RouteSource::Watching(active) = &mut watch {
+                    active.drain();
+                }
+                true
             }
             () = tokio::time::sleep(check) => false,
         };
 
-        if from_watch {
-            tokio::time::sleep(ROUTE_SETTLE).await;
-            watch.drain();
+        // Reopen before the snapshot so changes during recovery aren't lost.
+        let polling = matches!(watch, RouteSource::Polling);
+        if polling {
+            let session = tun.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(Some(reopened)) = session.watch() {
+                watch = RouteSource::Watching(reopened);
+                log.line("route watcher restored");
+            }
         }
 
         let now_mono = Instant::now();
@@ -595,18 +630,21 @@ async fn follow_routes(
             log.line("system wake detected; refreshing routes and carriers");
         }
 
-        if from_watch || wake_pending || offline {
+        if from_watch || wake_pending || offline || polling {
             let refreshed = tun
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .refresh(wake_pending);
             match refreshed {
-                Ok(RefreshOutcome::Unchanged) => {}
+                Ok(RefreshOutcome::Unchanged) => {
+                    offline = false;
+                }
                 Ok(RefreshOutcome::Offline) => {
                     if !offline {
                         log.line("physical route offline; holding tunnel and AI lock");
                     }
                     offline = true;
+                    continue;
                 }
                 Ok(RefreshOutcome::Rebound {
                     v4_index,
@@ -630,13 +668,17 @@ async fn follow_routes(
                             let _ = dialer.probe().await;
                         }));
                     }
+                    continue;
                 }
                 Err(e) => {
                     log.line(format!("route refresh: {e}"));
                     offline = true;
+                    continue;
                 }
             }
-            continue;
+            if !polling {
+                continue;
+            }
         }
 
         if probe_budget > 0 {
