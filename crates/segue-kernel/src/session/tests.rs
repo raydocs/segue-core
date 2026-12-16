@@ -3624,7 +3624,10 @@ fn ladder_status(d: &KernelDialer) -> (usize, &'static str, u64, u64) {
 
 /// One exit `la` with carriers r, h, x to la's relay.
 fn ladder_lab() -> (Lab, Arc<LadderEngine>, KernelDialer) {
-    let l = lab();
+    ladder_with(lab())
+}
+
+fn ladder_with(l: Lab) -> (Lab, Arc<LadderEngine>, KernelDialer) {
     let engine = Arc::new(LadderEngine {
         inner: l.engine.clone(),
         blocked: Mutex::default(),
@@ -3656,6 +3659,169 @@ fn ladder_lab() -> (Lab, Arc<LadderEngine>, KernelDialer) {
     let d = KernelDialer::new(engine.clone(), vec![exit], routes, ["ai".into()].into())
         .with_carrier_kinds(kinds);
     (l, engine, d)
+}
+
+// Run the rebind in the same poll as a real hint, before it can take
+// the state lock. Aborting the control task cannot preempt this poll.
+type HintHook = Box<dyn FnMut(&ControlHint)>;
+thread_local! {
+    pub(super) static BEFORE_HINT: std::cell::RefCell<Option<HintHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rebind_between_receiving_and_applying_a_control_hint() {
+    let mut results = Vec::new();
+    for case in 0..3 {
+        let l = lab();
+        let d = Arc::new(l.d);
+        d.set_exit("la").unwrap();
+        let dialer = d.clone();
+        BEFORE_HINT.set(Some(Box::new(move |h| {
+            if matches!(
+                (case, h),
+                (0, ControlHint::Rtt(_)) | (1, ControlHint::Dead) | (2, ControlHint::Revoked(_))
+            ) {
+                dialer.on_network_change();
+                dialer.channels[0].stop();
+            }
+        })));
+        let _s = d.dial(Some("overseas"), &site(), 443).await.unwrap();
+        spin_until(|| {
+            d.status().quality[0].quality.srtt.is_some() || *d.channels[0].epoch.borrow() != 0
+        })
+        .await;
+        if case == 1 {
+            for (_, control, close) in l.la_holes.lock().unwrap().iter() {
+                if control.load(Ordering::SeqCst) {
+                    close.send_replace(true);
+                }
+            }
+        } else if case == 2 {
+            l.la_ctrl
+                .send(RelayCtrl::ResetDevice {
+                    device: 0,
+                    close_code: code::REVOKED,
+                })
+                .await
+                .unwrap();
+        }
+        spin_until(|| d.state.lock().unwrap().health[0].network != 0).await;
+        BEFORE_HINT.set(None);
+        results.push((
+            d.status().quality[0].quality.srtt.is_some(),
+            *d.channels[0].epoch.borrow(),
+            d.status().revoked.is_some(),
+        ));
+    }
+    assert_eq!(
+        results,
+        [(false, 1, false), (true, 1, false), (true, 1, true)]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_rebind_does_not_demote_a_working_carrier() {
+    let (l, _engine, d) = ladder_lab();
+    let d = d.with_standby_ai(false);
+    let s = d.dial(Some("ai"), &site(), 443).await.unwrap();
+    spin_until(|| l.la_controls.load(Ordering::SeqCst) == 1).await;
+    d.on_network_change();
+    spin_until(|| {
+        l.la_controls.load(Ordering::SeqCst) == 2 && l.la_carriers.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    roundtrip(s).await;
+    let q = d.status().quality[0].clone();
+    assert_eq!((q.quality.stalls, q.fallbacks, q.rung), (0, 0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_dials_cannot_restore_a_blackholed_carrier() {
+    let (_l, engine, d) = ladder_lab();
+    let d = d.with_standby_ai(false);
+    engine.dead.lock().unwrap().insert("r");
+    let mut live = d.dial(Some("ai"), &site(), 443).await.unwrap();
+    live.write_all(b"a").await.unwrap();
+    assert_eq!(live.read_u8().await.unwrap(), b'a');
+    assert_eq!(ladder_status(&d).0, 1);
+    tokio::time::sleep(Duration::from_secs(80)).await;
+    let before = ladder_status(&d);
+    let start = tokio::time::Instant::now();
+    let target = site();
+    let (a, b) = tokio::join!(
+        d.dial(Some("ai"), &target, 443),
+        d.dial(Some("ai"), &target, 443)
+    );
+    roundtrip(a.unwrap()).await;
+    roundtrip(b.unwrap()).await;
+    assert_eq!(before, (1, "hy2", 1, 0));
+    assert_eq!(ladder_status(&d), before);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    engine.dead.lock().unwrap().clear();
+    tokio::time::sleep(Duration::from_secs(75)).await;
+    assert_eq!(ladder_status(&d), (0, "reality", 1, 1));
+    roundtrip(live).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recovery_probe_never_guesses_between_device_tickets() {
+    let (l, engine, mut d) = ladder_lab();
+    d.routes.insert(
+        "other".into(),
+        SegueRoute {
+            ticket: b"other".to_vec(),
+            exit_class: EXIT_OVERSEAS,
+        },
+    );
+    engine.blocked.lock().unwrap().insert("r");
+    d.probe().await.unwrap();
+    engine.blocked.lock().unwrap().clear();
+    tokio::time::sleep(ladder::PROBE_EVERY * 4).await;
+    assert_eq!(l.la_controls.load(Ordering::SeqCst), 0);
+    assert_eq!(ladder_status(&d).0, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recovery_reply_cannot_hide_a_batched_revocation() {
+    use segue_session::codec::{ty, CtrlHelloReply, Frame};
+    let (near, mut far) = tokio::io::duplex(1024);
+    let mut bytes = CtrlHelloReply {
+        node_id: 1,
+        instance_id: 1,
+        ticket_expired: false,
+    }
+    .to_frame()
+    .to_bytes();
+    Frame::Control {
+        ty: ty::REVOKED,
+        payload: vec![code::REVOKED],
+    }
+    .encode(&mut bytes);
+    far.write_all(&bytes).await.unwrap();
+    let hello = CtrlHello {
+        version: VERSION,
+        ticket: b"ticket".to_vec(),
+        held_anchors: vec![1],
+    };
+    assert_eq!(
+        ladder::check_relay(Box::new(near), &hello).await,
+        Some(Err(code::REVOKED))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recovery_handshake_honors_terminal_refusals() {
+    for c in [code::REVOKED, code::AUTH] {
+        let (l, engine, d) = ladder_with(lab_with(Box::new(NoControl(c))));
+        engine.blocked.lock().unwrap().insert("r");
+        d.probe().await.unwrap();
+        engine.blocked.lock().unwrap().clear();
+        tokio::time::sleep(ladder::PROBE_EVERY * 4).await;
+        assert_eq!(l.la_controls.load(Ordering::SeqCst), 1);
+        assert_eq!(l.la_sites.load(Ordering::SeqCst), 0);
+        assert_eq!(d.status().revoked, (c == code::REVOKED).then_some(c));
+        assert_eq!(ladder_status(&d).0, 1);
+    }
 }
 
 /// REALITY blocked and Hysteria 2 dialing onto a dead path: the session

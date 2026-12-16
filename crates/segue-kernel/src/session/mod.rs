@@ -320,6 +320,15 @@ impl State {
         Ok(())
     }
 
+    fn revoke(&mut self, c: u8, revoked: &watch::Sender<Option<u8>>, warm: &[Arc<warm::Warm>]) {
+        self.revoked = Some(c);
+        revoked.send_replace(Some(c));
+        // A failed refill can leave a probe parked without a watcher.
+        for w in warm {
+            w.reset();
+        }
+    }
+
     /// Exit for a new session. A named choice is that exit. Under Auto,
     /// the quality-based choice ([`AutoChoice`]) decides among the exits
     /// that are up, preferring lower loss then lower RTT with hysteresis;
@@ -800,6 +809,7 @@ impl KernelDialer {
         };
         let connect = self.connector(i);
         let timing = self.control.clone();
+        let network = st.health[i].network;
         let epoch = ch.epoch.clone();
         let sessions = ch.sessions.clone();
         let sessions_idle = ch.sessions.clone();
@@ -814,9 +824,22 @@ impl KernelDialer {
             let (tx, mut rx) = mpsc::unbounded_channel();
             let hints = async move {
                 while let Some(h) = rx.recv().await {
+                    #[cfg(test)]
+                    tests::BEFORE_HINT.with(|f| {
+                        if let Some(run) = f.borrow_mut().as_mut() {
+                            run(&h);
+                        }
+                    });
                     let mut st = state.lock().unwrap();
                     if st.check_connection(&off).is_err() {
                         return;
+                    }
+                    // A rebind aborts the task, but cannot interrupt a hint
+                    // already waiting for the lock. Credentials outlive paths.
+                    if st.health[i].network != network
+                        && matches!(h, ControlHint::Rtt(_) | ControlHint::Dead)
+                    {
+                        continue;
                     }
                     match h {
                         ControlHint::Stall {
@@ -849,12 +872,7 @@ impl KernelDialer {
                                 }
                             }
                             eprintln!("segue-kernel: exit {name}: device revoked (code {c})");
-                            st.revoked = Some(c);
-                            revoked.send_replace(Some(c));
-                            // A failed refill can leave a probe parked without a watcher.
-                            for w in &warm {
-                                w.reset();
-                            }
+                            st.revoke(c, &revoked, &warm);
                             return;
                         }
                     }
@@ -1464,6 +1482,24 @@ impl KernelDialer {
     /// feeds [`ladder::Ladder::on_probe`]. The loop ends at the top rung,
     /// on disconnect, or [`ladder::PROBE_IDLE`] after the exit's last dial.
     fn prober(&self, i: usize) -> Arc<dyn Fn() + Send + Sync> {
+        let Some(route) = self.routes.values().find(|r| !r.ticket.is_empty()) else {
+            return Arc::new(|| {});
+        };
+        // A background probe has no originating route. Never guess which
+        // credentials to present when routes use distinct device tickets.
+        if self.exits[i].fallbacks.is_empty()
+            || self.routes.values().any(|r| r.ticket != route.ticket)
+        {
+            return Arc::new(|| {});
+        }
+        let hello = CtrlHello {
+            version: VERSION,
+            ticket: route.ticket.clone(),
+            held_anchors: vec![self.exits[i].node_id],
+        };
+        let warm = self.warm.clone();
+        let rejected = self.channels[i].rejected.clone();
+        let revoke = self.revoked.clone();
         let engine = self.engine.clone();
         let state = self.state.clone();
         let rungs = Arc::new(self.exits[i].rungs());
@@ -1487,6 +1523,10 @@ impl KernelDialer {
             let rungs = rungs.clone();
             let mut off = off.clone();
             let mut revoked = revoked.clone();
+            let revoke = revoke.clone();
+            let rejected = rejected.clone();
+            let warm = warm.clone();
+            let hello = hello.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -1502,7 +1542,7 @@ impl KernelDialer {
                         }
                         let l = &mut st.health[i].ladder;
                         let idle = l.used.is_none_or(|t| t.elapsed() > ladder::PROBE_IDLE);
-                        if idle || l.current() == 0 {
+                        if idle || l.current() == 0 || rejected.lock().unwrap().is_some() {
                             l.probing = false;
                             return;
                         }
@@ -1511,16 +1551,38 @@ impl KernelDialer {
                     let mut best = None;
                     let target = TargetAddr::Ip(relay.ip());
                     for (k, carrier) in rungs.iter().enumerate().take(cur) {
-                        let dial = engine.dial(Some(carrier), &target, relay.port());
+                        let dial = async {
+                            let stream = engine
+                                .dial(Some(carrier), &target, relay.port())
+                                .await
+                                .ok()?;
+                            state.lock().unwrap().check_connection(&off).ok()?;
+                            ladder::check_relay(stream, &hello).await
+                        };
+                        let mut disconnect = off.clone();
                         let result = tokio::select! {
                             biased;
-                            _ = off.changed() => return,
+                            _ = disconnect.changed() => return,
                             _ = revoked.changed() => return,
                             result = tokio::time::timeout(ladder::FALLBACK_AFTER, dial) => result,
                         };
-                        if let Ok(Ok(_)) = result {
-                            best = Some(k);
-                            break;
+                        match result {
+                            Ok(Some(Ok(()))) => {
+                                best = Some(k);
+                                break;
+                            }
+                            Ok(Some(Err(c))) => {
+                                let mut st = state.lock().unwrap();
+                                if st.check_connection(&off).is_ok() {
+                                    st.health[i].ladder.probing = false;
+                                    *rejected.lock().unwrap() = Some(c);
+                                    if c == code::REVOKED {
+                                        st.revoke(c, &revoke, &warm);
+                                    }
+                                }
+                                return;
+                            }
+                            _ => {}
                         }
                     }
                     let mut st = state.lock().unwrap();

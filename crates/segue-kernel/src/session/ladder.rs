@@ -16,14 +16,64 @@
 //!   once the current rung has handed out a carrier: before that, the
 //!   failing sessions are still on the rung before.
 //! - Up is hysteretic: while below the top, a probe round every
-//!   [`PROBE_EVERY`] dials the better rungs best first. The ladder climbs
+//!   [`PROBE_EVERY`] checks the better rungs best first with CTRL_HELLO.
+//!   A bare dial does not prove the relay can answer. The ladder climbs
 //!   to a rung only after it was the best working one for
 //!   [`RECOVER_SAMPLES`] rounds in a row, so a path that lets REALITY
 //!   through now and then does not flap the carrier.
 
 use std::time::Duration;
 
+use segue_session::codec::{code, ty, CtrlHello, CtrlHelloReply, Frame, FrameDecoder};
+use segue_session::driver::control_reject_is_terminal;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
+
+/// One bounded exchange on the candidate, without opening a site or
+/// reconnecting. Only terminal refusals carry a code back to the dialer.
+pub(super) async fn check_relay(
+    mut stream: crate::dial::Stream,
+    hello: &CtrlHello,
+) -> Option<Result<(), u8>> {
+    stream.write_all(&hello.to_frame().to_bytes()).await.ok()?;
+    let mut decoder = FrameDecoder::new();
+    let mut buf = [0; 512];
+    loop {
+        let n = stream.read(&mut buf).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        decoder.push(&buf[..n]);
+        let Some(frame) = decoder.next_frame().ok()? else {
+            continue;
+        };
+        return match frame {
+            Frame::Control {
+                ty: ty::CTRL_HELLO,
+                payload,
+            } => {
+                // A reset can arrive in the same read as the acceptance.
+                while let Some(next) = decoder.next_frame().ok()? {
+                    if matches!(
+                        next,
+                        Frame::Control {
+                            ty: ty::REVOKED,
+                            ..
+                        }
+                    ) {
+                        return Some(Err(code::REVOKED));
+                    }
+                }
+                (!CtrlHelloReply::parse(&payload).ok()?.ticket_expired).then_some(Ok(()))
+            }
+            Frame::Control {
+                ty: ty::REVOKED, ..
+            } => Some(Err(code::REVOKED)),
+            Frame::Reject(r) if control_reject_is_terminal(r.code) => Some(Err(r.code)),
+            _ => None,
+        };
+    }
+}
 
 /// Time between probe rounds while the ladder is below its top rung.
 pub const PROBE_EVERY: Duration = Duration::from_secs(20);
@@ -134,7 +184,7 @@ impl Ladder {
     }
 
     /// One probe round: `best` is the best rung above the current one that
-    /// connected, or `None` if none did.
+    /// answered the handshake, or `None` if none did.
     pub fn on_probe(&mut self, best: Option<usize>) -> Option<Step> {
         let Some(k) = best.filter(|&k| k < self.current) else {
             self.streak = None;

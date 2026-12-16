@@ -125,7 +125,11 @@ Result 2026-12-11 (no netem, release build):
 | unblock REALITY | reality | 61 s | 5 ms |
 
 Switching down takes one carrier timeout (5 s per blocked rung) plus the
-session's own retry; switching back up waits for three probe rounds 20 s
-apart. With UDP blackholed, a Hysteria 2 dial still succeeds for up to the
+session's own retry. The kernel now waits 20 s between rounds and requires
+three consecutive valid CTRL_HELLO replies on the same network to climb.
+Each candidate gets 5 s for the dial and reply together. The probe opens no
+site and does not move live streams. It runs only when the routes share a
+device ticket, since a background probe has no route to select credentials.
+With UDP blackholed, a Hysteria 2 dial still succeeds for up to the
 QUIC idle timeout (the engine reuses its connection), so the ladder also
 steps down when the exit's sessions fail on a rung that handed out a carrier.
