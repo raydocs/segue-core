@@ -69,7 +69,11 @@ pub(super) async fn check_relay(
             continue;
         }
         if let Some(answer) = reply {
-            return (!answer.ticket_expired).then_some(Ok(()));
+            // The relay may omit its node ID (zero). A different named
+            // anchor cannot prove that this exit recovered.
+            return (!answer.ticket_expired
+                && (answer.node_id == 0 || hello.held_anchors.contains(&answer.node_id)))
+            .then_some(Ok(()));
         }
     }
 }

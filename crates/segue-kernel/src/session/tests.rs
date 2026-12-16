@@ -458,15 +458,10 @@ fn lab_full(
             egress_group: String::new(),
         },
     ];
-    let route = |c| SegueRoute {
-        ticket: b"ticket".to_vec(),
-        exit_class: c,
-    };
-    let routes = [
-        ("overseas".to_string(), route(EXIT_OVERSEAS)),
-        ("ai".to_string(), route(EXIT_AI)),
-    ]
-    .into();
+    let routes = SegueRoutes::new(
+        b"ticket".to_vec(),
+        [("overseas".into(), EXIT_OVERSEAS), ("ai".into(), EXIT_AI)],
+    );
     let home = ["ai".to_string(), "home-out".to_string()].into();
     let mut d = KernelDialer::new(engine.clone(), exits, routes, home);
     if let Some(p) = pool {
@@ -783,14 +778,7 @@ async fn udp_never_reaches_home_or_session_routes() {
 #[tokio::test]
 async fn no_exits_refuses_session_routes() {
     let engine = Arc::new(Engine::default());
-    let routes = [(
-        "overseas".to_string(),
-        SegueRoute {
-            ticket: vec![1],
-            exit_class: EXIT_OVERSEAS,
-        },
-    )]
-    .into();
+    let routes = SegueRoutes::new(vec![1], [("overseas".into(), EXIT_OVERSEAS)]);
     let d = KernelDialer::new(engine, Vec::new(), routes, BTreeSet::new());
     assert!(d.dial(Some("overseas"), &site(), 443).await.is_err());
     assert_eq!(d.status().current_exit, None);
@@ -3199,14 +3187,7 @@ async fn standby_uses_redundant_carrier_without_racing() {
         node_id: 1,
         egress_group: String::new(),
     }];
-    let routes = [(
-        "ai".to_string(),
-        SegueRoute {
-            ticket: b"ticket".to_vec(),
-            exit_class: EXIT_AI,
-        },
-    )]
-    .into();
+    let routes = SegueRoutes::new(b"ticket".to_vec(), [("ai".into(), EXIT_AI)]);
     let dialer = KernelDialer::new(engine, exits, routes, ["ai".to_string()].into());
     // Establish an SRTT sample via control PING first so `race_delay(srtt)` is finite (~200 ms),
     // then force a 400 ms handshake delay on `la-alt` before the standby dial runs.
@@ -3284,14 +3265,7 @@ async fn dgram_skips_stream_encapsulated_udp_carrier() {
         node_id: 1,
         egress_group: String::new(),
     }];
-    let routes = [(
-        "ai".to_string(),
-        SegueRoute {
-            ticket: b"ticket".to_vec(),
-            exit_class: EXIT_AI,
-        },
-    )]
-    .into();
+    let routes = SegueRoutes::new(b"ticket".to_vec(), [("ai".into(), EXIT_AI)]);
     let dialer = KernelDialer::new(engine.clone(), exits, routes, ["ai".to_string()].into());
     let mut s = dialer.dial(Some("ai"), &site(), 443).await.unwrap();
     spin_until(|| !engine.udp.lock().unwrap().is_empty()).await;
@@ -3435,14 +3409,7 @@ async fn dgram_accelerates_ai_session_over_unreliable_udp_carrier() {
         node_id: 1,
         egress_group: String::new(),
     }];
-    let routes = [(
-        "ai".to_string(),
-        SegueRoute {
-            ticket: b"ticket".to_vec(),
-            exit_class: EXIT_AI,
-        },
-    )]
-    .into();
+    let routes = SegueRoutes::new(b"ticket".to_vec(), [("ai".into(), EXIT_AI)]);
     let dialer = KernelDialer::new(engine.clone(), exits, routes, ["ai".to_string()].into());
     let mut s = dialer.dial(Some("ai"), &site(), 443).await.unwrap();
     spin_until(|| tx_pkts.load(Ordering::SeqCst) > 0 && rx_pkts.load(Ordering::SeqCst) > 0).await;
@@ -3585,6 +3552,7 @@ struct LadderEngine {
     /// Dials succeed, but nothing ever arrives (Hysteria 2 on a QUIC
     /// connection the path stopped passing).
     dead: Mutex<BTreeSet<&'static str>>,
+    dead_dial_delay: Mutex<Duration>,
     held: Mutex<Vec<tokio::io::DuplexStream>>,
 }
 
@@ -3600,6 +3568,10 @@ impl Dialer for LadderEngine {
             return Err(DialError("mock: blocked".into()));
         }
         if tag.is_some_and(|t| self.dead.lock().unwrap().contains(t)) {
+            let delay = *self.dead_dial_delay.lock().unwrap();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             let (near, far) = tokio::io::duplex(64 << 10);
             self.held.lock().unwrap().push(far);
             return Ok(Box::new(near));
@@ -3632,6 +3604,7 @@ fn ladder_with(l: Lab) -> (Lab, Arc<LadderEngine>, KernelDialer) {
         inner: l.engine.clone(),
         blocked: Mutex::default(),
         dead: Mutex::default(),
+        dead_dial_delay: Mutex::default(),
         held: Mutex::default(),
     });
     let exit = Exit {
@@ -3645,14 +3618,7 @@ fn ladder_with(l: Lab) -> (Lab, Arc<LadderEngine>, KernelDialer) {
         node_id: 1,
         egress_group: String::new(),
     };
-    let routes = [(
-        "ai".to_string(),
-        SegueRoute {
-            ticket: b"ticket".to_vec(),
-            exit_class: EXIT_AI,
-        },
-    )]
-    .into();
+    let routes = SegueRoutes::new(b"ticket".to_vec(), [("ai".into(), EXIT_AI)]);
     let kinds = [("r", "reality"), ("h", "hy2"), ("x", "xhttp_reality")]
         .map(|(t, k)| (t.to_string(), k))
         .into();
@@ -3666,6 +3632,108 @@ fn ladder_with(l: Lab) -> (Lab, Arc<LadderEngine>, KernelDialer) {
 type HintHook = Box<dyn FnMut(&ControlHint)>;
 thread_local! {
     pub(super) static BEFORE_HINT: std::cell::RefCell<Option<HintHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[tokio::test(start_paused = true)]
+async fn single_source_rejects_mixed_paths_before_dial_and_rotates_as_a_unit() {
+    use crate::config::KernelConfig;
+    use std::fs;
+    struct Record(Arc<Mutex<Vec<Vec<u8>>>>);
+    impl Authorizer for Record {
+        fn open(&self, t: &[u8], _: &Target, _: Kind) -> Result<segue_session::relay::Grant, u8> {
+            self.resume(t).map(segue_session::relay::Grant::all)
+        }
+        fn resume(&self, t: &[u8]) -> Result<u64, u8> {
+            self.0.lock().unwrap().push(t.to_vec());
+            Ok(0)
+        }
+    }
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let l = lab_with(Box::new(Record(log.clone())));
+    let dir = std::env::temp_dir().join(format!("segue-snapshot-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("t");
+    fs::write(&path, "old").unwrap();
+    fs::write(dir.join("other"), "old").unwrap();
+    let load = |ai: &str, ov: &str| {
+        let doc = serde_json::json!({
+            "listen":"127.0.0.1:1080", "default":{"type":"direct"},
+            "outbounds":{"reality-la":{"protocol":"freedom"},"hy2-ny":{"protocol":"freedom"}},
+            "exits":[{"name":"la","carrier":"reality-la","node_id":1,"relay":"127.0.0.1:7443"},
+                     {"name":"ny","carrier":"hy2-ny","node_id":2,"relay":"127.0.0.1:7444"}],
+            "segue":{"ai":{"exit_class":"ai","ticket_file":ai},
+                     "overseas":{"exit_class":"overseas","ticket_file":ov}}
+        });
+        KernelConfig::parse_in(&doc.to_string(), &dir).map(|c| {
+            assert!(Arc::ptr_eq(
+                &c.segue["ai"].ticket,
+                &c.segue["overseas"].ticket
+            ));
+            KernelDialer::new(l.engine.clone(), c.exits, c.segue, c.home).with_standby_ai(false)
+        })
+    };
+    for other in ["old", "different"] {
+        fs::write(dir.join("other"), other).unwrap();
+        for (a, b) in [
+            ("t", "other"),
+            ("other", "t"),
+            ("missing", "t"),
+            ("t", "missing"),
+        ] {
+            assert_eq!(
+                load(a, b).err().as_deref(),
+                Some("all segue routes must use the same ticket_file")
+            );
+        }
+    }
+    assert_eq!(l.la_dials.load(Ordering::SeqCst), 0);
+    assert_eq!(l.engine.nodes["hy2-ny"].dials.load(Ordering::SeqCst), 0);
+    let old = Arc::new(load("t", "./t").unwrap());
+    old.set_exit("la").unwrap();
+    let live = old.dial(Some("overseas"), &site(), 443).await.unwrap();
+    spin_until(|| l.la_controls.load(Ordering::SeqCst) == 1).await;
+    fs::write(dir.join("next"), "new\n").unwrap();
+    fs::rename(dir.join("next"), &path).unwrap();
+    let new = load("t", path.to_str().unwrap()).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    old.on_network_change();
+    spin_until(|| l.la_controls.load(Ordering::SeqCst) == 2).await;
+    roundtrip(live).await;
+    assert!(!log.lock().unwrap().is_empty());
+    assert!(log.lock().unwrap().iter().all(|t| t == b"old"));
+    let retired = old.clone();
+    BEFORE_HINT.set(Some(Box::new(move |h| {
+        if matches!(h, ControlHint::Revoked(_)) {
+            retired.disconnect();
+        }
+    })));
+    let revoke = || {
+        l.la_ctrl.send(RelayCtrl::ResetDevice {
+            device: 0,
+            close_code: code::REVOKED,
+        })
+    };
+    revoke().await.unwrap();
+    spin_until(|| old.state.lock().unwrap().user_off).await;
+    BEFORE_HINT.set(None);
+    assert!(old.status().revoked.is_none());
+    log.lock().unwrap().clear();
+    new.set_exit("ny").unwrap();
+    roundtrip(new.dial(Some("overseas"), &site(), 443).await.unwrap()).await;
+    new.set_exit("la").unwrap();
+    let live = new.dial(Some("ai"), &site(), 443).await.unwrap();
+    spin_until(|| l.la_controls.load(Ordering::SeqCst) == 3).await;
+    new.on_network_change();
+    spin_until(|| l.la_controls.load(Ordering::SeqCst) == 4).await;
+    roundtrip(live).await;
+    assert!(!log.lock().unwrap().is_empty());
+    assert!(log.lock().unwrap().iter().all(|t| t == b"new"));
+    assert!(new.status().revoked.is_none());
+    revoke().await.unwrap();
+    spin_until(|| new.status().revoked == Some(code::REVOKED)).await;
+    for tag in ["ai", "overseas"] {
+        assert!(new.dial(Some(tag), &site(), 443).await.is_err());
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -3764,79 +3832,81 @@ async fn empty_dials_cannot_restore_a_blackholed_carrier() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_recovery_probe_never_guesses_between_device_tickets() {
-    let (l, engine, mut d) = ladder_lab();
-    d.routes.insert(
-        "other".into(),
-        SegueRoute {
-            ticket: b"other".to_vec(),
-            exit_class: EXIT_OVERSEAS,
-        },
-    );
+async fn recovery_retries_when_a_control_slot_opens() {
+    use segue_session::relay::MAX_CTRL_PER_DEVICE;
+    let (l, engine, d) = ladder_lab();
+    let d = d.with_standby_ai(false);
     engine.blocked.lock().unwrap().insert("r");
-    d.probe().await.unwrap();
+    let mut live = d.dial(Some("ai"), &site(), 443).await.unwrap();
+    let mut peers = Vec::new();
+    for _ in 1..MAX_CTRL_PER_DEVICE {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let hello = CtrlHello {
+            version: VERSION,
+            ticket: b"ticket".to_vec(),
+            held_anchors: vec![1],
+        };
+        tokio::spawn(run_control(
+            l.d.connector(0),
+            hello,
+            ControlTiming::default(),
+            tx,
+        ));
+        peers.push(rx);
+    }
+    spin_until(|| l.la_controls.load(Ordering::SeqCst) == MAX_CTRL_PER_DEVICE).await;
     engine.blocked.lock().unwrap().clear();
-    tokio::time::sleep(ladder::PROBE_EVERY * 4).await;
-    assert_eq!(l.la_controls.load(Ordering::SeqCst), 0);
-    assert_eq!(ladder_status(&d).0, 1);
+    // Keep a healthy flow sending through both the failed probes and recovery.
+    for round in 1..=6 {
+        for n in 0..20 {
+            live.write_all(&[n]).await.unwrap();
+            assert_eq!(live.read_u8().await.unwrap(), n);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if round < 6 {
+            assert_eq!(ladder_status(&d), (1, "hy2", 1, 0));
+        }
+        assert_eq!(
+            l.la_controls.load(Ordering::SeqCst),
+            MAX_CTRL_PER_DEVICE + round
+        );
+        if round == 3 {
+            drop(peers.pop().unwrap());
+        }
+    }
+    assert_eq!(ladder_status(&d), (0, "reality", 1, 1));
+    assert_eq!(l.la_carriers.load(Ordering::SeqCst), 1);
+    roundtrip(live).await;
+    for mut peer in peers {
+        assert!(matches!(peer.try_recv(), Ok(ControlHint::Rtt(_))));
+        while let Ok(h) = peer.try_recv() {
+            assert!(matches!(h, ControlHint::Rtt(_)));
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
-async fn recovery_uses_configured_tickets_even_after_one_route_goes_idle() {
-    for shared in [false, true] {
-        let (l, engine, mut d) = ladder_lab();
-        d.routes.insert(
-            "overseas".into(),
-            SegueRoute {
-                ticket: if shared {
-                    b"ticket".to_vec()
-                } else {
-                    b"other".to_vec()
-                },
-                exit_class: EXIT_OVERSEAS,
-            },
-        );
-        let d = d.with_standby_ai(false);
-        engine.blocked.lock().unwrap().insert("r");
-        let live = d.dial(Some("ai"), &site(), 443).await.unwrap();
-        let other = d.dial(Some("overseas"), &site(), 443).await.unwrap();
-        let count = || d.channels[0].sessions.lock().unwrap().len();
-        spin_until(|| l.la_controls.load(Ordering::SeqCst) == 1).await;
-        assert_eq!(count(), 2);
-        assert_eq!(ladder_status(&d), (1, "hy2", 1, 0));
-        engine.blocked.lock().unwrap().clear();
-        let dials = l.la_dials.load(Ordering::SeqCst);
-        tokio::time::sleep(ladder::PROBE_EVERY * 2 + Duration::from_secs(1)).await;
-        assert_eq!(ladder_status(&d).0, 1);
-        assert_eq!(
-            l.la_dials.load(Ordering::SeqCst) - dials,
-            if shared { 2 } else { 0 }
-        );
-        roundtrip(other).await;
-        spin_until(|| count() == 1).await;
-        // Closing the other session can itself reattach on the current rung.
-        let dials = l.la_dials.load(Ordering::SeqCst);
-        tokio::time::sleep(ladder::PROBE_EVERY * 4).await;
-        assert_eq!(
-            l.la_dials.load(Ordering::SeqCst) - dials,
-            usize::from(shared)
-        );
-        assert_eq!(
-            l.la_controls.load(Ordering::SeqCst),
-            if shared { 4 } else { 1 }
-        );
-        assert_eq!(
-            ladder_status(&d),
-            if shared {
-                (0, "reality", 1, 1)
-            } else {
-                (1, "hy2", 1, 0)
-            }
-        );
-        assert_eq!(d.status().revoked, None);
-        assert_eq!(count(), 1);
-        roundtrip(live).await;
-    }
+async fn recovery_keeps_the_shared_ticket_after_one_route_goes_idle() {
+    let (l, engine, mut d) = ladder_lab();
+    d.routes = l.d.routes.clone();
+    let d = d.with_standby_ai(false);
+    engine.blocked.lock().unwrap().insert("r");
+    let live = d.dial(Some("ai"), &site(), 443).await.unwrap();
+    let other = d.dial(Some("overseas"), &site(), 443).await.unwrap();
+    let count = || d.channels[0].sessions.lock().unwrap().len();
+    spin_until(|| l.la_controls.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(count(), 2);
+    engine.blocked.lock().unwrap().clear();
+    tokio::time::sleep(ladder::PROBE_EVERY * 2 + Duration::from_secs(1)).await;
+    assert_eq!(ladder_status(&d), (1, "hy2", 1, 0));
+    roundtrip(other).await;
+    spin_until(|| count() == 1).await;
+    tokio::time::sleep(ladder::PROBE_EVERY * 4).await;
+    assert_eq!(l.la_controls.load(Ordering::SeqCst), 4);
+    assert_eq!(ladder_status(&d), (0, "reality", 1, 1));
+    assert_eq!(count(), 1);
+    roundtrip(live).await;
 }
 
 fn recovery_frames() -> (Vec<u8>, Vec<u8>) {
@@ -3893,17 +3963,53 @@ async fn a_recovery_reply_cannot_hide_a_batched_revocation() {
 #[tokio::test(start_paused = true)]
 async fn incomplete_recovery_frame_at_eof_is_not_a_win() {
     let (reply, reset) = recovery_frames();
-    let (near, mut far) = tokio::io::duplex(1024);
-    far.write_all(&[reply.as_slice(), &reset[..1]].concat())
-        .await
-        .unwrap();
-    far.shutdown().await.unwrap();
     let hello = CtrlHello {
         version: VERSION,
         ticket: b"ticket".to_vec(),
         held_anchors: vec![1],
     };
-    assert_eq!(ladder::check_relay(Box::new(near), &hello).await, None);
+    let bytes = [reply.as_slice(), &reset].concat();
+    for end in (0..reply.len()).chain(reply.len() + 1..bytes.len()) {
+        let (near, mut far) = tokio::io::duplex(1024);
+        far.write_all(&bytes[..end]).await.unwrap();
+        far.shutdown().await.unwrap();
+        assert_eq!(ladder::check_relay(Box::new(near), &hello).await, None);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_requires_a_complete_unexpired_reply_for_this_exit() {
+    let hello = CtrlHello {
+        version: VERSION,
+        ticket: b"ticket".to_vec(),
+        held_anchors: vec![1],
+    };
+    for (node_id, ticket_expired, expected) in [
+        (0, false, Some(Ok(()))),
+        (1, false, Some(Ok(()))),
+        (2, false, None),
+        (1, true, None),
+    ] {
+        let reply = segue_session::codec::CtrlHelloReply {
+            node_id,
+            instance_id: 1,
+            ticket_expired,
+        }
+        .to_frame()
+        .to_bytes();
+        let (near, mut far) = tokio::io::duplex(1024);
+        let probe = ladder::check_relay(Box::new(near), &hello);
+        tokio::pin!(probe);
+        for byte in reply {
+            tokio::select! {
+                biased;
+                result = &mut probe => panic!("early reply: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            far.write_all(&[byte]).await.unwrap();
+        }
+        assert_eq!(probe.await, expected);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -3914,10 +4020,12 @@ async fn partial_recovery_frame_shares_the_dial_deadline_and_cancellation() {
         d.probe().await.unwrap();
         engine.blocked.lock().unwrap().clear();
         engine.dead.lock().unwrap().insert("r");
-        tokio::time::sleep(ladder::PROBE_EVERY + Duration::from_millis(10)).await;
+        let delay = Duration::from_secs(3);
+        *engine.dead_dial_delay.lock().unwrap() = delay;
+        tokio::time::sleep(ladder::PROBE_EVERY + delay + Duration::from_millis(10)).await;
         let mut far = engine.held.lock().unwrap().pop().unwrap();
         let (reply, reset) = recovery_frames();
-        tokio::time::sleep(ladder::FALLBACK_AFTER - Duration::from_secs(1)).await;
+        tokio::time::sleep(ladder::FALLBACK_AFTER - delay - Duration::from_secs(1)).await;
         far.write_all(&[reply.as_slice(), &reset[..2]].concat())
             .await
             .unwrap();

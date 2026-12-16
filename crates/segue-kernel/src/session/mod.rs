@@ -166,8 +166,54 @@ impl Exit {
 
 #[derive(Clone)]
 pub struct SegueRoute {
-    pub ticket: Vec<u8>,
+    pub ticket: Arc<[u8]>,
     pub exit_class: u8,
+}
+
+/// One credential snapshot per dialer. Rotate by replacing the entire dialer,
+/// including its control streams and revocation state.
+///
+/// Instead of a mutable map of `SegueRoute` values, pass `config.segue` from
+/// `KernelConfig` directly, or construct the routes from one device ticket:
+///
+/// ```
+/// use segue_kernel::session::{SegueRoutes, EXIT_AI, EXIT_OVERSEAS};
+/// # let ticket = b"example".to_vec();
+/// let routes = SegueRoutes::new(ticket, [
+///     ("ai".into(), EXIT_AI), ("ov".into(), EXIT_OVERSEAS),
+/// ]);
+/// # assert!(std::sync::Arc::ptr_eq(&routes["ai"].ticket, &routes["ov"].ticket));
+/// ```
+/// Pass `routes` as the third argument to [`KernelDialer::new`]. For a dialer
+/// without session routes use `SegueRoutes::default()`.
+#[derive(Clone, Debug, Default)]
+pub struct SegueRoutes(BTreeMap<String, SegueRoute>);
+
+impl SegueRoutes {
+    pub fn new(ticket: Vec<u8>, classes: impl IntoIterator<Item = (String, u8)>) -> Self {
+        let ticket: Arc<[u8]> = ticket.into();
+        Self(
+            classes
+                .into_iter()
+                .map(|(tag, exit_class)| {
+                    (
+                        tag,
+                        SegueRoute {
+                            ticket: ticket.clone(),
+                            exit_class,
+                        },
+                    )
+                })
+                .collect(),
+        )
+    }
+}
+
+impl std::ops::Deref for SegueRoutes {
+    type Target = BTreeMap<String, SegueRoute>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl std::fmt::Debug for SegueRoute {
@@ -470,7 +516,7 @@ pub struct Status {
 pub struct KernelDialer {
     engine: Arc<dyn Dialer>,
     exits: Vec<Exit>,
-    routes: BTreeMap<String, SegueRoute>,
+    routes: SegueRoutes,
     /// Tags with the `home` role: never carry UDP.
     home: BTreeSet<String>,
     pool: Arc<Pool>,
@@ -586,7 +632,7 @@ impl KernelDialer {
     pub fn new(
         engine: Arc<dyn Dialer>,
         exits: Vec<Exit>,
-        routes: BTreeMap<String, SegueRoute>,
+        routes: SegueRoutes,
         home: BTreeSet<String>,
     ) -> Self {
         let exits_len = exits.len();
@@ -1074,18 +1120,15 @@ impl KernelDialer {
                 }
             }
         }
-        let ticket = self
-            .routes
-            .values()
-            .find(|r| !r.ticket.is_empty())
-            .map(|r| r.ticket.clone());
+        let Some(route) = self.routes.values().next() else {
+            return;
+        };
         for (i, ch) in self.channels.iter().enumerate() {
-            if !ch.sessions.lock().unwrap().is_empty() {
-                if let Some(ticket) = ticket.as_deref() {
-                    if self.ensure_channel(i, ticket, &off).is_err() {
-                        return;
-                    }
-                }
+            if ch.sessions.lock().unwrap().is_empty() {
+                continue;
+            }
+            if self.ensure_channel(i, &route.ticket, &off).is_err() {
+                return;
             }
         }
     }
@@ -1482,21 +1525,14 @@ impl KernelDialer {
     /// feeds [`ladder::Ladder::on_probe`]. The loop ends at the top rung,
     /// on disconnect, or [`ladder::PROBE_IDLE`] after the exit's last dial.
     fn prober(&self, i: usize) -> Arc<dyn Fn() + Send + Sync> {
-        let Some(route) = self.routes.values().find(|r| !r.ticket.is_empty()) else {
+        let Some(route) = self.routes.values().next() else {
             return Arc::new(|| {});
         };
-        // A background probe has no originating route. Never guess which
-        // credentials to present when routes use distinct device tickets.
-        if self.exits[i].fallbacks.is_empty()
-            || self.routes.values().any(|r| r.ticket != route.ticket)
-        {
+        if self.exits[i].fallbacks.is_empty() || route.ticket.is_empty() {
             return Arc::new(|| {});
         }
-        let hello = CtrlHello {
-            version: VERSION,
-            ticket: route.ticket.clone(),
-            held_anchors: vec![self.exits[i].node_id],
-        };
+        let ticket = route.ticket.clone();
+        let node_id = self.exits[i].node_id;
         let warm = self.warm.clone();
         let rejected = self.channels[i].rejected.clone();
         let revoke = self.revoked.clone();
@@ -1526,7 +1562,11 @@ impl KernelDialer {
             let revoke = revoke.clone();
             let rejected = rejected.clone();
             let warm = warm.clone();
-            let hello = hello.clone();
+            let hello = CtrlHello {
+                version: VERSION,
+                ticket: ticket.to_vec(),
+                held_anchors: vec![node_id],
+            };
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -1759,7 +1799,7 @@ impl KernelDialer {
             TargetAddr::Domain(d) => Target::Domain(d.clone(), port),
         };
         let params = OpenParams {
-            ticket: r.ticket.clone(),
+            ticket: r.ticket.to_vec(),
             kind: Kind::Tcp,
             target,
             exit_class: r.exit_class,

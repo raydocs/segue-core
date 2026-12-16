@@ -334,9 +334,14 @@ Threading follows the existing contract (`docs/ffi.md` §Threading):
   and of the TUN admission callback — both already documented; the kernel dialer
   holds the same protector `Arc`, so a kernel-mode handle must keep the same
   lifetime rule.
-* **Tickets**: `KernelConfig` reads tickets from `ticket_file` at parse time and
-  stores them in `SegueRoute { ticket: Vec<u8> }` with a `Debug` impl that
-  redacts them. The FFI must keep that: never put a ticket in an error string,
+* **Tickets**: `KernelConfig` reads one `ticket_file` per dialer at parse time.
+  `SegueRoutes` shares that immutable snapshot across all session routes.
+  To migrate, point both `segue.ai.ticket_file` and `segue.ov.ticket_file` at
+  `device.ticket` instead of separate files, even for identical copies. Use
+  separate dialers for separate credentials. Replace the whole dialer on
+  rotation. The relay checks the signed device identity, so revocation applies
+  to all tickets for that device, including renewals. The route's `Debug`
+  output redacts the ticket. The FFI must never put a ticket in an error string,
   never log the kernel JSON, and zeroise the buffer it copies the JSON into
   (`zeroize` is already a `segue-ffi` dependency).
 * Event queue: bounded (proposal: 64 events, newest dropped when full — the same

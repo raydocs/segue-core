@@ -425,7 +425,7 @@ mod tests {
     use crate::dial::{DialError, Dialer, Stream};
     use crate::policy::Policy;
     use crate::rules::{Action, CidrTable, RuleSet};
-    use crate::session::{Exit, SegueRoute, EXIT_AI};
+    use crate::session::{Exit, SegueRoutes, EXIT_AI};
     use async_trait::async_trait;
     use segue_routing::TargetAddr;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -480,14 +480,7 @@ mod tests {
                 egress_group: String::new(),
             })
             .collect();
-        let routes = [(
-            "ai".to_string(),
-            SegueRoute {
-                ticket: vec![1],
-                exit_class: EXIT_AI,
-            },
-        )]
-        .into();
+        let routes = SegueRoutes::new(vec![1], [("ai".into(), EXIT_AI)]);
         let dialer = Arc::new(KernelDialer::new(
             engine.clone(),
             exits,
@@ -651,7 +644,7 @@ mod tests {
                 node_id: 1,
                 egress_group: String::new(),
             }],
-            std::collections::BTreeMap::new(),
+            Default::default(),
             std::collections::BTreeSet::new(),
         ));
         let policy = PolicyStore::inline(Policy::inline(

@@ -30,7 +30,7 @@
 //! Relay, ticket and SOCKS wiring matches `roaming_e2e.rs`. An AI route also
 //! needs a home line: the relay sends a confirmed AI target there, not direct.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -44,7 +44,7 @@ use base64::Engine as _;
 use segue_bench::impair::{self, TcpLoss};
 use segue_kernel::dial::{DialError, Dialer, Stream};
 use segue_kernel::rules::{Action, RuleSet};
-use segue_kernel::session::{Exit, KernelDialer, SegueRoute};
+use segue_kernel::session::{Exit, KernelDialer, SegueRoutes};
 use segue_kernel::socks::{serve, Kernel, REP_OK};
 use segue_relay::cidr::Cidr;
 use segue_relay::config::Config;
@@ -419,14 +419,7 @@ fn session_dialer(
         segue_kernel::session::EXIT_OVERSEAS
     };
     let tag = route_tag();
-    let mut routes = BTreeMap::new();
-    routes.insert(
-        tag.into(),
-        SegueRoute {
-            ticket,
-            exit_class: class,
-        },
-    );
+    let routes = SegueRoutes::new(ticket, [(tag.into(), class)]);
     let mut home = BTreeSet::new();
     if exit_is_ai() {
         home.insert(tag.to_string());

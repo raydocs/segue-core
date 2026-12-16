@@ -45,10 +45,17 @@
 //!            "ai_route": "ai"},
 //! "exits": [{"name": "la", "carrier": "reality-la", "relay": "10.0.0.1:7443", "node_id": 1},
 //!           {"name": "ny", "carrier": "hy2-ny", "relay": "10.0.0.2:7443", "node_id": 2}],
-//! "segue": {"ai": {"ticket_file": "device.ticket", "exit_class": "ai"}},
+//! "segue": {"ai": {"ticket_file": "device.ticket", "exit_class": "ai"},
+//!           "ov": {"ticket_file": "device.ticket", "exit_class": "overseas"}},
 //! "control": {"listen": "127.0.0.1:0", "token_file": "control.json"},
 //! "tun": { "mtu": 1500, "ipv4": "172.19.0.1/30", "ipv4_peer": "172.19.0.2" }
 //! ```
+//!
+//! All `segue` routes must use the same `ticket_file` after resolving relative
+//! paths against the config directory. Replace per-route copies or aliases with
+//! one path as above, even when the contents match. Different devices require
+//! separate dialers. Rotate by atomically replacing the file and reloading the
+//! whole dialer; changing networks does not reload credentials.
 //!
 //! `tun` absent: SOCKS and DNS only. `tun` present (macOS): open a utun,
 //! install split default routes and exclude exit addresses. An empty `tun`
@@ -67,7 +74,7 @@ use serde_json::Value;
 use crate::dns::DnsSettings;
 use crate::policy::{Policy, PolicyStore, Verifier};
 use crate::rules::{Action, Cidr, CidrTable, RuleSet, RuleSpec};
-use crate::session::{Exit, SegueRoute};
+use crate::session::{Exit, SegueRoutes};
 use crate::socks::SniffSettings;
 use crate::tun_setup::TunAddress;
 use crate::udp::UdpSettings;
@@ -347,7 +354,7 @@ pub struct KernelConfig {
     /// None: UDP ASSOCIATE is refused as unsupported.
     pub udp: Option<UdpSettings>,
     /// Session-layer routes (`segue` section), by tag.
-    pub segue: BTreeMap<String, SegueRoute>,
+    pub segue: SegueRoutes,
     /// Session exits in preference order (Auto picks the first healthy).
     pub exits: Vec<Exit>,
     /// Home-role tags (outbounds and session routes): never carry UDP.
@@ -535,7 +542,8 @@ impl KernelConfig {
         if !raw.segue.is_empty() && exits.is_empty() {
             return Err("segue routes need at least one entry in exits".into());
         }
-        let mut segue = BTreeMap::new();
+        let mut classes = Vec::with_capacity(raw.segue.len());
+        let mut source = None;
         for (tag, r) in &raw.segue {
             if outbounds.contains_key(tag) {
                 return Err(format!("segue.{tag}: tag also used by an outbound"));
@@ -559,20 +567,26 @@ impl KernelConfig {
             if is_home {
                 home.insert(tag.clone());
             }
-            let path = if r.ticket_file.is_absolute() {
-                r.ticket_file.clone()
-            } else {
-                base.join(&r.ticket_file)
-            };
-            // The error never carries the ticket.
-            let ticket = std::fs::read_to_string(&path)
-                .map_err(|e| format!("segue.{tag}: ticket_file {}: {e}", path.display()))?;
+            let path = base.join(&r.ticket_file);
+            // Compare paths before opening anything. Android passes an unlinked
+            // file via /proc/self/fd; do not canonicalize or reopen it.
+            if source.as_ref().is_some_and(|first| first != &path) {
+                return Err("all segue routes must use the same ticket_file".into());
+            }
+            source.get_or_insert(path);
+            classes.push((tag.clone(), exit_class));
+        }
+        let segue = if let Some(path) = source {
+            let ticket = std::fs::read_to_string(path)
+                .map_err(|e| format!("segue: cannot read ticket_file ({})", e.kind()))?;
             let ticket = ticket.trim().as_bytes().to_vec();
             if ticket.is_empty() {
-                return Err(format!("segue.{tag}: ticket_file is empty"));
+                return Err("segue: ticket_file is empty".into());
             }
-            segue.insert(tag.clone(), SegueRoute { ticket, exit_class });
-        }
+            SegueRoutes::new(ticket, classes)
+        } else {
+            SegueRoutes::default()
+        };
         // Tags a rule may name: engine outbounds and session routes.
         let mut known = outbounds.clone();
         for tag in segue.keys() {
@@ -1071,6 +1085,27 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("t"), "dGlja2V0").unwrap();
         dir
+    }
+
+    #[test]
+    fn ticket_errors_and_debug_output_do_not_expose_paths_or_credentials() {
+        let dir = segue_dir("redaction");
+        let config = doc(
+            r#""exits":[{"name":"la","carrier":"p","relay":"127.0.0.1:7443"}],
+               "segue":{"ai":{"ticket_file":"private-name","exit_class":"ai"}},
+               "default":{"type":"direct"}"#,
+        );
+        let load = || KernelConfig::parse_in(&config, &dir);
+        let error = load().err().unwrap();
+        assert!(error.contains("cannot read ticket_file"));
+        assert!(!error.contains("private-name") && !error.contains(&*dir.to_string_lossy()));
+        let file = dir.join("private-name");
+        std::fs::write(&file, " \n").unwrap();
+        assert_eq!(load().err().unwrap(), "segue: ticket_file is empty");
+        std::fs::write(file, "fixture-only").unwrap();
+        let debug = format!("{:?}", load().unwrap().segue);
+        assert!(debug.contains("<redacted>") && !debug.contains("fixture-only"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

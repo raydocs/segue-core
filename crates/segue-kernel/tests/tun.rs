@@ -2669,7 +2669,7 @@ async fn raw_transfer(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tun_session_flow_moves_both_ways_with_the_elastic_pool_spent() {
-    use segue_kernel::session::{Exit, KernelDialer, SegueRoute};
+    use segue_kernel::session::{Exit, KernelDialer, SegueRoutes};
     use segue_session::codec::{Kind, Target};
     use segue_session::driver::{run_relay, BoxCarrier, SiteConnector};
     use segue_session::pool::{Grant, Pool, Tier};
@@ -2746,14 +2746,7 @@ async fn tun_session_flow_moves_both_ways_with_the_elastic_pool_spent() {
             node_id: 1,
             egress_group: String::new(),
         }],
-        [(
-            "p1".to_string(),
-            SegueRoute {
-                ticket: b"ticket".to_vec(),
-                exit_class: 0,
-            },
-        )]
-        .into(),
+        SegueRoutes::new(b"ticket".to_vec(), [("p1".into(), 0)]),
         Default::default(),
     )
     .with_pool(pool.clone());
@@ -2821,7 +2814,7 @@ async fn tun_session_flow_moves_both_ways_with_the_elastic_pool_spent() {
 /// must finish too, with bounded redials; the pool's peak use is recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_carriers_and_a_healthy_tun_flow_share_the_pool() {
-    use segue_kernel::session::{Exit, KernelDialer, SegueRoute};
+    use segue_kernel::session::{Exit, KernelDialer, SegueRoutes};
     use segue_session::client::{ClientSession, CloseReason, OpenParams};
     use segue_session::codec::{Kind, Target};
     use segue_session::driver::{run_client, run_relay, BoxCarrier, Connector, SiteConnector};
@@ -3001,14 +2994,7 @@ async fn slow_carriers_and_a_healthy_tun_flow_share_the_pool() {
             node_id: 1,
             egress_group: String::new(),
         }],
-        [(
-            "p1".to_string(),
-            SegueRoute {
-                ticket: b"ticket".to_vec(),
-                exit_class: 0,
-            },
-        )]
-        .into(),
+        SegueRoutes::new(b"ticket".to_vec(), [("p1".into(), 0)]),
         Default::default(),
     )
     .with_pool(pool.clone());
@@ -3138,7 +3124,7 @@ impl Dialer for LoopbackEngine {
 /// within its blocks and RSS growth bounded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tun_and_session_flows_over_a_loopback_tcp_carrier_with_pool_and_rss() {
-    use segue_kernel::session::{Exit, KernelDialer, SegueRoute};
+    use segue_kernel::session::{Exit, KernelDialer, SegueRoutes};
     use segue_session::codec::{Kind, Target};
     use segue_session::driver::{run_relay, BoxCarrier, SiteConnector};
     use segue_session::pool::Pool;
@@ -3239,14 +3225,7 @@ async fn tun_and_session_flows_over_a_loopback_tcp_carrier_with_pool_and_rss() {
                 node_id: 1,
                 egress_group: String::new(),
             }],
-            [(
-                "p1".to_string(),
-                SegueRoute {
-                    ticket: b"ticket".to_vec(),
-                    exit_class: 0,
-                },
-            )]
-            .into(),
+            SegueRoutes::new(b"ticket".to_vec(), [("p1".into(), 0)]),
             Default::default(),
         )
         .with_pool(pool.clone()),
@@ -3414,7 +3393,7 @@ async fn slow_tcp_carriers_full_pool_and_a_healthy_tun_flow_over_loopback() {
         assert!(status.success(), "isolated budget run failed: {status}");
         return;
     }
-    use segue_kernel::session::{Exit, KernelDialer, SegueRoute};
+    use segue_kernel::session::{Exit, KernelDialer, SegueRoutes};
     use segue_session::client::{ClientSession, CloseReason, OpenParams};
     use segue_session::codec::{Kind, Target};
     use segue_session::driver::{run_client, run_relay, BoxCarrier, Connector, SiteConnector};
@@ -3636,14 +3615,7 @@ async fn slow_tcp_carriers_full_pool_and_a_healthy_tun_flow_over_loopback() {
             node_id: 1,
             egress_group: String::new(),
         }],
-        [(
-            "p1".to_string(),
-            SegueRoute {
-                ticket: b"ticket".to_vec(),
-                exit_class: 0,
-            },
-        )]
-        .into(),
+        SegueRoutes::new(b"ticket".to_vec(), [("p1".into(), 0)]),
         Default::default(),
     )
     .with_pool(pool.clone());
@@ -3778,7 +3750,7 @@ async fn slow_tcp_carriers_full_pool_and_a_healthy_tun_flow_over_loopback() {
 
 #[tokio::test]
 async fn tun_sniffed_flow_piggybacks_first_data_in_open() {
-    use segue_kernel::session::{Exit, KernelDialer, SegueRoute};
+    use segue_kernel::session::{Exit, KernelDialer, SegueRoutes};
     use segue_session::codec::{Frame, FrameDecoder, Kind, Target};
     use segue_session::driver::{run_relay, BoxCarrier, SiteConnector};
     use segue_session::pool::Pool;
@@ -3930,14 +3902,7 @@ async fn tun_sniffed_flow_piggybacks_first_data_in_open() {
                 node_id: 1,
                 egress_group: String::new(),
             }],
-            [(
-                "ai".to_string(),
-                SegueRoute {
-                    ticket: b"ticket".to_vec(),
-                    exit_class: 1,
-                },
-            )]
-            .into(),
+            SegueRoutes::new(b"ticket".to_vec(), [("ai".into(), 1)]),
             Default::default(),
         )
         .with_pool(pool),
