@@ -3111,11 +3111,7 @@ async fn no_standby_dials_while_disconnected_or_revoked() {
     assert_eq!(l.d.status().revoked, Some(code::REVOKED));
 }
 
-/// Under default Stage 2 duplication, a blackholed primary carrier still
-/// delivers 1024-byte SSE tokens through the bound standby immediately (< 2 s)
-/// before the 5 s `t_live_ai` swap fires, then swaps once `5 s` elapses.
-#[tokio::test(start_paused = true)]
-async fn ai_stage2_dup_delivers_through_blackhole_immediately_then_swaps() {
+async fn promoted_ai_download() -> (Lab, crate::dial::Stream, u64) {
     let l = lab_parts(Box::new(AllowAll), Some(endless_download()));
     l.d.set_exit("la").unwrap();
     let mut s = l.d.dial(Some("ai"), &site(), 443).await.unwrap();
@@ -3145,7 +3141,12 @@ async fn ai_stage2_dup_delivers_through_blackhole_immediately_then_swaps() {
     read_pattern(&mut s, &mut at, 1024 * 1024, Duration::from_secs(8)).await;
     assert!(l.d.standby_promotions.load(Ordering::Relaxed) >= 1);
     assert!(l.d.standby_swaps.load(Ordering::Relaxed) >= 1);
+    (l, s, at)
+}
 
+#[tokio::test(start_paused = true)]
+async fn ai_stage2_dup_delivers_through_blackhole_immediately_then_swaps() {
+    let (l, mut s, mut at) = promoted_ai_download().await;
     // The control connection can fail well after the promoted carrier
     // started delivering. A real route change must still force RESUME.
     let controls = l.la_controls.load(Ordering::SeqCst);
@@ -3158,9 +3159,61 @@ async fn ai_stage2_dup_delivers_through_blackhole_immediately_then_swaps() {
     read_pattern(&mut s, &mut at, 512 << 10, Duration::from_secs(5)).await;
     assert!(l.la_controls.load(Ordering::SeqCst) > controls);
     assert_eq!(l.d.move_stats().resumes, resumes);
-    l.d.on_network_change();
-    read_pattern(&mut s, &mut at, 64 << 10, Duration::from_secs(1)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn promoted_download_recovers_when_both_paths_and_control_go_silent() {
+    let (l, mut s, mut at) = promoted_ai_download().await;
+    let resumes = l.d.move_stats().resumes;
+    l.blackhole_la(true);
+    // By the control timeout the last successful delivery is stale. No
+    // upstream write or additional STALL can rescue this download.
+    read_pattern(&mut s, &mut at, 128 << 10, Duration::from_secs(14)).await;
     assert!(l.d.move_stats().resumes > resumes);
+    assert_eq!(l.la_sites.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn network_change_wins_over_coalesced_control_loss_in_either_order() {
+    for dead_first in [true, false] {
+        let (l, mut s, mut at) = promoted_ai_download().await;
+        let resumes = l.d.move_stats().resumes;
+        let dead = || l.d.channels[0].epoch.send_modify(|_| {});
+        // No yield between notifications: the driver sees a single watch update.
+        if dead_first {
+            dead();
+            l.d.on_network_change();
+        } else {
+            l.d.on_network_change();
+            dead();
+        }
+        read_pattern(&mut s, &mut at, 64 << 10, Duration::from_secs(1)).await;
+        assert_eq!(l.d.move_stats().resumes, resumes + 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn revoked_while_promoted_download_is_silent_after_control_loss() {
+    let (l, mut s, _) = promoted_ai_download().await;
+    l.blackhole_la(false);
+    let resumes = l.d.move_stats().resumes;
+    l.d.channels[0].epoch.send_modify(|_| {});
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    l.la_ctrl
+        .send(RelayCtrl::ResetDevice {
+            device: 0,
+            close_code: code::REVOKED,
+        })
+        .await
+        .unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(1), s.read_to_end(&mut Vec::new()))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+    assert_eq!(l.d.status().revoked, Some(code::REVOKED));
+    assert_eq!(l.d.move_stats().resumes, resumes);
+    assert!(l.d.dial(Some("ai"), &site(), 443).await.is_err());
 }
 
 /// Standby dials route through `Exit::redundant_carrier` when configured and
@@ -3625,6 +3678,14 @@ async fn standby_uses_a_distinct_fallback_without_moving_the_primary() {
     engine.blocked.lock().unwrap().insert("h");
     assert!((standby.connect)().await.is_err());
     assert_eq!(d.fail_marks(0), 0);
+    assert_eq!(ladder_status(&d), (0, "reality", 0, 0));
+
+    engine.blocked.lock().unwrap().remove("r");
+    let stream = d.dial(Some("ai"), &site(), 443).await.unwrap();
+    spin_until(|| d.standby_lost.load(Ordering::Relaxed) > 0).await;
+    roundtrip(stream).await;
+    assert_eq!(d.fail_marks(0), 0);
+    assert_eq!(d.move_stats().resumes, 0);
     assert_eq!(ladder_status(&d), (0, "reality", 0, 0));
 }
 

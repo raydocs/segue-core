@@ -964,20 +964,16 @@ impl ClientSession {
         v.len() - 2
     }
 
-    /// The old path's control stream can die long after promotion. Treat
-    /// that as a late STALL only while the new path is delivering data.
-    pub(crate) fn defer_control_loss(&mut self, now: Instant) -> bool {
-        if self.params.exit_class == crate::EXIT_CLASS_AI
+    /// Control loss says nothing about outstanding downlink on a recently
+    /// delivering replacement. Only a relay STALL can establish that debt.
+    /// Leave real hints and the upload's own deadline untouched.
+    pub fn defer_control_loss(&self, now: Instant) -> bool {
+        self.params.exit_class == crate::EXIT_CLASS_AI
             && self.state == State::Active
             && self.promoted_in_gen
             && self
                 .promoted_delivery
                 .is_some_and(|at| now < at + HEALTH_REFRESH)
-        {
-            self.stall_hint = Some(StallHint::Relay);
-            return true;
-        }
-        false
     }
 
     /// Network change or a dead control stream: move to a new carrier.

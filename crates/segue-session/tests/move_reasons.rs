@@ -321,6 +321,7 @@ fn a_silent_download_spare_does_not_need_a_second_relay_hint() {
         c.on_stall(c.gen(), t0);
         c.handle_timeout(swap);
         assert_eq!(c.carrier(), Some(2));
+        assert!(!c.defer_control_loss(swap + Duration::from_millis(500)));
         if answered {
             c.on_frame(
                 2,
@@ -374,6 +375,70 @@ fn a_spare_that_delivered_before_promotion_can_go_idle() {
         c.handle_timeout(t0 + Duration::from_secs(10));
         assert_eq!(c.carrier(), Some(2));
         assert_eq!(c.move_stats().relay_stall, 1);
+    }
+}
+
+#[test]
+fn old_control_loss_does_not_end_thinking_after_promoted_delivery() {
+    let (mut c, delivered) = promoted_download();
+    assert!(c.defer_control_loss(delivered + Duration::from_millis(500)));
+    assert!(!c.defer_control_loss(delivered + Duration::from_secs(1)));
+    c.handle_timeout(delivered + Duration::from_secs(5));
+    c.handle_timeout(delivered + Duration::from_secs(30));
+    assert_eq!(c.carrier(), Some(2));
+    assert_eq!(c.move_stats().relay_stall, 1);
+}
+
+fn promoted_download() -> (ClientSession, Instant) {
+    let start = Instant::now();
+    let mut c = active(start);
+    bind_spare(&mut c, start);
+    c.on_stall(c.gen(), start);
+    c.handle_timeout(start + Duration::from_secs(5));
+    let delivered = start + Duration::from_secs(6);
+    c.on_frame(
+        2,
+        Frame::Data {
+            offset: 0,
+            data: vec![1; 32],
+            pad: 0,
+        },
+        delivered,
+    )
+    .unwrap();
+    assert_eq!(c.recv_half().recv_offset(), 32);
+    (c, delivered)
+}
+
+#[test]
+fn old_control_loss_preserves_the_first_upload_budget_and_real_stalls() {
+    for hint_ms in [None, Some(400), Some(600)] {
+        let (mut c, delivered) = promoted_download();
+        if hint_ms == Some(400) {
+            c.on_stall(c.gen(), delivered + Duration::from_millis(400));
+        }
+        assert!(c.defer_control_loss(delivered + Duration::from_millis(500)));
+        if hint_ms == Some(600) {
+            c.on_stall(c.gen(), delivered + Duration::from_millis(600));
+        }
+        let sent = delivered + Duration::from_millis(4900);
+        assert_eq!(c.write(b"a"), 1);
+        while c.poll_transmit(2, sent).is_some() {}
+        assert!(c.send_half().unacked());
+        c.handle_timeout(delivered + Duration::from_millis(4999));
+        assert_eq!(c.carrier(), Some(2));
+        c.handle_timeout(delivered + Duration::from_secs(5));
+        assert_eq!(c.carrier().is_none(), hint_ms.is_some());
+        if hint_ms.is_some() {
+            assert_eq!(c.move_stats().relay_stall, 2);
+        } else {
+            c.handle_timeout(sent + Duration::from_millis(4999));
+            assert_eq!(c.carrier(), Some(2));
+            c.handle_timeout(sent + Duration::from_secs(5));
+            assert!(c.carrier().is_none());
+            assert_eq!(c.move_stats().stall, 1);
+            assert_eq!(c.move_stats().relay_stall, 1);
+        }
     }
 }
 

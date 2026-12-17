@@ -288,9 +288,10 @@ Implemented test coverage across the workspace:
   AI standby uses the first fallback on the same exit while the primary is
   selected. A single-carrier exit or an already downgraded ladder stays on
   its current carrier. Control loss within one second of new in-order data
-  on a promoted AI carrier arms the existing stall watchdog instead of
-  forcing RESUME. A network change still forces RESUME, even if the two
-  notifications coalesce.
+  on a promoted AI carrier does not force RESUME or imply a relay STALL.
+  Real STALL hints, the unanswered takeover watchdog and the first upload's
+  full stall interval remain independent of that notification. A network
+  change still forces RESUME, even if the two notifications coalesce.
 - **Trigger.** Defaults to `RedundancyMode::Dup { delay: 30 ms }` with
   `ai_only = true` (active when an AI session has a bound standby carrier;
   opt-out via `RedundancyMode::Off`). Relay capacity and per-session
