@@ -873,7 +873,12 @@ where
             let r = if m.data.is_empty() {
                 w.shutdown().await
             } else {
-                w.write_all(&m.data).await
+                // A buffered carrier can accept the last frame while its
+                // socket is blocked. Flush before waiting for more work.
+                match w.write_all(&m.data).await {
+                    Ok(()) if rx.is_empty() => w.flush().await,
+                    result => result,
+                }
             };
             drop(m);
             writable.notify_one();

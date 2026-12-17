@@ -210,6 +210,12 @@ struct RedundantCarrier {
     dup: DupQueue,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StallHint {
+    Relay,
+    AwaitSpare,
+}
+
 /// Optional per-session unreliable UDP datagram accelerator (`S1–S4`).
 struct ClientDgram {
     accel: DgramAccel,
@@ -327,7 +333,7 @@ pub struct ClientSession {
     /// carrier. Set for an AI session that has not been quiet that long,
     /// and after a promotion while the new carrier is still receiving.
     /// Cleared by any byte received on the current carrier.
-    stall_hint: bool,
+    stall_hint: Option<StallHint>,
     /// The spare was dropped because the session moved (RESUME), not because
     /// the spare failed. The driver redials it with no backoff.
     spare_dropped_for_move: bool,
@@ -420,7 +426,7 @@ impl ClientSession {
             park: ParkTracker::default(),
             moves: None,
             loss_at: None,
-            stall_hint: false,
+            stall_hint: None,
             spare_dropped_for_move: false,
         })
     }
@@ -620,7 +626,7 @@ impl ClientSession {
         self.detached_since = None;
         self.rx_partial = false;
         self.ka_due = false;
-        self.stall_hint = false;
+        self.stall_hint = None;
         self.last_rx = now;
         self.promoted_in_gen = true;
         // This carrier has not moved data yet. The one that died is not
@@ -839,7 +845,7 @@ impl ClientSession {
         // the old generation; keeping it would make that generation
         // ambiguous, so it is dropped (rule 6).
         self.promoted_in_gen = false;
-        self.stall_hint = false;
+        self.stall_hint = None;
         if self.carrier != Some(cid) {
             self.drop_spare_for_move();
         }
@@ -980,7 +986,7 @@ impl ClientSession {
         }
         // Same as [`attach`](Self::attach): a move drops the spare.
         self.promoted_in_gen = false;
-        self.stall_hint = false;
+        self.stall_hint = None;
         self.drop_spare_for_move();
         if let Some(old) = self.carrier.take() {
             self.abandoned.push(old);
@@ -1012,7 +1018,7 @@ impl ClientSession {
         // demoted spare never moved, so it would not promote) sent no more
         // downlink.
         if self.promoted_in_gen && now < self.last_rx + self.stall_limit() {
-            self.stall_hint = true;
+            self.stall_hint = Some(StallHint::Relay);
             return;
         }
         self.promoted_in_gen = false;
@@ -1022,7 +1028,7 @@ impl ClientSession {
         // here.
         if self.params.exit_class == crate::EXIT_CLASS_AI && now < self.last_rx + self.stall_limit()
         {
-            self.stall_hint = true;
+            self.stall_hint = Some(StallHint::Relay);
             return;
         }
         self.act_on_stall(now);
@@ -1031,16 +1037,28 @@ impl ClientSession {
     /// When a remembered `STALL` is acted on: one stall limit after the
     /// last byte on this carrier.
     fn stall_hint_at(&self) -> Option<Instant> {
-        if !self.stall_hint {
-            return None;
-        }
+        self.stall_hint?;
         Some(self.last_rx + self.stall_limit())
     }
 
     fn act_on_stall(&mut self, now: Instant) {
-        self.stall_hint = false;
+        self.stall_hint = None;
         self.note_move(MoveReason::RelayStall, now);
+        let spare_answered = self
+            .redundant
+            .as_ref()
+            .and_then(|r| r.progressed_at)
+            .is_some_and(|at| at >= self.last_rx);
         if self.promote_redundant(now, true) {
+            // The relay still owes us data. A download has no uplink timer,
+            // and the same outage can block both the spare and the next
+            // control hint. Give the spare one stall interval to answer.
+            if self.params.exit_class == crate::EXIT_CLASS_AI
+                && !self.send.unacked()
+                && !spare_answered
+            {
+                self.stall_hint = Some(StallHint::AwaitSpare);
+            }
             return;
         }
         // The relay holds unacknowledged data for us: something was
@@ -1059,7 +1077,7 @@ impl ClientSession {
             return;
         }
         self.last_rx = self.last_rx.max(now);
-        self.stall_hint = false;
+        self.stall_hint = None;
         self.rx_partial = true;
         if self.confirmed && now >= self.last_sent + self.keepalive() {
             self.ka_due = true;
@@ -1361,7 +1379,7 @@ impl ClientSession {
             return Ok(());
         }
         self.last_rx = now;
-        self.stall_hint = false;
+        self.stall_hint = None;
         self.rx_partial = false;
         let r = self.on_current(frame, now);
         if let Err(e) = r {
@@ -1880,6 +1898,11 @@ impl ClientSession {
         // Further writes cannot buy more time on a silent carrier.
         if !self.send.unacked() && self.send.has_sendable() {
             self.unacked_since = now;
+            // The upload now has its own full stall interval. A fresh
+            // relay hint, unlike the inherited wait, still takes priority.
+            if self.stall_hint == Some(StallHint::AwaitSpare) {
+                self.stall_hint = None;
+            }
         }
         Some(TxNext::Send)
     }
