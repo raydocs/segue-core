@@ -214,6 +214,8 @@ struct RedundantCarrier {
 enum StallHint {
     Relay,
     AwaitSpare,
+    ControlLost,
+    Probing,
 }
 
 /// Optional per-session unreliable UDP datagram accelerator (`S1–S4`).
@@ -332,9 +334,7 @@ pub struct ClientSession {
     /// When the current loss started, until the next byte of progress.
     /// The first loss wins if another happens before progress.
     loss_at: Option<Instant>,
-    /// A relay `STALL` is waiting out [`Self::stall_limit`] on the current
-    /// carrier. Set for an AI session that has not been quiet that long,
-    /// and after a promotion while the new carrier is still receiving.
+    /// A pending relay stall, takeover check or control-loss probe.
     /// Cleared by any byte received on the current carrier.
     stall_hint: Option<StallHint>,
     /// The spare was dropped because the session moved (RESUME), not because
@@ -967,13 +967,17 @@ impl ClientSession {
     /// Control loss says nothing about outstanding downlink on a recently
     /// delivering replacement. Only a relay STALL can establish that debt.
     /// Leave real hints and the upload's own deadline untouched.
-    pub fn defer_control_loss(&self, now: Instant) -> bool {
-        self.params.exit_class == crate::EXIT_CLASS_AI
+    pub fn defer_control_loss(&mut self, now: Instant) -> bool {
+        let recent = self.params.exit_class == crate::EXIT_CLASS_AI
             && self.state == State::Active
             && self.promoted_in_gen
             && self
                 .promoted_delivery
-                .is_some_and(|at| now < at + HEALTH_REFRESH)
+                .is_some_and(|at| now < at + HEALTH_REFRESH);
+        if recent && !self.send.unacked() {
+            self.stall_hint.get_or_insert(StallHint::ControlLost);
+        }
+        recent
     }
 
     /// Network change or a dead control stream: move to a new carrier.
@@ -1051,11 +1055,15 @@ impl ClientSession {
         self.act_on_stall(now);
     }
 
-    /// When a remembered `STALL` is acted on: one stall limit after the
-    /// last byte on this carrier.
+    /// Fit the independent handshake inside the existing stall interval.
     fn stall_hint_at(&self) -> Option<Instant> {
-        self.stall_hint?;
-        Some(self.last_rx + self.stall_limit())
+        let hint = self.stall_hint?;
+        let wait = if hint == StallHint::ControlLost {
+            self.stall_limit().saturating_sub(self.cfg.timing.t_attach)
+        } else {
+            self.stall_limit()
+        };
+        Some(self.last_rx + wait)
     }
 
     fn act_on_stall(&mut self, now: Instant) {
@@ -1429,6 +1437,9 @@ impl ClientSession {
         if let Frame::RedundantOk(ok) = frame {
             let bound = self.redundant_bound();
             if gen == Some(ok.attach_gen) && !bound {
+                if self.stall_hint == Some(StallHint::Probing) {
+                    self.stall_hint = None;
+                }
                 if let Some(r) = self.redundant.as_mut() {
                     r.bound = true;
                     r.hello = false;
@@ -1920,7 +1931,7 @@ impl ClientSession {
             self.unacked_since = now;
             // The upload now has its own full stall interval. A fresh
             // relay hint, unlike the inherited wait, still takes priority.
-            if self.stall_hint == Some(StallHint::AwaitSpare) {
+            if self.stall_hint != Some(StallHint::Relay) {
                 self.stall_hint = None;
             }
         }
@@ -2291,10 +2302,21 @@ impl ClientSession {
             self.drop_redundant();
         }
         if self.stall_hint_at().is_some_and(|due| now >= due) {
-            // The remembered hint is about this carrier now, not the one
-            // the promotion already left.
-            self.promoted_in_gen = false;
-            self.act_on_stall(now);
+            match self.stall_hint {
+                Some(StallHint::ControlLost) => {
+                    // A missed STALL and a thinking site look identical. A fresh
+                    // REDUNDANT_ATTACH confirms the relay still holds an active
+                    // session without moving it or opening another site socket.
+                    self.drop_spare_for_move();
+                    self.request_redundant();
+                    self.stall_hint = Some(StallHint::Probing);
+                }
+                Some(StallHint::Probing) => self.reattach(now),
+                _ => {
+                    self.promoted_in_gen = false;
+                    self.act_on_stall(now);
+                }
+            }
         }
         let stall_limit = self.stall_limit();
         let spare_ahead = self.confirmed

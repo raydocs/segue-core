@@ -288,7 +288,11 @@ Implemented test coverage across the workspace:
   AI standby uses the first fallback on the same exit while the primary is
   selected. A single-carrier exit or an already downgraded ladder stays on
   its current carrier. Control loss within one second of new in-order data
-  on a promoted AI carrier does not force RESUME or imply a relay STALL.
+  on a promoted AI carrier does not imply a relay STALL. If the carrier
+  goes quiet without outstanding uplink, use the last `t_attach` of its
+  stall interval to bind a fresh spare. A matching `REDUNDANT_OK` proves
+  the relay still has the active session. Without a reply on either path,
+  resume at the original deadline (by default, probe at 3 s, resume at 5 s).
   Real STALL hints, the unanswered takeover watchdog and the first upload's
   full stall interval remain independent of that notification. A network
   change still forces RESUME, even if the two notifications coalesce.

@@ -382,10 +382,65 @@ fn a_spare_that_delivered_before_promotion_can_go_idle() {
 fn old_control_loss_does_not_end_thinking_after_promoted_delivery() {
     let (mut c, delivered) = promoted_download();
     assert!(c.defer_control_loss(delivered + Duration::from_millis(500)));
-    assert!(!c.defer_control_loss(delivered + Duration::from_secs(1)));
-    c.handle_timeout(delivered + Duration::from_secs(5));
+    c.handle_timeout(delivered + Duration::from_millis(2999));
+    assert!(!c.wants_redundant());
+    c.handle_timeout(delivered + Duration::from_secs(3));
+    assert!(c.wants_redundant());
+    assert_eq!(c.carrier(), Some(2));
+    let probe = delivered + Duration::from_millis(3100);
+    c.attach_redundant(3, probe);
+    assert!(matches!(
+        c.poll_transmit(3, probe),
+        Some(Frame::RedundantAttach(_))
+    ));
+    c.on_frame(
+        3,
+        Frame::RedundantOk(RedundantOk {
+            attach_gen: c.gen(),
+            recv_offset: 0,
+            max_offset: 1 << 20,
+        }),
+        probe + Duration::from_millis(200),
+    )
+    .unwrap();
     c.handle_timeout(delivered + Duration::from_secs(30));
     assert_eq!(c.carrier(), Some(2));
+    assert_eq!(c.move_stats().relay_stall, 1);
+}
+
+#[test]
+fn a_stale_probe_reply_cannot_vouch_for_the_promoted_session() {
+    let (mut c, delivered) = promoted_download();
+    assert!(c.defer_control_loss(delivered + Duration::from_millis(500)));
+    let probe = delivered + Duration::from_secs(3);
+    c.handle_timeout(probe);
+    c.attach_redundant(3, probe);
+    c.on_frame(
+        3,
+        Frame::RedundantOk(RedundantOk {
+            attach_gen: c.gen() + 1,
+            recv_offset: 0,
+            max_offset: 1 << 20,
+        }),
+        probe + Duration::from_millis(200),
+    )
+    .unwrap();
+    assert!(!c.redundant_bound());
+    c.handle_timeout(delivered + Duration::from_secs(5));
+    assert!(c.wants_attach(delivered + Duration::from_secs(5)));
+}
+
+#[test]
+fn unanswered_control_probe_is_bounded_by_the_original_stall_interval() {
+    let (mut c, delivered) = promoted_download();
+    assert!(c.defer_control_loss(delivered + Duration::from_millis(500)));
+    c.handle_timeout(delivered + Duration::from_secs(3));
+    assert!(c.wants_redundant());
+    c.redundant_dial_failed();
+    c.handle_timeout(delivered + Duration::from_millis(4999));
+    assert_eq!(c.carrier(), Some(2));
+    c.handle_timeout(delivered + Duration::from_secs(5));
+    assert!(c.wants_attach(delivered + Duration::from_secs(5)));
     assert_eq!(c.move_stats().relay_stall, 1);
 }
 
@@ -421,6 +476,8 @@ fn old_control_loss_preserves_the_first_upload_budget_and_real_stalls() {
         if hint_ms == Some(600) {
             c.on_stall(c.gen(), delivered + Duration::from_millis(600));
         }
+        c.handle_timeout(delivered + Duration::from_secs(3));
+        assert_eq!(c.wants_redundant(), hint_ms.is_none());
         let sent = delivered + Duration::from_millis(4900);
         assert_eq!(c.write(b"a"), 1);
         while c.poll_transmit(2, sent).is_some() {}
