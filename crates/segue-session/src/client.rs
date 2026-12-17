@@ -214,8 +214,8 @@ struct RedundantCarrier {
 enum StallHint {
     Relay,
     AwaitSpare,
-    ControlLost,
-    Probing,
+    ControlLost(Instant),
+    Probing(Instant),
 }
 
 /// Optional per-session unreliable UDP datagram accelerator (`S1–S4`).
@@ -975,7 +975,7 @@ impl ClientSession {
                 .promoted_delivery
                 .is_some_and(|at| now < at + HEALTH_REFRESH);
         if recent && !self.send.unacked() {
-            self.stall_hint.get_or_insert(StallHint::ControlLost);
+            self.stall_hint.get_or_insert(StallHint::ControlLost(now));
         }
         recent
     }
@@ -1058,7 +1058,7 @@ impl ClientSession {
     /// Fit the independent handshake inside the existing stall interval.
     fn stall_hint_at(&self) -> Option<Instant> {
         let hint = self.stall_hint?;
-        let wait = if hint == StallHint::ControlLost {
+        let wait = if matches!(hint, StallHint::ControlLost(_)) {
             self.stall_limit().saturating_sub(self.cfg.timing.t_attach)
         } else {
             self.stall_limit()
@@ -1092,6 +1092,17 @@ impl ClientSession {
         self.move_carrier(now);
     }
 
+    fn note_current_rx(&mut self, rx_at: Instant, now: Instant) {
+        // A queued read from before control loss cannot answer the probe
+        // or move its deadline, even if the driver processes it much later.
+        if matches!(self.stall_hint, Some(StallHint::ControlLost(dead) | StallHint::Probing(dead)) if rx_at <= dead)
+        {
+            return;
+        }
+        self.last_rx = self.last_rx.max(now);
+        self.stall_hint = None;
+    }
+
     /// Bytes of a frame not yet complete arrived on carrier `cid` (the
     /// driver's reader reports it, rate-limited), the last of them read at
     /// `rx_at`; or such a frame is here and waits for local memory: the
@@ -1101,8 +1112,7 @@ impl ClientSession {
         if self.carrier != Some(cid) || self.is_closed() {
             return;
         }
-        self.last_rx = self.last_rx.max(now);
-        self.stall_hint = None;
+        self.note_current_rx(rx_at, now);
         self.rx_partial = true;
         if self.confirmed && now >= self.last_sent + self.keepalive() {
             self.ka_due = true;
@@ -1403,10 +1413,9 @@ impl ClientSession {
         if self.is_closed() {
             return Ok(());
         }
-        self.last_rx = now;
-        self.stall_hint = None;
+        self.note_current_rx(rx_at, now);
         self.rx_partial = false;
-        let r = self.on_current(frame, now);
+        let r = self.on_current(frame, rx_at.min(now), now);
         if let Err(e) = r {
             return self.fatal(e);
         }
@@ -1437,7 +1446,7 @@ impl ClientSession {
         if let Frame::RedundantOk(ok) = frame {
             let bound = self.redundant_bound();
             if gen == Some(ok.attach_gen) && !bound {
-                if self.stall_hint == Some(StallHint::Probing) {
+                if matches!(self.stall_hint, Some(StallHint::Probing(_))) {
                     self.stall_hint = None;
                 }
                 if let Some(r) = self.redundant.as_mut() {
@@ -1544,7 +1553,7 @@ impl ClientSession {
         Ok(())
     }
 
-    fn on_current(&mut self, frame: Frame, now: Instant) -> Result<(), ProtoError> {
+    fn on_current(&mut self, frame: Frame, rx_at: Instant, now: Instant) -> Result<(), ProtoError> {
         match frame {
             Frame::Opened(o) => {
                 if o.attach_gen != self.gen {
@@ -1651,7 +1660,7 @@ impl ClientSession {
                     self.recv.on_data(offset, &data, now)?
                 };
                 if self.promoted_in_gen && n > 0 {
-                    self.promoted_delivery = Some(now);
+                    self.promoted_delivery = Some(rx_at);
                 }
                 let mut reliable_new = n > 0;
                 if let Some(d) = self.dgram.as_mut() {
@@ -2303,15 +2312,16 @@ impl ClientSession {
         }
         if self.stall_hint_at().is_some_and(|due| now >= due) {
             match self.stall_hint {
-                Some(StallHint::ControlLost) => {
+                Some(StallHint::ControlLost(dead)) => {
                     // A missed STALL and a thinking site look identical. A fresh
                     // REDUNDANT_ATTACH confirms the relay still holds an active
                     // session without moving it or opening another site socket.
+                    // StandbyKeep rearms on the drop and checks admission and
+                    // pool pressure before requesting the replacement.
                     self.drop_spare_for_move();
-                    self.request_redundant();
-                    self.stall_hint = Some(StallHint::Probing);
+                    self.stall_hint = Some(StallHint::Probing(dead));
                 }
-                Some(StallHint::Probing) => self.reattach(now),
+                Some(StallHint::Probing(_)) => self.reattach(now),
                 _ => {
                     self.promoted_in_gen = false;
                     self.act_on_stall(now);

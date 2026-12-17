@@ -385,7 +385,8 @@ fn old_control_loss_does_not_end_thinking_after_promoted_delivery() {
     c.handle_timeout(delivered + Duration::from_millis(2999));
     assert!(!c.wants_redundant());
     c.handle_timeout(delivered + Duration::from_secs(3));
-    assert!(c.wants_redundant());
+    assert!(c.take_spare_dropped_for_move());
+    c.request_redundant();
     assert_eq!(c.carrier(), Some(2));
     let probe = delivered + Duration::from_millis(3100);
     c.attach_redundant(3, probe);
@@ -409,11 +410,57 @@ fn old_control_loss_does_not_end_thinking_after_promoted_delivery() {
 }
 
 #[test]
+fn only_fresh_carrier_evidence_cancels_the_control_probe() {
+    for partial in [false, true] {
+        for probing in [false, true] {
+            for fresh in [false, true] {
+                let (mut c, delivered) = promoted_download();
+                let dead = delivered + Duration::from_millis(500);
+                assert!(c.defer_control_loss(dead));
+                let probe = delivered + Duration::from_secs(3);
+                if probing {
+                    c.handle_timeout(probe);
+                }
+                let now = if probing { probe } else { dead } + Duration::from_millis(100);
+                let at = if fresh {
+                    now
+                } else {
+                    dead - Duration::from_millis(100)
+                };
+                if partial {
+                    c.on_carrier_progress(2, at, now);
+                } else {
+                    c.on_frame_at(
+                        2,
+                        Frame::Ack {
+                            recv_offset: 0,
+                            max_offset: 1 << 20,
+                        },
+                        at,
+                        now,
+                    )
+                    .unwrap();
+                }
+                if !probing {
+                    c.handle_timeout(probe);
+                }
+                assert_eq!(c.redundant_carrier().is_none(), probing || !fresh);
+                c.handle_timeout(delivered + Duration::from_millis(4999));
+                assert_eq!(c.carrier(), Some(2));
+                c.handle_timeout(delivered + Duration::from_secs(5));
+                assert_eq!(c.carrier().is_some(), fresh);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_stale_probe_reply_cannot_vouch_for_the_promoted_session() {
     let (mut c, delivered) = promoted_download();
     assert!(c.defer_control_loss(delivered + Duration::from_millis(500)));
     let probe = delivered + Duration::from_secs(3);
     c.handle_timeout(probe);
+    c.request_redundant();
     c.attach_redundant(3, probe);
     c.on_frame(
         3,
@@ -435,8 +482,8 @@ fn unanswered_control_probe_is_bounded_by_the_original_stall_interval() {
     let (mut c, delivered) = promoted_download();
     assert!(c.defer_control_loss(delivered + Duration::from_millis(500)));
     c.handle_timeout(delivered + Duration::from_secs(3));
-    assert!(c.wants_redundant());
-    c.redundant_dial_failed();
+    assert!(c.take_spare_dropped_for_move());
+    assert!(!c.wants_redundant(), "only the driver can admit a probe");
     c.handle_timeout(delivered + Duration::from_millis(4999));
     assert_eq!(c.carrier(), Some(2));
     c.handle_timeout(delivered + Duration::from_secs(5));
@@ -477,7 +524,7 @@ fn old_control_loss_preserves_the_first_upload_budget_and_real_stalls() {
             c.on_stall(c.gen(), delivered + Duration::from_millis(600));
         }
         c.handle_timeout(delivered + Duration::from_secs(3));
-        assert_eq!(c.wants_redundant(), hint_ms.is_none());
+        assert_eq!(c.take_spare_dropped_for_move(), hint_ms.is_none());
         let sent = delivered + Duration::from_millis(4900);
         assert_eq!(c.write(b"a"), 1);
         while c.poll_transmit(2, sent).is_some() {}

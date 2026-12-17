@@ -3175,11 +3175,24 @@ async fn promoted_download_recovers_when_both_paths_and_control_go_silent() {
 
 #[tokio::test(start_paused = true)]
 async fn immediate_control_eof_and_lost_stall_recover_a_promoted_download() {
+    for pressure in [false, true] {
+        lost_stall_recovery(pressure).await;
+    }
+}
+
+async fn lost_stall_recovery(pressure: bool) {
+    use segue_session::pool::{Grant, Tier, BLOCK};
     let (l, mut s, mut at) = promoted_ai_download().await;
     let resumes = l.d.move_stats().resumes;
+    let dials = l.d.standby_dials.load(Ordering::Relaxed);
     l.blackhole_la(false);
     l.la_up.store(false, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(500)).await;
+    let held = pressure.then(|| {
+        let pool = &l.d.pool;
+        let free = pool.limit(Tier::Elastic) - pool.used_blocks();
+        Grant::fixed_in(pool, free * BLOCK, Tier::Elastic).unwrap()
+    });
     for (_, control, close) in l.la_holes.lock().unwrap().iter() {
         if control.load(Ordering::SeqCst) {
             close.send_replace(true);
@@ -3187,8 +3200,15 @@ async fn immediate_control_eof_and_lost_stall_recover_a_promoted_download() {
     }
     // The relay runs out of live carriers before control can reconnect.
     // Only new dials recover; the old sockets keep swallowing bytes.
-    tokio::time::sleep(Duration::from_millis(5100)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(l.d.pool.under_pressure(), pressure);
+    assert_eq!(
+        l.d.standby_dials.load(Ordering::Relaxed) - dials,
+        u64::from(!pressure)
+    );
+    tokio::time::sleep(Duration::from_millis(2100)).await;
     assert_eq!(l.d.move_stats().resumes, resumes);
+    drop(held);
     l.la_up.store(true, Ordering::SeqCst);
     read_pattern(&mut s, &mut at, 128 << 10, Duration::from_secs(5)).await;
     assert!(l.d.move_stats().resumes > resumes);
