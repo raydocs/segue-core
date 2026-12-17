@@ -272,6 +272,9 @@ pub struct ClientSession {
     /// generation did not change. A `STALL` hint that arrives while this
     /// carrier is still receiving is about the carrier already left.
     promoted_in_gen: bool,
+    /// Contiguous downlink progress on the promoted carrier, not duplicates
+    /// or keepalives from either path.
+    promoted_delivery: Option<Instant>,
     /// The current carrier's OPEN/RESUME has been answered.
     confirmed: bool,
     hello: Option<Box<Frame>>,
@@ -396,6 +399,7 @@ impl ClientSession {
             dgram_flows: 0,
             want_redundant: false,
             promoted_in_gen: false,
+            promoted_delivery: None,
             confirmed: false,
             hello: None,
             rst: None,
@@ -629,6 +633,7 @@ impl ClientSession {
         self.stall_hint = None;
         self.last_rx = now;
         self.promoted_in_gen = true;
+        self.promoted_delivery = None;
         // This carrier has not moved data yet. The one that died is not
         // charged: a live spare means the path did not fail.
         self.progressed = false;
@@ -957,6 +962,22 @@ impl ClientSession {
         let mut v = Vec::new();
         Frame::Open(f).encode(&mut v);
         v.len() - 2
+    }
+
+    /// The old path's control stream can die long after promotion. Treat
+    /// that as a late STALL only while the new path is delivering data.
+    pub(crate) fn defer_control_loss(&mut self, now: Instant) -> bool {
+        if self.params.exit_class == crate::EXIT_CLASS_AI
+            && self.state == State::Active
+            && self.promoted_in_gen
+            && self
+                .promoted_delivery
+                .is_some_and(|at| now < at + HEALTH_REFRESH)
+        {
+            self.stall_hint = Some(StallHint::Relay);
+            return true;
+        }
+        false
     }
 
     /// Network change or a dead control stream: move to a new carrier.
@@ -1622,6 +1643,9 @@ impl ClientSession {
                 } else {
                     self.recv.on_data(offset, &data, now)?
                 };
+                if self.promoted_in_gen && n > 0 {
+                    self.promoted_delivery = Some(now);
+                }
                 let mut reliable_new = n > 0;
                 if let Some(d) = self.dgram.as_mut() {
                     if end > d.accel.reliable_rx_hw {

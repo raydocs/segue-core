@@ -460,7 +460,7 @@ impl State {
 /// One exit's control stream and the sessions it can hint.
 #[derive(Default)]
 struct Channel {
-    /// Bumped when the channel is judged dead: every session reattaches.
+    /// Network generation. Control loss notifies without changing it.
     epoch: Arc<watch::Sender<u64>>,
     /// Live sessions on this exit, for `STALL` hints.
     sessions: Arc<Mutex<HashMap<SessionId, mpsc::UnboundedSender<u32>>>>,
@@ -897,8 +897,8 @@ impl KernelDialer {
                             }
                         }
                         ControlHint::Dead => {
-                            eprintln!("segue-kernel: exit {name}: channel dead, resuming sessions");
-                            epoch.send_modify(|e| *e += 1);
+                            eprintln!("segue-kernel: exit {name}: channel dead");
+                            epoch.send_modify(|_| {});
                         }
                         // A control PING/PONG round trip: the exit's RTT
                         // sample for the quality-based exit choice.
@@ -1337,8 +1337,8 @@ impl KernelDialer {
             let standby_fail = Arc::clone(&standby_fail);
             Box::pin(async move {
                 // Background standby dials never run parallel carrier racing or
-                // record exit health failures: one dial against `redundant_carrier`
-                // (or the ladder's current carrier) keeps connections <= 2 per AI flow.
+                // record exit health failures. Prefer a distinct path, but don't
+                // go back up a ladder that already fell back from its primary.
                 if !report {
                     if standby_fail.load(std::sync::atomic::Ordering::Relaxed) {
                         return Err(std::io::Error::other("standby dial failed"));
@@ -1347,10 +1347,14 @@ impl KernelDialer {
                         let st = state.lock().unwrap();
                         st.check_connection(&off)?;
                         let h = &st.health[i];
-                        (
-                            redundant.unwrap_or_else(|| rungs[h.ladder.current()].clone()),
-                            h.network,
-                        )
+                        let current = h.ladder.current();
+                        let standby = if current == 0 && rungs.len() > 1 {
+                            1
+                        } else {
+                            current
+                        };
+                        let carrier = redundant.unwrap_or_else(|| rungs[standby].clone());
+                        (carrier, h.network)
                     };
                     let timed = tokio::time::timeout(
                         CARRIER_TIMEOUT,

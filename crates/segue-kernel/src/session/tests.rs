@@ -3145,6 +3145,22 @@ async fn ai_stage2_dup_delivers_through_blackhole_immediately_then_swaps() {
     read_pattern(&mut s, &mut at, 1024 * 1024, Duration::from_secs(8)).await;
     assert!(l.d.standby_promotions.load(Ordering::Relaxed) >= 1);
     assert!(l.d.standby_swaps.load(Ordering::Relaxed) >= 1);
+
+    // The control connection can fail well after the promoted carrier
+    // started delivering. A real route change must still force RESUME.
+    let controls = l.la_controls.load(Ordering::SeqCst);
+    let resumes = l.d.move_stats().resumes;
+    for (_, control, close) in l.la_holes.lock().unwrap().iter() {
+        if control.load(Ordering::SeqCst) {
+            close.send_replace(true);
+        }
+    }
+    read_pattern(&mut s, &mut at, 512 << 10, Duration::from_secs(5)).await;
+    assert!(l.la_controls.load(Ordering::SeqCst) > controls);
+    assert_eq!(l.d.move_stats().resumes, resumes);
+    l.d.on_network_change();
+    read_pattern(&mut s, &mut at, 64 << 10, Duration::from_secs(1)).await;
+    assert!(l.d.move_stats().resumes > resumes);
 }
 
 /// Standby dials route through `Exit::redundant_carrier` when configured and
@@ -3597,6 +3613,19 @@ fn ladder_status(d: &KernelDialer) -> (usize, &'static str, u64, u64) {
 /// One exit `la` with carriers r, h, x to la's relay.
 fn ladder_lab() -> (Lab, Arc<LadderEngine>, KernelDialer) {
     ladder_with(lab())
+}
+
+#[tokio::test(start_paused = true)]
+async fn standby_uses_a_distinct_fallback_without_moving_the_primary() {
+    let (_l, engine, d) = ladder_lab();
+    engine.blocked.lock().unwrap().insert("r");
+    let standby = d.standby_ctl(0, EXIT_AI).unwrap();
+    let _stream = (standby.connect)().await.unwrap();
+    assert_eq!(ladder_status(&d), (0, "reality", 0, 0));
+    engine.blocked.lock().unwrap().insert("h");
+    assert!((standby.connect)().await.is_err());
+    assert_eq!(d.fail_marks(0), 0);
+    assert_eq!(ladder_status(&d), (0, "reality", 0, 0));
 }
 
 fn ladder_with(l: Lab) -> (Lab, Arc<LadderEngine>, KernelDialer) {

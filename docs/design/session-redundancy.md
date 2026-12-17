@@ -284,7 +284,13 @@ Implemented test coverage across the workspace:
   follow-up.
 - **Second protocol / carrier.** `segue-kernel` now supports
   `Exit.redundant_carrier` so standby/redundant traffic can use a separate
-  outbound in the same egress group without dial racing.
+  outbound in the same egress group without dial racing. Without an override,
+  AI standby uses the first fallback on the same exit while the primary is
+  selected. A single-carrier exit or an already downgraded ladder stays on
+  its current carrier. Control loss within one second of new in-order data
+  on a promoted AI carrier arms the existing stall watchdog instead of
+  forcing RESUME. A network change still forces RESUME, even if the two
+  notifications coalesce.
 - **Trigger.** Defaults to `RedundancyMode::Dup { delay: 30 ms }` with
   `ai_only = true` (active when an AI session has a bound standby carrier;
   opt-out via `RedundancyMode::Off`). Relay capacity and per-session
