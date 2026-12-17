@@ -225,6 +225,49 @@ fn a_stall_with_a_spare_swaps_and_does_not_resume() {
 }
 
 #[test]
+fn promoted_upload_survives_old_control_loss_only_with_recent_ack_progress() {
+    let start = Instant::now();
+    let swap = start + Duration::from_secs(5);
+    let dead = swap + Duration::from_secs(2);
+    for (cid, offset, age_ms, defer) in [
+        (2, 18, 375, true),
+        (2, 0, 375, false),   // Credit alone does not confirm delivery.
+        (1, 18, 375, false),  // The demoted carrier cannot vouch for this one.
+        (2, 18, 1000, false), // Buffered before the freshness window.
+    ] {
+        let mut c = with_unacked(start);
+        bind_spare(&mut c, start);
+        c.handle_timeout(swap);
+        assert_eq!(c.carrier(), Some(2));
+        while c.poll_transmit(2, swap).is_some() {}
+        let received = dead - Duration::from_millis(age_ms);
+        c.on_frame_at(
+            cid,
+            Frame::Ack {
+                recv_offset: offset,
+                max_offset: 2 << 20,
+            },
+            received,
+            dead - Duration::from_millis(350),
+        )
+        .unwrap();
+        assert!(c.send_half().unacked());
+        assert_eq!(c.defer_control_loss(dead), defer);
+        if !defer {
+            continue;
+        }
+        // A second outage still expires at the original upload deadline.
+        let due = dead - Duration::from_millis(350) + Duration::from_secs(5);
+        c.handle_timeout(due - Duration::from_millis(1));
+        assert_eq!(c.carrier(), Some(2));
+        assert_eq!(c.move_stats().resumes, 0);
+        c.handle_timeout(due);
+        assert!(c.carrier().is_none());
+        assert_eq!(c.move_stats().stall, 2);
+    }
+}
+
+#[test]
 fn a_hold_swaps_and_a_close_promotes_without_a_swap() {
     let t0 = Instant::now();
     let mut held = with_unacked(t0);

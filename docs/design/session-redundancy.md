@@ -288,7 +288,8 @@ Implemented test coverage across the workspace:
   AI standby uses the first fallback on the same exit while the primary is
   selected. A single-carrier exit or an already downgraded ladder stays on
   its current carrier. Control loss within one second of new in-order data
-  on a promoted AI carrier does not imply a relay STALL. If the carrier
+  or an advancing upload ACK on a promoted AI carrier does not imply a relay
+  STALL. Duplicate ACKs and credit-only updates do not count. If the carrier
   goes quiet without outstanding uplink, use the last `t_attach` of its
   stall interval to bind a fresh spare. A matching `REDUNDANT_OK` proves
   the relay still has the active session. Without a reply on either path,

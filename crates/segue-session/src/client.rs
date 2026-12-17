@@ -274,8 +274,8 @@ pub struct ClientSession {
     /// generation did not change. A `STALL` hint that arrives while this
     /// carrier is still receiving is about the carrier already left.
     promoted_in_gen: bool,
-    /// Contiguous downlink progress on the promoted carrier, not duplicates
-    /// or keepalives from either path.
+    /// New in-order downlink bytes or advancing uplink ACKs on the promoted
+    /// carrier. Credit updates and duplicates are not delivery evidence.
     promoted_delivery: Option<Instant>,
     /// The current carrier's OPEN/RESUME has been answered.
     confirmed: bool,
@@ -1681,6 +1681,9 @@ impl ClientSession {
             } if self.confirmed => {
                 let ack_moved = self.send.on_ack(recv_offset, max_offset)?;
                 let acked = self.send.acked();
+                if self.promoted_in_gen && ack_moved {
+                    self.promoted_delivery = Some(rx_at);
+                }
                 if let Some(r) = self.redundant.as_mut() {
                     r.dup.prune_acked(acked);
                 }
