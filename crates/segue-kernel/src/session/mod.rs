@@ -1320,9 +1320,8 @@ impl KernelDialer {
         self.connector_for(i, true)
     }
 
-    /// `report` is false for a standby dial: a failure marks nothing (not
-    /// the kill switch, not `fail_marks`). A success still reports
-    /// channel-up, the same as a session dial.
+    /// A standby dial (`report = false`) is not an exit probe. Even a
+    /// successful transport connect can still fail the redundant attach.
     fn connector_for(&self, i: usize, report: bool) -> Connector {
         let engine = self.engine.clone();
         let state = self.state.clone();
@@ -1362,18 +1361,16 @@ impl KernelDialer {
                     if standby_fail.load(std::sync::atomic::Ordering::Relaxed) {
                         return Err(std::io::Error::other("standby dial failed"));
                     }
-                    let (carrier, network) = {
+                    let carrier = {
                         let st = state.lock().unwrap();
                         st.check_connection(&off)?;
-                        let h = &st.health[i];
-                        let current = h.ladder.current();
+                        let current = st.health[i].ladder.current();
                         let standby = if current == 0 && rungs.len() > 1 {
                             1
                         } else {
                             current
                         };
-                        let carrier = redundant.unwrap_or_else(|| rungs[standby].clone());
-                        (carrier, h.network)
+                        redundant.unwrap_or_else(|| rungs[standby].clone())
                     };
                     let timed = tokio::time::timeout(
                         CARRIER_TIMEOUT,
@@ -1382,13 +1379,7 @@ impl KernelDialer {
                     .await;
                     return match timed {
                         Ok(Ok(stream)) => {
-                            let mut st = state.lock().unwrap();
-                            st.check_connection(&off)?;
-                            let h = &mut st.health[i];
-                            if h.network == network && !h.unproven {
-                                h.ks_event(Event::ChannelUp);
-                                h.last_fail = None;
-                            }
+                            state.lock().unwrap().check_connection(&off)?;
                             Ok(Box::new(stream) as BoxCarrier)
                         }
                         Ok(Err(e)) => Err(std::io::Error::other(e.0)),

@@ -3710,6 +3710,62 @@ fn ladder_lab() -> (Lab, Arc<LadderEngine>, KernelDialer) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn late_standby_dial_cannot_restore_a_failed_exit_before_or_after_bind_timeout() {
+    let (l, engine, _) = ladder_lab();
+    let mut d = l.d;
+    d.engine = engine.clone();
+    d.exits[0].redundant_carrier = Some("h".into());
+    d.routes = SegueRoutes::with_standby(
+        b"ticket".to_vec(),
+        [("stream".into(), EXIT_OVERSEAS, Some(true))],
+    );
+    // Only the spare will complete its dial without a working relay.
+    engine.dead.lock().unwrap().insert("h");
+    *engine.dead_dial_delay.lock().unwrap() = Duration::from_millis(200);
+    let stream = d.dial(Some("stream"), &site(), 443).await.unwrap();
+    spin_until(|| d.standby_dials() == 1 && l.la_controls.load(Ordering::SeqCst) == 1).await;
+    assert!(engine.held.lock().unwrap().is_empty());
+    assert_eq!(d.posture(), Posture::Connected);
+    engine.blocked.lock().unwrap().insert("reality-la");
+    assert!((d.connector(0))().await.is_err());
+    let snapshot = || {
+        let mut st = d.state.lock().unwrap();
+        let h = &st.health[0];
+        (
+            h.last_fail,
+            h.ks.posture(),
+            h.fail_marks,
+            st.pick(),
+            st.posture(),
+        )
+    };
+    let failed = snapshot();
+    assert!(failed.0.is_some());
+    assert_eq!(
+        failed,
+        (failed.0, Posture::Reconnecting, 1, 1, Posture::Connecting)
+    );
+    spin_until(|| !engine.held.lock().unwrap().is_empty()).await;
+    assert_eq!(d.standby_bound(), 0);
+    assert_eq!(d.standby_lost.load(Ordering::Relaxed), 0);
+    let unbound = snapshot();
+    tokio::time::sleep(Config::default().timing.t_attach + Duration::from_millis(50)).await;
+    assert_eq!(d.standby_lost.load(Ordering::Relaxed), 1);
+    assert_eq!(d.standby_bound(), 0);
+    assert_eq!(d.standby_promotions(), 0);
+    assert_eq!([unbound, snapshot()], [failed; 2]);
+
+    // A normal primary dial still restores the exit.
+    engine.blocked.lock().unwrap().remove("reality-la");
+    let _primary = (d.connector(0))().await.unwrap();
+    assert_eq!(
+        snapshot(),
+        (None, Posture::Connected, 1, 0, Posture::Connected)
+    );
+    roundtrip(stream).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn overseas_standby_is_per_route_and_binds_before_any_application_data() {
     let (l, engine, mut d) = ladder_lab();
     d.routes = SegueRoutes::with_standby(
