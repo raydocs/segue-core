@@ -196,8 +196,7 @@ struct RedundantCarrier {
     next_probe: Option<Instant>,
     /// Last TX or RX timestamp on this carrier (for AI idle keepalive).
     last_activity: Instant,
-    /// Last RX timestamp when this bound spare delivered end-to-end progress.
-    progressed_at: Option<Instant>,
+    progress: crate::SpareProgress,
     /// Last `(recv_offset, max_offset)` transmitted as `ACK` on this spare.
     last_acked: (u64, u64),
     /// Mirrored `ACK` owed on this bound spare.
@@ -508,7 +507,7 @@ impl ClientSession {
             demoted_at: None,
             next_probe: None,
             last_activity: now,
-            progressed_at: None,
+            progress: Default::default(),
             last_acked: (u64::MAX, u64::MAX),
             ack_due: false,
             fin_due: None,
@@ -563,9 +562,25 @@ impl ClientSession {
     }
 
     fn uplink_stall_at(&self) -> Option<Instant> {
-        self.send
-            .unacked()
-            .then(|| self.last_rx.max(self.unacked_since) + self.stall_limit())
+        if !self.send.unacked() {
+            return None;
+        }
+        let mut limit = self.stall_limit();
+        // Only an established bulk transfer can swap early. Never use the
+        // shorter interval to abandon a session or to bounce back after a swap.
+        if self.params.exit_class == crate::EXIT_CLASS_OVERSEAS
+            && !self.promoted_in_gen
+            && !self.rx_partial
+            && self.send.acked() >= crate::INITIAL_CREDIT as u64
+            && self.send.sent_hw() - self.send.acked() >= crate::INITIAL_CREDIT as u64
+            && self
+                .redundant
+                .as_ref()
+                .is_some_and(|r| r.bound && r.demoted_at.is_none())
+        {
+            limit = limit.min(std::time::Duration::from_millis(400));
+        }
+        Some(self.last_rx.max(self.unacked_since) + limit)
     }
 
     /// The current carrier was lost and a spare is already bound: keep the
@@ -608,7 +623,7 @@ impl ClientSession {
                         demoted_at: Some(now),
                         next_probe: self.cfg.timing.demoted_probe_interval().map(|d| now + d),
                         last_activity: now,
-                        progressed_at: None,
+                        progress: Default::default(),
                         last_acked: (u64::MAX, u64::MAX),
                         ack_due: false,
                         fin_due: None,
@@ -968,8 +983,10 @@ impl ClientSession {
     /// delivering replacement. Only a relay STALL can establish that debt.
     /// Leave real hints and the upload's own deadline untouched.
     pub fn defer_control_loss(&mut self, now: Instant) -> bool {
-        let recent = self.params.exit_class == crate::EXIT_CLASS_AI
-            && self.state == State::Active
+        let recent = matches!(
+            self.params.exit_class,
+            crate::EXIT_CLASS_AI | crate::EXIT_CLASS_OVERSEAS
+        ) && self.state == State::Active
             && self.promoted_in_gen
             && self
                 .promoted_delivery
@@ -1058,7 +1075,9 @@ impl ClientSession {
     /// Fit the independent handshake inside the existing stall interval.
     fn stall_hint_at(&self) -> Option<Instant> {
         let hint = self.stall_hint?;
-        let wait = if matches!(hint, StallHint::ControlLost(_)) {
+        let wait = if matches!(hint, StallHint::ControlLost(_))
+            && self.params.exit_class == crate::EXIT_CLASS_AI
+        {
             self.stall_limit().saturating_sub(self.cfg.timing.t_attach)
         } else {
             self.stall_limit()
@@ -1072,7 +1091,7 @@ impl ClientSession {
         let spare_answered = self
             .redundant
             .as_ref()
-            .and_then(|r| r.progressed_at)
+            .and_then(|r| r.progress.latest)
             .is_some_and(|at| at >= self.last_rx);
         if self.promote_redundant(now, true) {
             // The relay still owes us data. A download has no uplink timer,
@@ -1502,7 +1521,7 @@ impl ClientSession {
                 if let Ok(n) = self.recv.on_data_ooo(offset, &data, now) {
                     if n > 0 {
                         if let Some(r) = self.redundant.as_mut() {
-                            r.progressed_at = Some(now);
+                            r.progress.note(now, self.last_rx, self.last_rx);
                             r.ack_due = true;
                         }
                         if let Some(d) = self.dgram.as_mut() {
@@ -1521,7 +1540,12 @@ impl ClientSession {
                     let acked = self.send.acked();
                     if let Some(r) = self.redundant.as_mut() {
                         r.dup.prune_acked(acked);
-                        r.progressed_at = Some(now);
+                        let expected = if self.params.exit_class == crate::EXIT_CLASS_OVERSEAS {
+                            self.unacked_since
+                        } else {
+                            self.last_rx
+                        };
+                        r.progress.note(now, self.last_rx, expected);
                     }
                     if let Some(d) = self.dgram.as_mut() {
                         d.accel.prune_acked(acked);
@@ -1538,7 +1562,7 @@ impl ClientSession {
                 if self.recv.on_fin(offset, now).is_ok() {
                     if let Some(r) = self.redundant.as_mut() {
                         if !was_fin {
-                            r.progressed_at = Some(now);
+                            r.progress.note(now, self.last_rx, self.last_rx);
                         }
                         r.ack_due = true;
                     }
@@ -1834,6 +1858,7 @@ impl ClientSession {
         let max_offset = self.recv.max_offset();
         let r = self.redundant.as_mut()?;
         if r.hello {
+            self.recv.note_credit_sent(now);
             return Some(TxNext::RedundantHello);
         }
         if let Some(code) = r.rst_due {
@@ -1845,6 +1870,7 @@ impl ClientSession {
         if r.ack_due {
             r.ack_due = false;
             r.last_acked = (recv_offset, max_offset);
+            self.recv.note_credit_sent(now);
             return Some(TxNext::Frame(Frame::Ack {
                 recv_offset,
                 max_offset,
@@ -2224,8 +2250,11 @@ impl ClientSession {
                     }
                 }
                 if self.confirmed && self.state == State::Active {
-                    if r.demoted_at.is_none() && r.progressed_at.is_some_and(|p| p > self.last_rx) {
-                        put(Some(self.last_rx + self.stall_limit()));
+                    if r.demoted_at.is_none() {
+                        put(r
+                            .progress
+                            .ahead_since(self.last_rx)
+                            .map(|at| at + self.stall_limit()));
                     }
                     put(r.dup.next_due_unacked(acked));
                     if r.demoted_at.is_none() && !r.ack_due && r.rst_due.is_none() {
@@ -2315,6 +2344,14 @@ impl ClientSession {
         }
         if self.stall_hint_at().is_some_and(|due| now >= due) {
             match self.stall_hint {
+                // The overseas stall interval is shorter than a handshake.
+                // Wait for fresh reads until the original deadline, without
+                // immediately dropping the spare to start a probe.
+                Some(StallHint::ControlLost(_))
+                    if self.params.exit_class == crate::EXIT_CLASS_OVERSEAS =>
+                {
+                    self.reattach(now)
+                }
                 Some(StallHint::ControlLost(dead)) => {
                     // A missed STALL and a thinking site look identical. A fresh
                     // REDUNDANT_ATTACH confirms the relay still holds an active
@@ -2337,17 +2374,16 @@ impl ClientSession {
             && self.redundant.as_ref().is_some_and(|r| {
                 r.bound
                     && r.demoted_at.is_none()
-                    && r.progressed_at.is_some_and(|p| p > self.last_rx)
+                    && r.progress
+                        .ahead_since(self.last_rx)
+                        .is_some_and(|at| now >= at + stall_limit)
             });
         // A bound spare becomes current. A stall keeps the old carrier as the
         // spare. No RESUME, no failure report. A spare that was demoted and has
         // been silent is not promoted: neither side moved, so this
         // re-attaches. An AI session waits `t_stall_ai` (see [`Self::stall_limit`])
         // with or without a spare; a hard loss does not.
-        if self.confirmed
-            && (self.uplink_stall_at().is_some_and(|due| now >= due)
-                || (spare_ahead && now >= self.last_rx + stall_limit))
-        {
+        if self.confirmed && (self.uplink_stall_at().is_some_and(|due| now >= due) || spare_ahead) {
             self.note_move(MoveReason::Stall, now);
             if !self.promote_redundant(now, true) {
                 self.carrier_lost(now, true);

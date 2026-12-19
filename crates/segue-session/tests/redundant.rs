@@ -4,7 +4,7 @@
 //! reserve session memory, and a bad proof closes only the spare.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use segue_session::codec::{
     Frame, Kind, Open, RedundantAttach, RedundantOk, Resume, Target, VERSION,
@@ -80,6 +80,135 @@ fn attach(sid: [u8; 16], secret: [u8; 32]) -> Frame {
         recv_offset: 0,
         max_offset: 16 * 1024,
     })
+}
+
+#[test]
+fn spare_credit_starts_the_rtt_clock_without_cancelling_the_primary_ack() {
+    let Opened {
+        mut relay,
+        sid,
+        secret,
+        now,
+        ..
+    } = opened();
+    relay.add_carrier(2);
+    relay.on_frame(2, attach(sid, secret), now);
+    assert!(matches!(
+        relay.poll_transmit(2, now),
+        Some(Frame::RedundantOk(_))
+    ));
+    let n = segue_session::INITIAL_CREDIT;
+    relay.on_frame(
+        1,
+        Frame::Data {
+            offset: 0,
+            data: vec![7; n],
+            pad: 0,
+        },
+        now,
+    );
+    assert!(matches!(
+        relay.poll_transmit(1, now),
+        Some(Frame::Ack { .. })
+    ));
+    assert_eq!(relay.read(&sid, &mut vec![0; n], now), n);
+    assert!(
+        matches!(relay.poll_transmit(2, now), Some(Frame::Ack { max_offset, .. }) if max_offset > n as u64)
+    );
+    assert!(matches!(
+        relay.poll_transmit(1, now + Duration::from_millis(39)),
+        Some(Frame::Ack { .. })
+    ));
+    let rtt = Duration::from_millis(40);
+    relay.on_frame(
+        1,
+        Frame::Data {
+            offset: n as u64,
+            data: vec![8],
+            pad: 0,
+        },
+        now + rtt,
+    );
+    assert_eq!(relay.recv_half(&sid).unwrap().srtt(), Some(rtt));
+}
+
+#[test]
+fn overseas_first_spare_ack_does_not_charge_idle_or_extend_silence() {
+    let Opened {
+        mut relay,
+        sid,
+        secret,
+        now,
+        ..
+    } = opened();
+    relay.add_carrier(2);
+    relay.on_frame(2, attach(sid, secret), now);
+    assert!(matches!(
+        relay.poll_transmit(2, now),
+        Some(Frame::RedundantOk(_))
+    ));
+    let sent = now + Duration::from_secs(30);
+    for i in 0..2 {
+        let at = sent + Duration::from_millis(i * 500);
+        assert_eq!(relay.site_data(&sid, b"x"), 1);
+        assert!(matches!(
+            relay.poll_transmit(1, at),
+            Some(Frame::Data { .. })
+        ));
+        let ack = at + Duration::from_millis(40);
+        relay.on_frame(
+            2,
+            Frame::Ack {
+                recv_offset: i + 1,
+                max_offset: 1 << 20,
+            },
+            ack,
+        );
+        relay.handle_timeout(ack);
+        assert_eq!(relay.current_carrier(&sid), Some(1));
+        assert_eq!(relay.poll_timeout(), Some(sent + Duration::from_secs(3)));
+    }
+    relay.handle_timeout(sent + Duration::from_secs(3));
+    assert_eq!(relay.current_carrier(&sid), Some(2));
+}
+
+#[test]
+fn overseas_downlink_only_swaps_on_outstanding_data_with_a_live_spare() {
+    let Opened {
+        mut relay,
+        sid,
+        secret,
+        now,
+        ..
+    } = opened();
+    relay.add_carrier(2);
+    relay.on_frame(2, attach(sid, secret), now);
+    assert!(matches!(
+        relay.poll_transmit(2, now),
+        Some(Frame::RedundantOk(_))
+    ));
+    let start = now + Duration::from_secs(10);
+    relay.handle_timeout(start);
+    assert_eq!(relay.current_carrier(&sid), Some(1));
+    assert_eq!(relay.site_data(&sid, b"hello"), 5);
+    assert!(matches!(
+        relay.poll_transmit(1, start),
+        Some(Frame::Data { .. })
+    ));
+    let due = start + Duration::from_secs(1);
+    assert_eq!(relay.poll_timeout(), Some(due));
+    relay.handle_timeout(due - Duration::from_millis(1));
+    assert_eq!(relay.current_carrier(&sid), Some(1));
+    relay.handle_timeout(due);
+    assert_eq!(relay.current_carrier(&sid), Some(2));
+    assert!(matches!(
+        relay.poll_transmit(2, due),
+        Some(Frame::Data { offset: 0, .. })
+    ));
+    relay.handle_timeout(due + Duration::from_secs(1));
+    assert_eq!(relay.current_carrier(&sid), Some(2));
+    relay.handle_timeout(due + Duration::from_secs(3));
+    assert_eq!(relay.state(&sid), Some(SessionState::Detached));
 }
 
 #[test]

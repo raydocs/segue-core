@@ -697,6 +697,112 @@ fn an_acknowledged_request_can_wait_then_stall_on_a_new_burst() {
 }
 
 #[test]
+fn overseas_first_spare_ack_does_not_charge_idle_or_extend_silence() {
+    let start = Instant::now();
+    let mut c = client_class(start, 0);
+    c.attach(1, start);
+    while c.poll_transmit(1, start).is_some() {}
+    c.on_frame(1, opened(c.gen()), start).unwrap();
+    bind_spare(&mut c, start);
+    let sent = start + Duration::from_secs(30);
+    for i in 0..2 {
+        let now = sent + Duration::from_millis(i * 500);
+        assert_eq!(c.write(b"x"), 1);
+        while c.poll_transmit(1, now).is_some() {}
+        let ack = now + Duration::from_millis(40);
+        c.on_frame(
+            2,
+            Frame::Ack {
+                recv_offset: i + 1,
+                max_offset: 1 << 20,
+            },
+            ack,
+        )
+        .unwrap();
+        c.handle_timeout(ack);
+        assert_eq!(c.carrier(), Some(1));
+        assert_eq!(c.poll_timeout(), Some(sent + Duration::from_secs(1)));
+    }
+    c.handle_timeout(sent + Duration::from_secs(1));
+    assert_eq!(c.carrier(), Some(2));
+}
+
+#[test]
+fn overseas_control_loss_needs_recent_replacement_delivery_and_respects_silence() {
+    let start = Instant::now();
+    for fresh in [false, true] {
+        let mut c = client_class(start, 0);
+        c.attach(1, start);
+        while c.poll_transmit(1, start).is_some() {}
+        c.on_frame(1, opened(c.gen()), start).unwrap();
+        bind_spare(&mut c, start);
+        let swap = start + Duration::from_secs(3);
+        c.on_stall(c.gen(), swap);
+        assert_eq!(c.carrier(), Some(2));
+        assert!(!c.defer_control_loss(swap));
+        let data = |offset| Frame::Data {
+            offset,
+            data: vec![1],
+            pad: 0,
+        };
+        c.on_frame(2, data(0), swap).unwrap();
+        let dead = swap + Duration::from_millis(50);
+        assert!(c.defer_control_loss(dead));
+        c.handle_timeout(dead);
+        assert_eq!(c.redundant_carrier(), Some(1));
+        let at = if fresh {
+            dead + Duration::from_millis(20)
+        } else {
+            swap
+        };
+        c.on_frame_at(2, data(1), at, dead + Duration::from_millis(20))
+            .unwrap();
+        c.handle_timeout(swap + Duration::from_millis(999));
+        assert_eq!(c.carrier(), Some(2));
+        c.handle_timeout(swap + Duration::from_secs(1));
+        assert_eq!(c.carrier(), fresh.then_some(2));
+    }
+}
+
+#[test]
+fn overseas_bulk_can_swap_early_but_cannot_redial_early() {
+    let start = Instant::now();
+    let mut c = client_class(start, 0);
+    c.attach(1, start);
+    while c.poll_transmit(1, start).is_some() {}
+    c.on_frame(1, opened(c.gen()), start).unwrap();
+    bind_spare(&mut c, start);
+    let n = segue_session::INITIAL_CREDIT;
+    assert_eq!(c.write(&vec![3; n]), n);
+    while c.poll_transmit(1, start).is_some() {}
+    c.handle_timeout(start + Duration::from_millis(450));
+    assert_eq!(c.carrier(), Some(1));
+    let ack = start + Duration::from_millis(460);
+    c.on_frame(
+        1,
+        Frame::Ack {
+            recv_offset: n as u64,
+            max_offset: 1 << 20,
+        },
+        ack,
+    )
+    .unwrap();
+    assert_eq!(c.write(&vec![4; n]), n);
+    while c.poll_transmit(1, ack).is_some() {}
+    let due = ack + Duration::from_millis(400);
+    assert_eq!(c.poll_timeout(), Some(due));
+    c.handle_timeout(due - Duration::from_millis(1));
+    assert_eq!(c.carrier(), Some(1));
+    c.handle_timeout(due);
+    assert_eq!(c.carrier(), Some(2));
+    while c.poll_transmit(2, due).is_some() {}
+    c.handle_timeout(due + Duration::from_millis(999));
+    assert_eq!(c.carrier(), Some(2));
+    c.handle_timeout(due + Duration::from_secs(1));
+    assert!(c.carrier().is_none());
+}
+
+#[test]
 fn a_non_ai_session_still_stalls_at_one_second() {
     let t0 = Instant::now();
     let mut c = client_class(t0, 0);

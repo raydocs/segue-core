@@ -289,9 +289,23 @@ Implemented test coverage across the workspace:
   standby driver binds one spare on that relay, subject to pool pressure,
   disconnect and revocation. Check `overseas standby REDUNDANT_OK` on kernel
   stderr before injecting loss; a configured fallback alone proves no bind.
-  The flag does not change ticket grants, home routing, exit selection,
-  timers or data duplication. A silent overseas download can still wait for
-  the relay's 3 s live timeout with the default AI-only duplication policy.
+  The flag does not change ticket grants, home routing, exit selection or
+  data duplication. Both endpoints time new credit from its first advertisement
+  on either path. Otherwise a later primary ACK can make the measured RTT
+  artificially short and prevent the receive window from growing.
+- **Overseas failover (isolated candidate).** Only the first swap onto a
+  bound, non-demoted spare can happen early. For unacknowledged downlink the
+  relay uses the shorter of its live and stall intervals (default 1 s). An
+  older relay still waits 3 s. For uplink, after at least one initial window
+  has been acknowledged and another is outstanding, the client caps the
+  silence wait at 400 ms unless a frame is arriving. These are swaps, not
+  earlier detach or RESUME timers. No spare means the original budgets apply.
+  When the first mirrored ACK arrives before the primary ACK after idle,
+  count silence from the first outstanding send, not the idle period.
+  More ACKs on the spare cannot extend that deadline.
+  After promotion, fresh delivery protects the replacement from old control
+  loss as for AI, but overseas waits for fresh reads until the original stall
+  deadline instead of starting a handshake longer than that interval.
 - **Second protocol / carrier.** `segue-kernel` now supports
   `Exit.redundant_carrier` so standby/redundant traffic can use a separate
   outbound in the same egress group without dial racing. Without an override,

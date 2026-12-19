@@ -126,8 +126,7 @@ struct RelayRedundant {
     next_probe: Option<Instant>,
     /// Last TX or RX timestamp on this carrier (for AI idle keepalive).
     last_activity: Instant,
-    /// Last RX timestamp when this bound spare delivered end-to-end progress.
-    progressed_at: Option<Instant>,
+    progress: crate::SpareProgress,
     /// Last `(recv_offset, max_offset)` transmitted as `ACK` on this spare.
     last_acked: (u64, u64),
     /// Mirrored `ACK` owed on this bound spare.
@@ -231,6 +230,24 @@ struct Session {
     /// so in-flight Stage 2 duplicates/FIN may arrive out of order relative to
     /// `recv_offset`.
     promoted_in_gen: bool,
+}
+
+impl Session {
+    /// Match the overseas client's silence budget for the first in-place
+    /// swap only. Detach and subsequent failures still use the live bound.
+    fn downlink_deadline(&self, timing: &crate::Timing) -> Instant {
+        let mut wait = timing.live_for(self.exit_class);
+        if self.exit_class == crate::EXIT_CLASS_OVERSEAS
+            && !self.promoted_in_gen
+            && self
+                .redundant
+                .as_ref()
+                .is_some_and(|r| r.demoted_at.is_none())
+        {
+            wait = wait.min(timing.t_stall);
+        }
+        self.last_progress + wait
+    }
 }
 
 // Manual so the resume secret never reaches a log.
@@ -585,6 +602,7 @@ impl RelayTable {
                         s.carrier_rx = now;
                     }
                 }
+                let is_ack = matches!(frame, Frame::Ack { .. });
                 match self.on_session_frame(&sid, frame, now, is_current) {
                     Ok(progressed) => {
                         if !is_current && progressed {
@@ -595,10 +613,17 @@ impl RelayTable {
                             let mut promote_stale = false;
                             if let Some(s) = self.sessions.get_mut(&sid) {
                                 if let Some(r) = s.redundant.as_mut().filter(|r| r.cid == cid) {
-                                    r.progressed_at = Some(now);
-                                }
-                                if s.state == SessionState::Active && now >= s.carrier_rx + live {
-                                    promote_stale = true;
+                                    let expected =
+                                        if is_ack && s.exit_class == crate::EXIT_CLASS_OVERSEAS {
+                                            s.last_progress
+                                        } else {
+                                            s.carrier_rx
+                                        };
+                                    r.progress.note(now, s.carrier_rx, expected);
+                                    promote_stale = s.state == SessionState::Active
+                                        && r.progress
+                                            .ahead_since(s.carrier_rx)
+                                            .is_some_and(|at| now >= at + live);
                                 }
                             }
                             if promote_stale {
@@ -678,7 +703,7 @@ impl RelayTable {
                     demoted_at: Some(now),
                     next_probe: self.cfg.timing.demoted_probe_interval().map(|d| now + d),
                     last_activity: now,
-                    progressed_at: None,
+                    progress: Default::default(),
                     last_acked: (u64::MAX, u64::MAX),
                     ack_due: false,
                     fin_due: None,
@@ -1060,12 +1085,13 @@ impl RelayTable {
             }
         }
         if let Some(s) = self.sessions.get_mut(&sid) {
+            s.recv.note_credit_sent(now);
             s.redundant = Some(Box::new(RelayRedundant {
                 cid,
                 demoted_at: None,
                 next_probe: None,
                 last_activity: now,
-                progressed_at: None,
+                progress: Default::default(),
                 last_acked: (u64::MAX, u64::MAX),
                 ack_due: false,
                 fin_due: fin_in_flight,
@@ -1474,6 +1500,7 @@ impl RelayTable {
                 r.ack_due = false;
                 r.last_acked = (recv_offset, max_offset);
                 r.last_activity = now;
+                s.recv.note_credit_sent(now);
                 sink.emit(Frame::Ack {
                     recv_offset,
                     max_offset,
@@ -1956,9 +1983,12 @@ impl RelayTable {
                     }
                 }
                 if s.state == SessionState::Active {
-                    if r.demoted_at.is_none() && r.progressed_at.is_some_and(|rx| rx > s.carrier_rx)
+                    if let Some(at) = r
+                        .progress
+                        .ahead_since(s.carrier_rx)
+                        .filter(|_| r.demoted_at.is_none())
                     {
-                        put(s.carrier_rx + live);
+                        put(at + live);
                     }
                     if s.connected && writable(r.cid) {
                         if let Some(due) = r.dup.next_due_unacked(s.send.acked()) {
@@ -1973,7 +2003,7 @@ impl RelayTable {
                 }
             }
             if s.state == SessionState::Active && s.send.unacked() {
-                put(s.last_progress + live);
+                put(s.downlink_deadline(t));
             }
             let sendable = s.connected && s.carrier.is_some_and(&writable);
             // The keepalive goes out only where `poll_transmit` sends it:
@@ -2071,9 +2101,7 @@ impl RelayTable {
                 continue;
             }
             let live_bound = t.live_for(s.exit_class);
-            if s.state == SessionState::Active
-                && s.send.unacked()
-                && now >= s.last_progress + live_bound
+            if s.state == SessionState::Active && s.send.unacked() && now >= s.downlink_deadline(&t)
             {
                 live += 1;
                 if s.redundant.is_some() {
@@ -2089,9 +2117,11 @@ impl RelayTable {
                 });
                 stalled.push((s.device, *sid, s.cur_gen));
             } else if s.state == SessionState::Active
-                && now >= s.carrier_rx + live_bound
                 && s.redundant.as_ref().is_some_and(|r| {
-                    r.demoted_at.is_none() && r.progressed_at.is_some_and(|rx| rx > s.carrier_rx)
+                    r.demoted_at.is_none()
+                        && r.progress
+                            .ahead_since(s.carrier_rx)
+                            .is_some_and(|at| now >= at + live_bound)
                 })
             {
                 promote_on_rx.push(*sid);
