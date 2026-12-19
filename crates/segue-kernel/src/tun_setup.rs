@@ -1772,6 +1772,10 @@ impl Drop for TunSession {
     }
 }
 
+#[cfg(any(windows, test))]
+#[path = "windows_routes.rs"]
+mod windows_routes;
+
 #[cfg(windows)]
 #[path = "tun_windows.rs"]
 mod win;
