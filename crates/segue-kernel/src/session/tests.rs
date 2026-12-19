@@ -2837,8 +2837,7 @@ async fn spin_until(mut ready: impl FnMut() -> bool) {
     panic!("condition not met");
 }
 
-/// AI sessions dial a second carrier after OPENED and bind it. A non-AI
-/// session never does, and turning the switch off is the old one-dial path.
+/// By default only AI sessions dial a second carrier after OPENED.
 #[tokio::test(start_paused = true)]
 async fn an_ai_session_binds_a_standby_and_other_sessions_do_not() {
     let l = lab();
@@ -3711,10 +3710,92 @@ fn ladder_lab() -> (Lab, Arc<LadderEngine>, KernelDialer) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn overseas_standby_is_per_route_and_binds_before_any_application_data() {
+    let (l, engine, mut d) = ladder_lab();
+    d.routes = SegueRoutes::with_standby(
+        b"ticket".to_vec(),
+        [
+            ("stream".into(), EXIT_OVERSEAS, Some(true)),
+            ("ordinary".into(), EXIT_OVERSEAS, None),
+        ],
+    );
+    assert!(
+        l.d.standby_ctl(0, &d.routes["stream"]).is_none(),
+        "single path"
+    );
+    let ordinary = d.dial(Some("ordinary"), &site(), 443).await.unwrap();
+    roundtrip(ordinary).await;
+    assert_eq!(d.standby_dials(), 0);
+
+    engine.blocked.lock().unwrap().insert("h");
+    let mut stream = d.dial(Some("stream"), &site(), 443).await.unwrap();
+    spin_until(|| d.standby_lost.load(Ordering::Relaxed) == 1).await;
+    assert_eq!(d.standby_bound(), 0);
+    assert_eq!(d.fail_marks(0), 0);
+    engine.blocked.lock().unwrap().remove("h");
+    spin_until(|| d.standby_bound() == 1).await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(d.standby_dials(), 2);
+    assert_eq!(d.standby_promotions(), 0);
+    assert_eq!(d.move_stats().resumes, 0);
+    assert_eq!(d.state.lock().unwrap().ai_pin, None);
+    assert_eq!(ladder_status(&d), (0, "reality", 0, 0));
+    let payload: Vec<u8> = (0..65536).map(|i| (i % 251) as u8).collect();
+    let mut echoed = vec![0; payload.len()];
+    let (mut rx, mut tx) = tokio::io::split(&mut stream);
+    tokio::try_join!(tx.write_all(&payload), rx.read_exact(&mut echoed)).unwrap();
+    assert_eq!(echoed, payload);
+    assert_eq!(d.standby_promotions(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn overseas_standby_survives_thinking_and_takes_over_a_stalled_download() {
+    let go = Arc::new(AtomicBool::new(false));
+    let (l, _, mut d) = ladder_with(lab_parts(
+        Box::new(AllowAll),
+        Some(site_on_cue(go.clone(), 8192)),
+    ));
+    d.routes = SegueRoutes::with_standby(
+        b"ticket".to_vec(),
+        [("stream".into(), EXIT_OVERSEAS, Some(true))],
+    );
+    let mut stream = d.dial(Some("stream"), &site(), 443).await.unwrap();
+    assert_eq!(stream.read_u8().await.unwrap(), 7);
+    spin_until(|| d.standby_bound() == 1 && l.la_controls.load(Ordering::SeqCst) == 1).await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(d.standby_promotions(), 0);
+    assert_eq!(d.move_stats().resumes, 0);
+    {
+        let holes = l.la_holes.lock().unwrap();
+        let mut data = holes
+            .iter()
+            .filter(|(_, ctrl, _)| !ctrl.load(Ordering::SeqCst));
+        let primary = data.next().unwrap();
+        assert_eq!(data.count(), 1);
+        primary.0.store(true, Ordering::SeqCst);
+    }
+    let start = tokio::time::Instant::now();
+    go.store(true, Ordering::SeqCst);
+    let mut body = [0; 8192];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut body))
+        .await
+        .unwrap()
+        .unwrap();
+    eprintln!(
+        "overseas downlink after primary loss: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(body, [7; 8192]);
+    spin_until(|| d.standby_promotions() == 1).await;
+    assert_eq!(d.standby_dials(), 1);
+    assert_eq!(d.move_stats().resumes, 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn standby_uses_a_distinct_fallback_without_moving_the_primary() {
     let (_l, engine, d) = ladder_lab();
     engine.blocked.lock().unwrap().insert("r");
-    let standby = d.standby_ctl(0, EXIT_AI).unwrap();
+    let standby = d.standby_ctl(0, &d.routes["ai"]).unwrap();
     let _stream = (standby.connect)().await.unwrap();
     assert_eq!(ladder_status(&d), (0, "reality", 0, 0));
     engine.blocked.lock().unwrap().insert("h");

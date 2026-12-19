@@ -147,6 +147,8 @@ struct RawSegue {
     ticket_file: PathBuf,
     /// `overseas` or `ai` (a hint; the relay classifies by itself).
     exit_class: String,
+    /// Preconnect a spare for this route. Defaults on for AI only.
+    standby: Option<bool>,
     /// Optional; must agree with `exit_class` (`ai` ⇔ `home`).
     #[serde(default)]
     role: Option<String>,
@@ -574,7 +576,7 @@ impl KernelConfig {
                 return Err("all segue routes must use the same ticket_file".into());
             }
             source.get_or_insert(path);
-            classes.push((tag.clone(), exit_class));
+            classes.push((tag.clone(), exit_class, r.standby));
         }
         let segue = if let Some(path) = source {
             let ticket = std::fs::read_to_string(path)
@@ -583,7 +585,7 @@ impl KernelConfig {
             if ticket.is_empty() {
                 return Err("segue: ticket_file is empty".into());
             }
-            SegueRoutes::new(ticket, classes)
+            SegueRoutes::with_standby(ticket, classes)
         } else {
             SegueRoutes::default()
         };
@@ -1119,6 +1121,16 @@ mod tests {
         );
         let c = KernelConfig::parse_in(&ok, &dir).unwrap();
         assert!(c.home.contains("ai") && !c.home.contains("ov"));
+        assert!(c.segue["ai"].standby && !c.segue["ov"].standby);
+        let opt_in = ok.replace(r#""role":"proxy""#, r#""role":"proxy","standby":true"#);
+        let opted = KernelConfig::parse_in(&opt_in, &dir).unwrap();
+        assert!(opted.segue["ov"].standby);
+        assert_eq!(opted.segue["ov"].exit_class, crate::session::EXIT_OVERSEAS);
+        assert_eq!(opted.home, c.home);
+        assert!(std::sync::Arc::ptr_eq(
+            &opted.segue["ai"].ticket,
+            &opted.segue["ov"].ticket
+        ));
         assert!(c.udp.unwrap().refuse.contains("ai"));
         assert_eq!(c.exits[0].name, "la");
         assert_eq!(c.exits[0].group(), "la", "absent egress_group is its own");

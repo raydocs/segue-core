@@ -282,10 +282,20 @@ Implemented test coverage across the workspace:
   (`Hedge` supports arbitrary `delay`). `cn163-offpeak` gains cleanly;
   `cn163-peak` tail behavior with spare-carrier `resumes` is tracked as a
   follow-up.
+- **Route opt-in (isolated candidate).** Set `standby: true` on just the
+  `segue.<tag>` used by the test TCP flow, keeping `exit_class: "overseas"`.
+  Omission keeps AI on and overseas off. An overseas route needs a fallback
+  or `redundant_carrier` on its selected exit. After OPENED, the existing
+  standby driver binds one spare on that relay, subject to pool pressure,
+  disconnect and revocation. Check `overseas standby REDUNDANT_OK` on kernel
+  stderr before injecting loss; a configured fallback alone proves no bind.
+  The flag does not change ticket grants, home routing, exit selection,
+  timers or data duplication. A silent overseas download can still wait for
+  the relay's 3 s live timeout with the default AI-only duplication policy.
 - **Second protocol / carrier.** `segue-kernel` now supports
   `Exit.redundant_carrier` so standby/redundant traffic can use a separate
   outbound in the same egress group without dial racing. Without an override,
-  AI standby uses the first fallback on the same exit while the primary is
+  standby uses the first fallback on the same exit while the primary is
   selected. A single-carrier exit or an already downgraded ladder stays on
   its current carrier. Control loss within one second of new in-order data
   or an advancing upload ACK on a promoted AI carrier does not imply a relay
