@@ -225,6 +225,49 @@ fn a_stall_with_a_spare_swaps_and_does_not_resume() {
 }
 
 #[test]
+fn promoted_upload_survives_old_control_loss_only_with_recent_ack_progress() {
+    let start = Instant::now();
+    let swap = start + Duration::from_secs(5);
+    let dead = swap + Duration::from_secs(2);
+    for (cid, offset, age_ms, defer) in [
+        (2, 18, 375, true),
+        (2, 0, 375, false),   // Credit alone does not confirm delivery.
+        (1, 18, 375, false),  // The demoted carrier cannot vouch for this one.
+        (2, 18, 1000, false), // Buffered before the freshness window.
+    ] {
+        let mut c = with_unacked(start);
+        bind_spare(&mut c, start);
+        c.handle_timeout(swap);
+        assert_eq!(c.carrier(), Some(2));
+        while c.poll_transmit(2, swap).is_some() {}
+        let received = dead - Duration::from_millis(age_ms);
+        c.on_frame_at(
+            cid,
+            Frame::Ack {
+                recv_offset: offset,
+                max_offset: 2 << 20,
+            },
+            received,
+            dead - Duration::from_millis(350),
+        )
+        .unwrap();
+        assert!(c.send_half().unacked());
+        assert_eq!(c.defer_control_loss(dead), defer);
+        if !defer {
+            continue;
+        }
+        // A second outage still expires at the original upload deadline.
+        let due = dead - Duration::from_millis(350) + Duration::from_secs(5);
+        c.handle_timeout(due - Duration::from_millis(1));
+        assert_eq!(c.carrier(), Some(2));
+        assert_eq!(c.move_stats().resumes, 0);
+        c.handle_timeout(due);
+        assert!(c.carrier().is_none());
+        assert_eq!(c.move_stats().stall, 2);
+    }
+}
+
+#[test]
 fn a_hold_swaps_and_a_close_promotes_without_a_swap() {
     let t0 = Instant::now();
     let mut held = with_unacked(t0);
@@ -321,6 +364,7 @@ fn a_silent_download_spare_does_not_need_a_second_relay_hint() {
         c.on_stall(c.gen(), t0);
         c.handle_timeout(swap);
         assert_eq!(c.carrier(), Some(2));
+        assert!(!c.defer_control_loss(swap + Duration::from_millis(500)));
         if answered {
             c.on_frame(
                 2,
@@ -374,6 +418,174 @@ fn a_spare_that_delivered_before_promotion_can_go_idle() {
         c.handle_timeout(t0 + Duration::from_secs(10));
         assert_eq!(c.carrier(), Some(2));
         assert_eq!(c.move_stats().relay_stall, 1);
+    }
+}
+
+#[test]
+fn old_control_loss_does_not_end_thinking_after_promoted_delivery() {
+    let (mut c, delivered) = promoted_download();
+    assert!(c.defer_control_loss(delivered + Duration::from_millis(500)));
+    c.handle_timeout(delivered + Duration::from_millis(2999));
+    assert!(!c.wants_redundant());
+    c.handle_timeout(delivered + Duration::from_secs(3));
+    assert!(c.take_spare_dropped_for_move());
+    c.request_redundant();
+    assert_eq!(c.carrier(), Some(2));
+    let probe = delivered + Duration::from_millis(3100);
+    c.attach_redundant(3, probe);
+    assert!(matches!(
+        c.poll_transmit(3, probe),
+        Some(Frame::RedundantAttach(_))
+    ));
+    c.on_frame(
+        3,
+        Frame::RedundantOk(RedundantOk {
+            attach_gen: c.gen(),
+            recv_offset: 0,
+            max_offset: 1 << 20,
+        }),
+        probe + Duration::from_millis(200),
+    )
+    .unwrap();
+    c.handle_timeout(delivered + Duration::from_secs(30));
+    assert_eq!(c.carrier(), Some(2));
+    assert_eq!(c.move_stats().relay_stall, 1);
+}
+
+#[test]
+fn only_fresh_carrier_evidence_cancels_the_control_probe() {
+    for partial in [false, true] {
+        for probing in [false, true] {
+            for fresh in [false, true] {
+                let (mut c, delivered) = promoted_download();
+                let dead = delivered + Duration::from_millis(500);
+                assert!(c.defer_control_loss(dead));
+                let probe = delivered + Duration::from_secs(3);
+                if probing {
+                    c.handle_timeout(probe);
+                }
+                let now = if probing { probe } else { dead } + Duration::from_millis(100);
+                let at = if fresh {
+                    now
+                } else {
+                    dead - Duration::from_millis(100)
+                };
+                if partial {
+                    c.on_carrier_progress(2, at, now);
+                } else {
+                    c.on_frame_at(
+                        2,
+                        Frame::Ack {
+                            recv_offset: 0,
+                            max_offset: 1 << 20,
+                        },
+                        at,
+                        now,
+                    )
+                    .unwrap();
+                }
+                if !probing {
+                    c.handle_timeout(probe);
+                }
+                assert_eq!(c.redundant_carrier().is_none(), probing || !fresh);
+                c.handle_timeout(delivered + Duration::from_millis(4999));
+                assert_eq!(c.carrier(), Some(2));
+                c.handle_timeout(delivered + Duration::from_secs(5));
+                assert_eq!(c.carrier().is_some(), fresh);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_stale_probe_reply_cannot_vouch_for_the_promoted_session() {
+    let (mut c, delivered) = promoted_download();
+    assert!(c.defer_control_loss(delivered + Duration::from_millis(500)));
+    let probe = delivered + Duration::from_secs(3);
+    c.handle_timeout(probe);
+    c.request_redundant();
+    c.attach_redundant(3, probe);
+    c.on_frame(
+        3,
+        Frame::RedundantOk(RedundantOk {
+            attach_gen: c.gen() + 1,
+            recv_offset: 0,
+            max_offset: 1 << 20,
+        }),
+        probe + Duration::from_millis(200),
+    )
+    .unwrap();
+    assert!(!c.redundant_bound());
+    c.handle_timeout(delivered + Duration::from_secs(5));
+    assert!(c.wants_attach(delivered + Duration::from_secs(5)));
+}
+
+#[test]
+fn unanswered_control_probe_is_bounded_by_the_original_stall_interval() {
+    let (mut c, delivered) = promoted_download();
+    assert!(c.defer_control_loss(delivered + Duration::from_millis(500)));
+    c.handle_timeout(delivered + Duration::from_secs(3));
+    assert!(c.take_spare_dropped_for_move());
+    assert!(!c.wants_redundant(), "only the driver can admit a probe");
+    c.handle_timeout(delivered + Duration::from_millis(4999));
+    assert_eq!(c.carrier(), Some(2));
+    c.handle_timeout(delivered + Duration::from_secs(5));
+    assert!(c.wants_attach(delivered + Duration::from_secs(5)));
+    assert_eq!(c.move_stats().relay_stall, 1);
+}
+
+fn promoted_download() -> (ClientSession, Instant) {
+    let start = Instant::now();
+    let mut c = active(start);
+    bind_spare(&mut c, start);
+    c.on_stall(c.gen(), start);
+    c.handle_timeout(start + Duration::from_secs(5));
+    let delivered = start + Duration::from_secs(6);
+    c.on_frame(
+        2,
+        Frame::Data {
+            offset: 0,
+            data: vec![1; 32],
+            pad: 0,
+        },
+        delivered,
+    )
+    .unwrap();
+    assert_eq!(c.recv_half().recv_offset(), 32);
+    (c, delivered)
+}
+
+#[test]
+fn old_control_loss_preserves_the_first_upload_budget_and_real_stalls() {
+    for hint_ms in [None, Some(400), Some(600)] {
+        let (mut c, delivered) = promoted_download();
+        if hint_ms == Some(400) {
+            c.on_stall(c.gen(), delivered + Duration::from_millis(400));
+        }
+        assert!(c.defer_control_loss(delivered + Duration::from_millis(500)));
+        if hint_ms == Some(600) {
+            c.on_stall(c.gen(), delivered + Duration::from_millis(600));
+        }
+        c.handle_timeout(delivered + Duration::from_secs(3));
+        assert_eq!(c.take_spare_dropped_for_move(), hint_ms.is_none());
+        let sent = delivered + Duration::from_millis(4900);
+        assert_eq!(c.write(b"a"), 1);
+        while c.poll_transmit(2, sent).is_some() {}
+        assert!(c.send_half().unacked());
+        c.handle_timeout(delivered + Duration::from_millis(4999));
+        assert_eq!(c.carrier(), Some(2));
+        c.handle_timeout(delivered + Duration::from_secs(5));
+        assert_eq!(c.carrier().is_none(), hint_ms.is_some());
+        if hint_ms.is_some() {
+            assert_eq!(c.move_stats().relay_stall, 2);
+        } else {
+            c.handle_timeout(sent + Duration::from_millis(4999));
+            assert_eq!(c.carrier(), Some(2));
+            c.handle_timeout(sent + Duration::from_secs(5));
+            assert!(c.carrier().is_none());
+            assert_eq!(c.move_stats().stall, 1);
+            assert_eq!(c.move_stats().relay_stall, 1);
+        }
     }
 }
 
@@ -481,6 +693,112 @@ fn an_acknowledged_request_can_wait_then_stall_on_a_new_burst() {
     assert_eq!(c.poll_timeout(), Some(due));
     c.handle_timeout(due);
     assert_eq!(c.move_stats().stall, 1);
+    assert!(c.carrier().is_none());
+}
+
+#[test]
+fn overseas_first_spare_ack_does_not_charge_idle_or_extend_silence() {
+    let start = Instant::now();
+    let mut c = client_class(start, 0);
+    c.attach(1, start);
+    while c.poll_transmit(1, start).is_some() {}
+    c.on_frame(1, opened(c.gen()), start).unwrap();
+    bind_spare(&mut c, start);
+    let sent = start + Duration::from_secs(30);
+    for i in 0..2 {
+        let now = sent + Duration::from_millis(i * 500);
+        assert_eq!(c.write(b"x"), 1);
+        while c.poll_transmit(1, now).is_some() {}
+        let ack = now + Duration::from_millis(40);
+        c.on_frame(
+            2,
+            Frame::Ack {
+                recv_offset: i + 1,
+                max_offset: 1 << 20,
+            },
+            ack,
+        )
+        .unwrap();
+        c.handle_timeout(ack);
+        assert_eq!(c.carrier(), Some(1));
+        assert_eq!(c.poll_timeout(), Some(sent + Duration::from_secs(1)));
+    }
+    c.handle_timeout(sent + Duration::from_secs(1));
+    assert_eq!(c.carrier(), Some(2));
+}
+
+#[test]
+fn overseas_control_loss_needs_recent_replacement_delivery_and_respects_silence() {
+    let start = Instant::now();
+    for fresh in [false, true] {
+        let mut c = client_class(start, 0);
+        c.attach(1, start);
+        while c.poll_transmit(1, start).is_some() {}
+        c.on_frame(1, opened(c.gen()), start).unwrap();
+        bind_spare(&mut c, start);
+        let swap = start + Duration::from_secs(3);
+        c.on_stall(c.gen(), swap);
+        assert_eq!(c.carrier(), Some(2));
+        assert!(!c.defer_control_loss(swap));
+        let data = |offset| Frame::Data {
+            offset,
+            data: vec![1],
+            pad: 0,
+        };
+        c.on_frame(2, data(0), swap).unwrap();
+        let dead = swap + Duration::from_millis(50);
+        assert!(c.defer_control_loss(dead));
+        c.handle_timeout(dead);
+        assert_eq!(c.redundant_carrier(), Some(1));
+        let at = if fresh {
+            dead + Duration::from_millis(20)
+        } else {
+            swap
+        };
+        c.on_frame_at(2, data(1), at, dead + Duration::from_millis(20))
+            .unwrap();
+        c.handle_timeout(swap + Duration::from_millis(999));
+        assert_eq!(c.carrier(), Some(2));
+        c.handle_timeout(swap + Duration::from_secs(1));
+        assert_eq!(c.carrier(), fresh.then_some(2));
+    }
+}
+
+#[test]
+fn overseas_bulk_can_swap_early_but_cannot_redial_early() {
+    let start = Instant::now();
+    let mut c = client_class(start, 0);
+    c.attach(1, start);
+    while c.poll_transmit(1, start).is_some() {}
+    c.on_frame(1, opened(c.gen()), start).unwrap();
+    bind_spare(&mut c, start);
+    let n = segue_session::INITIAL_CREDIT;
+    assert_eq!(c.write(&vec![3; n]), n);
+    while c.poll_transmit(1, start).is_some() {}
+    c.handle_timeout(start + Duration::from_millis(450));
+    assert_eq!(c.carrier(), Some(1));
+    let ack = start + Duration::from_millis(460);
+    c.on_frame(
+        1,
+        Frame::Ack {
+            recv_offset: n as u64,
+            max_offset: 1 << 20,
+        },
+        ack,
+    )
+    .unwrap();
+    assert_eq!(c.write(&vec![4; n]), n);
+    while c.poll_transmit(1, ack).is_some() {}
+    let due = ack + Duration::from_millis(400);
+    assert_eq!(c.poll_timeout(), Some(due));
+    c.handle_timeout(due - Duration::from_millis(1));
+    assert_eq!(c.carrier(), Some(1));
+    c.handle_timeout(due);
+    assert_eq!(c.carrier(), Some(2));
+    while c.poll_transmit(2, due).is_some() {}
+    c.handle_timeout(due + Duration::from_millis(999));
+    assert_eq!(c.carrier(), Some(2));
+    c.handle_timeout(due + Duration::from_secs(1));
     assert!(c.carrier().is_none());
 }
 

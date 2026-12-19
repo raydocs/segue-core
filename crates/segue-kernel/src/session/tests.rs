@@ -2837,8 +2837,7 @@ async fn spin_until(mut ready: impl FnMut() -> bool) {
     panic!("condition not met");
 }
 
-/// AI sessions dial a second carrier after OPENED and bind it. A non-AI
-/// session never does, and turning the switch off is the old one-dial path.
+/// By default only AI sessions dial a second carrier after OPENED.
 #[tokio::test(start_paused = true)]
 async fn an_ai_session_binds_a_standby_and_other_sessions_do_not() {
     let l = lab();
@@ -3111,11 +3110,7 @@ async fn no_standby_dials_while_disconnected_or_revoked() {
     assert_eq!(l.d.status().revoked, Some(code::REVOKED));
 }
 
-/// Under default Stage 2 duplication, a blackholed primary carrier still
-/// delivers 1024-byte SSE tokens through the bound standby immediately (< 2 s)
-/// before the 5 s `t_live_ai` swap fires, then swaps once `5 s` elapses.
-#[tokio::test(start_paused = true)]
-async fn ai_stage2_dup_delivers_through_blackhole_immediately_then_swaps() {
+async fn promoted_ai_download() -> (Lab, crate::dial::Stream, u64) {
     let l = lab_parts(Box::new(AllowAll), Some(endless_download()));
     l.d.set_exit("la").unwrap();
     let mut s = l.d.dial(Some("ai"), &site(), 443).await.unwrap();
@@ -3145,6 +3140,121 @@ async fn ai_stage2_dup_delivers_through_blackhole_immediately_then_swaps() {
     read_pattern(&mut s, &mut at, 1024 * 1024, Duration::from_secs(8)).await;
     assert!(l.d.standby_promotions.load(Ordering::Relaxed) >= 1);
     assert!(l.d.standby_swaps.load(Ordering::Relaxed) >= 1);
+    (l, s, at)
+}
+
+#[tokio::test(start_paused = true)]
+async fn ai_stage2_dup_delivers_through_blackhole_immediately_then_swaps() {
+    let (l, mut s, mut at) = promoted_ai_download().await;
+    // The control connection can fail well after the promoted carrier
+    // started delivering. A real route change must still force RESUME.
+    let controls = l.la_controls.load(Ordering::SeqCst);
+    let resumes = l.d.move_stats().resumes;
+    for (_, control, close) in l.la_holes.lock().unwrap().iter() {
+        if control.load(Ordering::SeqCst) {
+            close.send_replace(true);
+        }
+    }
+    read_pattern(&mut s, &mut at, 512 << 10, Duration::from_secs(5)).await;
+    assert!(l.la_controls.load(Ordering::SeqCst) > controls);
+    assert_eq!(l.d.move_stats().resumes, resumes);
+}
+
+#[tokio::test(start_paused = true)]
+async fn promoted_download_recovers_when_both_paths_and_control_go_silent() {
+    let (l, mut s, mut at) = promoted_ai_download().await;
+    let resumes = l.d.move_stats().resumes;
+    l.blackhole_la(true);
+    // By the control timeout the last successful delivery is stale. No
+    // upstream write or additional STALL can rescue this download.
+    read_pattern(&mut s, &mut at, 128 << 10, Duration::from_secs(14)).await;
+    assert!(l.d.move_stats().resumes > resumes);
+    assert_eq!(l.la_sites.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn immediate_control_eof_and_lost_stall_recover_a_promoted_download() {
+    for pressure in [false, true] {
+        lost_stall_recovery(pressure).await;
+    }
+}
+
+async fn lost_stall_recovery(pressure: bool) {
+    use segue_session::pool::{Grant, Tier, BLOCK};
+    let (l, mut s, mut at) = promoted_ai_download().await;
+    let resumes = l.d.move_stats().resumes;
+    let dials = l.d.standby_dials.load(Ordering::Relaxed);
+    l.blackhole_la(false);
+    l.la_up.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let held = pressure.then(|| {
+        let pool = &l.d.pool;
+        let free = pool.limit(Tier::Elastic) - pool.used_blocks();
+        Grant::fixed_in(pool, free * BLOCK, Tier::Elastic).unwrap()
+    });
+    for (_, control, close) in l.la_holes.lock().unwrap().iter() {
+        if control.load(Ordering::SeqCst) {
+            close.send_replace(true);
+        }
+    }
+    // The relay runs out of live carriers before control can reconnect.
+    // Only new dials recover; the old sockets keep swallowing bytes.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(l.d.pool.under_pressure(), pressure);
+    assert_eq!(
+        l.d.standby_dials.load(Ordering::Relaxed) - dials,
+        u64::from(!pressure)
+    );
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert_eq!(l.d.move_stats().resumes, resumes);
+    drop(held);
+    l.la_up.store(true, Ordering::SeqCst);
+    read_pattern(&mut s, &mut at, 128 << 10, Duration::from_secs(5)).await;
+    assert!(l.d.move_stats().resumes > resumes);
+    assert_eq!(l.la_sites.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn network_change_wins_over_coalesced_control_loss_in_either_order() {
+    for dead_first in [true, false] {
+        let (l, mut s, mut at) = promoted_ai_download().await;
+        let resumes = l.d.move_stats().resumes;
+        let dead = || l.d.channels[0].epoch.send_modify(|_| {});
+        // No yield between notifications: the driver sees a single watch update.
+        if dead_first {
+            dead();
+            l.d.on_network_change();
+        } else {
+            l.d.on_network_change();
+            dead();
+        }
+        read_pattern(&mut s, &mut at, 64 << 10, Duration::from_secs(1)).await;
+        assert_eq!(l.d.move_stats().resumes, resumes + 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn revoked_while_promoted_download_is_silent_after_control_loss() {
+    let (l, mut s, _) = promoted_ai_download().await;
+    l.blackhole_la(false);
+    let resumes = l.d.move_stats().resumes;
+    l.d.channels[0].epoch.send_modify(|_| {});
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    l.la_ctrl
+        .send(RelayCtrl::ResetDevice {
+            device: 0,
+            close_code: code::REVOKED,
+        })
+        .await
+        .unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(1), s.read_to_end(&mut Vec::new()))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+    assert_eq!(l.d.status().revoked, Some(code::REVOKED));
+    assert_eq!(l.d.move_stats().resumes, resumes);
+    assert!(l.d.dial(Some("ai"), &site(), 443).await.is_err());
 }
 
 /// Standby dials route through `Exit::redundant_carrier` when configured and
@@ -3597,6 +3707,165 @@ fn ladder_status(d: &KernelDialer) -> (usize, &'static str, u64, u64) {
 /// One exit `la` with carriers r, h, x to la's relay.
 fn ladder_lab() -> (Lab, Arc<LadderEngine>, KernelDialer) {
     ladder_with(lab())
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_standby_dial_cannot_restore_a_failed_exit_before_or_after_bind_timeout() {
+    let (l, engine, _) = ladder_lab();
+    let mut d = l.d;
+    d.engine = engine.clone();
+    d.exits[0].redundant_carrier = Some("h".into());
+    d.routes = SegueRoutes::with_standby(
+        b"ticket".to_vec(),
+        [("stream".into(), EXIT_OVERSEAS, Some(true))],
+    );
+    // Only the spare will complete its dial without a working relay.
+    engine.dead.lock().unwrap().insert("h");
+    *engine.dead_dial_delay.lock().unwrap() = Duration::from_millis(200);
+    let stream = d.dial(Some("stream"), &site(), 443).await.unwrap();
+    spin_until(|| d.standby_dials() == 1 && l.la_controls.load(Ordering::SeqCst) == 1).await;
+    assert!(engine.held.lock().unwrap().is_empty());
+    assert_eq!(d.posture(), Posture::Connected);
+    engine.blocked.lock().unwrap().insert("reality-la");
+    assert!((d.connector(0))().await.is_err());
+    let snapshot = || {
+        let mut st = d.state.lock().unwrap();
+        let h = &st.health[0];
+        (
+            h.last_fail,
+            h.ks.posture(),
+            h.fail_marks,
+            st.pick(),
+            st.posture(),
+        )
+    };
+    let failed = snapshot();
+    assert!(failed.0.is_some());
+    assert_eq!(
+        failed,
+        (failed.0, Posture::Reconnecting, 1, 1, Posture::Connecting)
+    );
+    spin_until(|| !engine.held.lock().unwrap().is_empty()).await;
+    assert_eq!(d.standby_bound(), 0);
+    assert_eq!(d.standby_lost.load(Ordering::Relaxed), 0);
+    let unbound = snapshot();
+    tokio::time::sleep(Config::default().timing.t_attach + Duration::from_millis(50)).await;
+    assert_eq!(d.standby_lost.load(Ordering::Relaxed), 1);
+    assert_eq!(d.standby_bound(), 0);
+    assert_eq!(d.standby_promotions(), 0);
+    assert_eq!([unbound, snapshot()], [failed; 2]);
+
+    // A normal primary dial still restores the exit.
+    engine.blocked.lock().unwrap().remove("reality-la");
+    let _primary = (d.connector(0))().await.unwrap();
+    assert_eq!(
+        snapshot(),
+        (None, Posture::Connected, 1, 0, Posture::Connected)
+    );
+    roundtrip(stream).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn overseas_standby_is_per_route_and_binds_before_any_application_data() {
+    let (l, engine, mut d) = ladder_lab();
+    d.routes = SegueRoutes::with_standby(
+        b"ticket".to_vec(),
+        [
+            ("stream".into(), EXIT_OVERSEAS, Some(true)),
+            ("ordinary".into(), EXIT_OVERSEAS, None),
+        ],
+    );
+    assert!(
+        l.d.standby_ctl(0, &d.routes["stream"]).is_none(),
+        "single path"
+    );
+    let ordinary = d.dial(Some("ordinary"), &site(), 443).await.unwrap();
+    roundtrip(ordinary).await;
+    assert_eq!(d.standby_dials(), 0);
+
+    engine.blocked.lock().unwrap().insert("h");
+    let mut stream = d.dial(Some("stream"), &site(), 443).await.unwrap();
+    spin_until(|| d.standby_lost.load(Ordering::Relaxed) == 1).await;
+    assert_eq!(d.standby_bound(), 0);
+    assert_eq!(d.fail_marks(0), 0);
+    engine.blocked.lock().unwrap().remove("h");
+    spin_until(|| d.standby_bound() == 1).await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(d.standby_dials(), 2);
+    assert_eq!(d.standby_promotions(), 0);
+    assert_eq!(d.move_stats().resumes, 0);
+    assert_eq!(d.state.lock().unwrap().ai_pin, None);
+    assert_eq!(ladder_status(&d), (0, "reality", 0, 0));
+    let payload: Vec<u8> = (0..65536).map(|i| (i % 251) as u8).collect();
+    let mut echoed = vec![0; payload.len()];
+    let (mut rx, mut tx) = tokio::io::split(&mut stream);
+    tokio::try_join!(tx.write_all(&payload), rx.read_exact(&mut echoed)).unwrap();
+    assert_eq!(echoed, payload);
+    assert_eq!(d.standby_promotions(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn overseas_standby_survives_thinking_and_takes_over_a_stalled_download() {
+    let go = Arc::new(AtomicBool::new(false));
+    let (l, _, mut d) = ladder_with(lab_parts(
+        Box::new(AllowAll),
+        Some(site_on_cue(go.clone(), 8192)),
+    ));
+    d.routes = SegueRoutes::with_standby(
+        b"ticket".to_vec(),
+        [("stream".into(), EXIT_OVERSEAS, Some(true))],
+    );
+    let mut stream = d.dial(Some("stream"), &site(), 443).await.unwrap();
+    assert_eq!(stream.read_u8().await.unwrap(), 7);
+    spin_until(|| d.standby_bound() == 1 && l.la_controls.load(Ordering::SeqCst) == 1).await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(d.standby_promotions(), 0);
+    assert_eq!(d.move_stats().resumes, 0);
+    {
+        let holes = l.la_holes.lock().unwrap();
+        let mut data = holes
+            .iter()
+            .filter(|(_, ctrl, _)| !ctrl.load(Ordering::SeqCst));
+        let primary = data.next().unwrap();
+        assert_eq!(data.count(), 1);
+        primary.0.store(true, Ordering::SeqCst);
+    }
+    let start = tokio::time::Instant::now();
+    go.store(true, Ordering::SeqCst);
+    let mut body = [0; 8192];
+    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut body))
+        .await
+        .unwrap()
+        .unwrap();
+    eprintln!(
+        "overseas downlink after primary loss: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(body, [7; 8192]);
+    spin_until(|| d.standby_promotions() == 1).await;
+    assert_eq!(d.standby_dials(), 1);
+    assert_eq!(d.move_stats().resumes, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn standby_uses_a_distinct_fallback_without_moving_the_primary() {
+    let (_l, engine, d) = ladder_lab();
+    engine.blocked.lock().unwrap().insert("r");
+    let standby = d.standby_ctl(0, &d.routes["ai"]).unwrap();
+    let _stream = (standby.connect)().await.unwrap();
+    assert_eq!(ladder_status(&d), (0, "reality", 0, 0));
+    engine.blocked.lock().unwrap().insert("h");
+    assert!((standby.connect)().await.is_err());
+    assert_eq!(d.fail_marks(0), 0);
+    assert_eq!(ladder_status(&d), (0, "reality", 0, 0));
+
+    engine.blocked.lock().unwrap().remove("r");
+    let stream = d.dial(Some("ai"), &site(), 443).await.unwrap();
+    spin_until(|| d.standby_lost.load(Ordering::Relaxed) > 0).await;
+    roundtrip(stream).await;
+    assert_eq!(d.fail_marks(0), 0);
+    assert_eq!(d.move_stats().resumes, 0);
+    assert_eq!(ladder_status(&d), (0, "reality", 0, 0));
 }
 
 fn ladder_with(l: Lab) -> (Lab, Arc<LadderEngine>, KernelDialer) {
