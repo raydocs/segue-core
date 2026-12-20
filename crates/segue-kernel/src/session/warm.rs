@@ -28,7 +28,12 @@ use tokio::time::Instant;
 /// How long a parked carrier is offered.
 pub(crate) const TTL: Duration = Duration::from_secs(30);
 /// How long after the exit's last use carriers are still dialed ahead.
-pub(crate) const WINDOW: Duration = Duration::from_secs(180);
+/// An AI chat often waits minutes between prompts, and Node clients drop
+/// idle keep-alive connections after seconds, so the next prompt is a new
+/// session: with 3 minutes here, one sent 200 s after the last paid the
+/// full REALITY handshake again (690 ms against 350 ms at 180 ms RTT).
+/// Each parked carrier costs one TCP+TLS dial per [`TTL`].
+pub(crate) const WINDOW: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
 pub(crate) struct Warm {
