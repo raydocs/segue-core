@@ -99,6 +99,36 @@ p99 is the worst stream's. TTFB is in ms over SOCKS.
 - With `DEST=www.microsoft.com:443` over this machine's link, each REALITY
   handshake waited about 600 ms for the dest's ServerHello.
 
+## First request after an idle gap (`idle.py`)
+
+A chat client sends its next prompt after the user has read the answer,
+often minutes later, and Node clients drop idle keep-alive connections after
+a few seconds, so that prompt is a new session. `idle.py` keeps one kernel
+per carrier running, waits each gap, and times the first event of a new AI
+flow:
+
+```sh
+cd $LAB/run && python3 /path/to/lab/ai-stream/idle.py --kernel <segue-kernel> \
+  --base kernel-base.json --carriers carriers.json --gaps 5 45 200 400
+```
+
+Result 2026-12-20 (lab, 180 ms RTT, 0 % loss, `main` at `215045f` against
+dialing ahead for 10 minutes after the exit's last use instead of 3; two
+samples per cell, TTFB in ms over SOCKS; at 5 and 45 s both builds are
+within 20 ms, before shown):
+
+| carrier | 5 s | 45 s | 200 s before / after | 400 s before / after |
+|---|---:|---:|---:|---:|
+| REALITY-TCP | 350, 341 | 341, 341 | **687, 691** / 346, 353 | **668, 687** / 348, 352 |
+| Hysteria 2 | 349, 349 | 335, 334 | 342, 350 / 352, 355 | 370, 359 / 338, 353 |
+| XHTTP-H2-REALITY | 353, 335 | 334, 334 | 359, 338 / 346, 357 | **686, 696** / 342, 348 |
+| XHTTP-H3-TLS | 348, 341 | 346, 336 | 376, 359 / 381, 364 | **589**, 347 / 405, 352 |
+
+After 3 idle minutes REALITY-TCP paid TCP and TLS again; after about 5 the
+multiplexed XHTTP connections had closed too. A parked carrier refreshed
+every 30 s also keeps the multiplexed connection under it open. Past
+10 minutes the first prompt pays the handshake as before.
+
 ## Carrier ladder (`ladder.py`)
 
 One exit with three carriers to the same relay, REALITY Vision, then
