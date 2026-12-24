@@ -174,6 +174,10 @@ datagram flow as well as on the reliable carrier. RST stays on the reliable
 carrier only, so a reordered datagram cannot reset a live session.
 OPEN, RESUME and bulk DATA are not duplicated.
 
+As built, a frame over 1 KiB counts as bulk only when more than 8 KiB would be
+unacknowledged with it. Below that it is a token backlog and goes out in 1 KiB
+slices, under the same rate cap.
+
 ## 6. When, and the cap
 
 On for `EXIT_AI` only, frames ≤ 1 KiB, downlink tokens first (S2), uplink
@@ -210,6 +214,12 @@ across a few retx intervals while the reliable offset is still moving.
 The timeout length is an assumption (§8); the blackout duration is not.
 A later probe may turn the accelerator back on. Nothing in §2.7's stall
 swap changes.
+
+The reverse case, TCP silent and UDP alive: the relay's `t_live` still marks the
+session DETACHED and still tells the client, but while the old carrier is open
+and UDP answers, new bytes keep going out on both. With no reliable progress to
+compare with, UDP counts as dead after 1 s of silence or the retransmit
+intervals above, whichever is longer. The client's re-attach ends it, as before.
 
 ## 8. Stages
 

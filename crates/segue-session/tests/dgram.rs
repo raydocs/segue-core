@@ -1175,6 +1175,99 @@ fn s2_udp_blackout_pauses_and_probe_recovers() {
     assert_eq!(received, sent + 13);
 }
 
+/// A bound downlink session whose TCP carrier then stops delivering in both
+/// directions without closing.
+fn sim_with_dead_tcp(seed: u64) -> (SimPair, [u8; 16]) {
+    let cfg = Config {
+        dgram: DgramConfig::for_ai_default(),
+        ..Config::default()
+    };
+    let mut sim = SimPair::new(
+        seed,
+        segue_session::EXIT_CLASS_AI,
+        cfg,
+        LossKind::Clean,
+        LossKind::Clean,
+        2,
+    );
+    let sid = sim.client.session_id();
+    sim.wait_bound(&sid, 2);
+    sim.tcp_c2r.loss = PathLoss::new(seed, LossKind::DropAll);
+    sim.tcp_r2c.loss = PathLoss::new(seed, LossKind::DropAll);
+    (sim, sid)
+}
+
+/// Run for `dur` in 5 ms steps, writing a 30-byte token to the downlink every
+/// 20 ms if `tokens`. Returns the bytes written and the bytes read.
+fn run_downlink(sim: &mut SimPair, sid: &[u8; 16], dur: Duration, tokens: bool) -> (usize, usize) {
+    let (mut wrote, mut read) = (0, 0);
+    let mut sink = vec![0u8; 16 * 1024];
+    for step in 0..dur.as_millis() / 5 {
+        if tokens && step % 4 == 0 {
+            wrote += sim.relay.site_data(sid, &[0x5a; 30]);
+        }
+        sim.flush_once();
+        read += sim.client.read(&mut sink, sim.now);
+        sim.now += Duration::from_millis(5);
+    }
+    (wrote, read)
+}
+
+#[test]
+fn udp_keeps_carrying_after_the_relay_gives_the_tcp_carrier_up() {
+    let (mut sim, sid) = sim_with_dead_tcp(21);
+    let (mut wrote, mut read) = (0, 0);
+    let mut worst = 0;
+    for _ in 0..120 {
+        let (w, r) = run_downlink(&mut sim, &sid, Duration::from_millis(100), true);
+        wrote += w;
+        read += r;
+        worst = worst.max(wrote - read);
+    }
+    // Twelve seconds, past `t_live_ai`: the carrier is given up for dead ...
+    assert_eq!(sim.relay.state(&sid), Some(SessionState::Detached));
+    // ... and the stream never fell more than 300 ms behind.
+    assert!(worst <= 15 * 30, "the stream fell {worst} bytes behind");
+
+    // With UDP silent as well the relay stops, apart from probes.
+    sim.udp_blackhole = true;
+    run_downlink(&mut sim, &sid, Duration::from_secs(3), true);
+    let quiet = sim.relay.dgram_stats(&sid).unwrap();
+    assert_eq!(quiet.blackout_pauses, 1);
+    run_downlink(&mut sim, &sid, Duration::from_secs(5), true);
+    let later = sim.relay.dgram_stats(&sid).unwrap();
+    assert!(later.tx_packets <= quiet.tx_packets + 1, "{later:?}");
+}
+
+#[test]
+fn a_burst_of_lost_frames_is_repaired_together() {
+    let (mut sim, sid) = sim_with_dead_tcp(22);
+    // Thirty tokens leave back to back, in a frame each, and are all lost.
+    sim.udp_blackhole = true;
+    for _ in 0..30 {
+        assert_eq!(sim.relay.site_data(&sid, &[0x5a; 30]), 30);
+        sim.flush_once();
+    }
+    sim.udp_blackhole = false;
+    // Repairing them one per retransmit interval would take two seconds.
+    let (_, read) = run_downlink(&mut sim, &sid, Duration::from_millis(600), false);
+    assert_eq!(read, 30 * 30);
+}
+
+#[test]
+fn a_small_backlog_in_one_frame_goes_over_udp() {
+    let (mut sim, sid) = sim_with_dead_tcp(23);
+    let backlog = vec![0x5a; 6 * 1024];
+    assert_eq!(sim.relay.site_data(&sid, &backlog), backlog.len());
+    let (wrote, read) = run_downlink(&mut sim, &sid, Duration::from_millis(1500), true);
+    // The last tokens may still be in flight.
+    assert!(
+        read + 10 * 30 >= backlog.len() + wrote,
+        "{read} of {} bytes arrived",
+        backlog.len() + wrote
+    );
+}
+
 #[test]
 fn s2_resume_rebinds_and_rejects_old_nonce() {
     let cfg = Config {

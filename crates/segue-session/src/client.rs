@@ -2211,7 +2211,9 @@ impl ClientSession {
         put(self.recv.idle_deadline());
         if self.confirmed {
             if let Some(d) = &self.dgram {
-                put(d.accel.next_deadline(acked, usize::from(d.active_flows)));
+                put(d
+                    .accel
+                    .next_deadline(acked, usize::from(d.active_flows), true));
                 if d.accel.bound {
                     for f in 0..usize::from(d.active_flows) {
                         if !d.flow_confirmed[f] {
@@ -2334,7 +2336,7 @@ impl ClientSession {
             let acked = self.send.acked();
             if let Some(d) = self.dgram.as_mut() {
                 d.accel
-                    .handle_timeout(now, acked, usize::from(d.active_flows));
+                    .handle_timeout(now, acked, usize::from(d.active_flows), true);
                 if d.accel.bound {
                     let retx = d.accel.retx_after();
                     for f in 0..usize::from(d.active_flows) {

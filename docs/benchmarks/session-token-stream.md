@@ -865,10 +865,43 @@ per datagram; TCP is payload only, so the ratio overstates the UDP cost a bit.
 
 - The median delay on `cn163-peak` falls from seconds to the path's own delay,
   and there are fewer stalls. Multi-second stalls remain in some runs.
-- A trace of four such peak runs shows one cause: after a pause the backlog
-  leaves in one frame over `max_frame_bytes` (1024), which is not sent over
-  UDP, and nothing after it is either until the TCP carrier delivers it. In
-  one run that held the stream for 5 s. The pause before it is not explained.
-- After a re-attach the accelerator is off until it is bound again, over TCP.
+- The next section traces those stalls and measures the fix.
 - This is a model of TCP recovery and of two independent UDP paths on
   loopback. It says nothing about UDP throttling on a real path.
+
+### After the stall fixes
+
+Traces of the peak runs above showed that UDP itself was silent during the long
+stalls, for three reasons, now changed:
+
+- The relay marked the session DETACHED once TCP had made no progress for
+  `t_live_ai` (5 s) and then sent nothing on UDP either. It now goes on while
+  UDP answers and the TCP carrier is still open.
+- A retransmission repaired one lost frame per interval, and a frame older than
+  the newest 64 was no longer repaired at all. It now fills the datagram with
+  overdue frames and tracks 256.
+- A frame over 1024 bytes stopped UDP until TCP delivered it, even when it was
+  only queued tokens. Up to 8 KiB in flight now goes over UDP in slices.
+
+Same harness and seeds, same date:
+
+| profile | arm | runs | delay p50 ms | delay p99 ms, median (range) | worst ms | stalls >300 ms / >1 s, all runs | TCP kB | UDP kB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| rtt170 | default + 1 UDP path | 1 | 86 | 88 (88–88) | 89 | 0 / 0 | 129 | 415 |
+| rtt170 | default + 2 UDP paths | 1 | 85 | 88 (88–88) | 89 | 0 / 0 | 129 | 626 |
+| cn163-offpeak | default + 1 UDP path | 6 | 87 | 204 (129–291) | 613 | 5 / 0 | 71 | 415 |
+| cn163-offpeak | default + 2 UDP paths | 6 | 85 | 92 (91–151) | 451 | 1 / 0 | 69 | 621 |
+| cn163-peak | default + 1 UDP path | 6 | 88 | 358 (347–861) | 1009 | 14 / 0 | 55 | 421 |
+| cn163-peak | default + 2 UDP paths | 6 | 86 | 264 (92–1002) | 1272 | 8 / 0 | 54 | 605 |
+
+Peak seeds 7–12, not used while fixing, with 2 UDP paths:
+
+| build | delay p50 ms | delay p99 ms, median (range) | worst ms | stalls >300 ms / >1 s, all runs |
+|---|---:|---:|---:|---:|
+| before | 86 | 3791 (1066–12084) | 12384 | 11 / 9 |
+| after | 86 | 326 (302–2570) | 2870 | 7 / 2 |
+
+Both remaining stalls over 1 s, and most of the shorter ones, are re-attaches:
+the client takes no datagrams from the moment it gives the old TCP carrier up
+until the new one is confirmed, which is a round trip at best and seconds when
+that exchange is lost.

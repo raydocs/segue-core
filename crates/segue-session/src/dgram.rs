@@ -6,8 +6,11 @@
 //! - Mirrors small frames (`<= max_frame_bytes`) across up to `K=2` UDP flows,
 //!   piggybacking up to `N=2` unacked small frames per datagram (`N=4` when
 //!   `K=1`), bounded by [`DGRAM_MAX_BYTES`] (`1200 B`).
-//! - Never duplicates bulk frames (`> max_frame_bytes`); waits for bulk
-//!   acknowledgement (`bulk_barrier`) so bulk tails never leap ahead.
+//! - Never duplicates bulk: a frame over `max_frame_bytes` goes over UDP, in
+//!   slices, only while at most [`BACKLOG_FRAMES`] such frames' worth of bytes
+//!   are unacknowledged (tokens that queued up behind a pause). Past that it
+//!   waits for the acknowledgement (`bulk_barrier`) so bulk tails never leap
+//!   ahead.
 //! - Enforces hard TX byte/packet rate caps with `N`-first then `K` shedding.
 //! - Pauses UDP emission upon blackout (zero UDP progress across several
 //!   retransmission intervals while the reliable carrier advances) and probes
@@ -26,7 +29,12 @@ pub const DGRAM_HEADER_BYTES: usize = 36;
 /// Fixed body preamble: `pkt_type (1) + flags (1) + count (1)`.
 pub const DGRAM_BODY_HEADER_BYTES: usize = 3;
 const DGRAM_MAX_SACKS: usize = 16;
-const DGRAM_MAX_TRACKED: usize = 64;
+/// Five seconds of a 50 frame/s token stream. A frame that falls out of the
+/// tracked set is repaired by the reliable carrier only.
+const DGRAM_MAX_TRACKED: usize = 256;
+/// Unacknowledged bytes still taken for a token backlog rather than bulk, in
+/// units of `max_frame_bytes` (the same bound as `DupQueue::seed_inflight`).
+const BACKLOG_FRAMES: u64 = 8;
 const DGRAM_MAX_RETX: u32 = 16;
 const DGRAM_MAX_FIN_RETX: u8 = 4;
 
@@ -39,6 +47,8 @@ pub const FLAG_BIND: u8 = 0x02;
 
 const RETX_MIN: Duration = Duration::from_millis(60);
 const RETX_MAX: Duration = Duration::from_secs(1);
+/// Shortest silence after a transmission that counts as a dead UDP path.
+const UDP_DEAD_MIN: Duration = Duration::from_secs(1);
 const SRTT_MIN: Duration = Duration::from_millis(10);
 const SRTT_MAX: Duration = Duration::from_secs(2);
 
@@ -400,7 +410,8 @@ impl TrackedFrame {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WaveKind {
     New,
-    Retx(u64),
+    /// The oldest overdue frame and how many overdue frames fit beside it.
+    Retx(u64, usize),
 }
 
 #[derive(Debug)]
@@ -614,6 +625,13 @@ impl DgramAccel {
         if end <= acked {
             return;
         }
+        if len > self.cfg.max_frame_bytes
+            && acked >= self.bulk_barrier
+            && self.is_backlog(acked, end)
+        {
+            self.track_backlog(offset.max(acked), end, now);
+            return;
+        }
         if len > self.cfg.max_frame_bytes {
             self.bulk_barrier = self.bulk_barrier.max(end);
             self.wave_due = None;
@@ -635,19 +653,60 @@ impl DgramAccel {
         {
             return;
         }
+        self.track(start, slice_len, now, now + self.retx_after());
+        if self.bound && !self.paused && active_flows > 0 {
+            self.wave_due = Some(WaveKind::New);
+        }
+    }
+
+    fn track(&mut self, offset: u64, len: usize, now: Instant, next_retx: Instant) {
         if self.unacked.len() == DGRAM_MAX_TRACKED {
             self.unacked.pop_front();
         }
         self.unacked.push_back(TrackedFrame {
-            offset: start,
-            len: slice_len,
+            offset,
+            len,
             first_sent: now,
-            next_retx: now + self.retx_after(),
+            next_retx,
             retx_count: 0,
             sacked: false,
         });
-        if self.bound && !self.paused && active_flows > 0 {
-            self.wave_due = Some(WaveKind::New);
+    }
+
+    fn is_backlog(&self, acked: u64, end: u64) -> bool {
+        end.saturating_sub(acked) <= BACKLOG_FRAMES * self.cfg.max_frame_bytes as u64
+    }
+
+    /// Track `[offset, end)` in slices that are due at once: a new wave only
+    /// carries the newest frames, the retransmit timer carries all of them.
+    fn track_backlog(&mut self, mut offset: u64, end: u64, now: Instant) {
+        while offset < end {
+            let len = (end - offset).min(self.cfg.max_frame_bytes.max(1) as u64);
+            self.track(offset, len as usize, now, now);
+            offset += len;
+        }
+    }
+
+    /// Whether UDP can carry the session on its own for now: the path is bound
+    /// and has not gone quiet.
+    pub fn carrying(&self) -> bool {
+        self.bound && !self.paused
+    }
+
+    /// When the UDP path counts as dead, if nothing arrives on it. With the
+    /// reliable carrier up that needs reliable progress to compare with;
+    /// without it, silence alone decides, after at least [`UDP_DEAD_MIN`].
+    fn blackout_at(&self, reliable_up: bool) -> Option<Instant> {
+        let quiet = self
+            .retx_after()
+            .saturating_mul(self.cfg.blackout_retx_intervals);
+        let since = self.tx_without_rx_since?;
+        if !reliable_up {
+            Some(since + quiet.max(UDP_DEAD_MIN))
+        } else if self.reliable_progressed_since_tx {
+            Some(since + quiet)
+        } else {
+            None
         }
     }
 
@@ -675,11 +734,15 @@ impl DgramAccel {
         if !self.bound || self.paused || avail == 0 {
             return;
         }
-        let base_n = self.cfg.piggyback_for(avail);
+        let mut base_n = self.cfg.piggyback_for(avail);
         let mut selected: Vec<(u64, usize)> = Vec::with_capacity(base_n);
         let mut include_tail_after_overdue: Option<usize> = None;
 
-        if let WaveKind::Retx(target_off) = kind {
+        if let WaveKind::Retx(target_off, overdue) = kind {
+            // Every overdue frame that fits goes in this packet. One frame a
+            // round trip cannot repair a burst: later holes would wait their
+            // turn while the stream grows behind them.
+            base_n = base_n.max(overdue);
             // Ensure the overdue unsacked anchor item is included first.
             if let Some((idx, it)) = self
                 .unacked
@@ -690,6 +753,18 @@ impl DgramAccel {
                 if let Some(pair) = send.range_unacked_len(it.offset, it.len) {
                     selected.push(pair);
                     include_tail_after_overdue = Some(idx);
+                }
+            }
+        }
+        if let (WaveKind::Retx(_, overdue), Some(anchor)) = (kind, include_tail_after_overdue) {
+            // `handle_timeout` just stamped these with the same deadline.
+            let stamped = self.unacked[anchor].next_retx;
+            for it in self.unacked.iter().skip(anchor + 1) {
+                if selected.len() >= overdue {
+                    break;
+                }
+                if !it.sacked && it.next_retx == stamped {
+                    selected.extend(send.range_unacked_len(it.offset, it.len));
                 }
             }
         }
@@ -731,7 +806,7 @@ impl DgramAccel {
 
         // Compute exact packet sizes for candidate subsets `n = 1..=selected.len()`
         // where subset `n` always prefers newest entries (and keeps overdue anchor if Retx).
-        let is_retx = matches!(kind, WaveKind::Retx(_));
+        let is_retx = matches!(kind, WaveKind::Retx(..));
         let anchor_off = if is_retx {
             include_tail_after_overdue.and_then(|idx| self.unacked.get(idx).map(|x| x.offset))
         } else {
@@ -1008,7 +1083,12 @@ impl DgramAccel {
         self.parked_fin
     }
 
-    pub fn next_deadline(&self, acked: u64, active_flows: usize) -> Option<Instant> {
+    pub fn next_deadline(
+        &self,
+        acked: u64,
+        active_flows: usize,
+        reliable_up: bool,
+    ) -> Option<Instant> {
         if !self.bound || active_flows == 0 {
             return None;
         }
@@ -1018,12 +1098,14 @@ impl DgramAccel {
         let mut earliest: Option<Instant> = None;
         let mut put = |x: Instant| earliest = Some(earliest.map_or(x, |cur| cur.min(x)));
 
-        if let Some(it) = self
+        if let Some(due) = self
             .unacked
             .iter()
-            .find(|it| !it.sacked && it.retx_count < DGRAM_MAX_RETX && it.end() > acked)
+            .filter(|it| !it.sacked && it.retx_count < DGRAM_MAX_RETX && it.end() > acked)
+            .map(|it| it.next_retx)
+            .min()
         {
-            put(it.next_retx);
+            put(due);
         }
         if let Some(f) = self.fin_offset {
             if acked <= f {
@@ -1032,18 +1114,19 @@ impl DgramAccel {
                 }
             }
         }
-        if self.reliable_progressed_since_tx {
-            if let Some(since) = self.tx_without_rx_since {
-                put(since
-                    + self
-                        .retx_after()
-                        .saturating_mul(self.cfg.blackout_retx_intervals));
-            }
+        if let Some(at) = self.blackout_at(reliable_up) {
+            put(at);
         }
         earliest
     }
 
-    pub fn handle_timeout(&mut self, now: Instant, acked: u64, active_flows: usize) {
+    pub fn handle_timeout(
+        &mut self,
+        now: Instant,
+        acked: u64,
+        active_flows: usize,
+        reliable_up: bool,
+    ) {
         self.prune_acked(acked);
         if !self.bound || active_flows == 0 {
             return;
@@ -1055,36 +1138,34 @@ impl DgramAccel {
             }
             return;
         }
-        if self.reliable_progressed_since_tx {
-            let threshold = self
-                .retx_after()
-                .saturating_mul(self.cfg.blackout_retx_intervals);
-            if self
-                .tx_without_rx_since
-                .is_some_and(|s| now >= s + threshold)
-            {
-                self.paused = true;
-                self.next_probe = Some(now + self.cfg.blackout_probe_interval);
-                self.wave_due = None;
-                self.planned_data[0].clear();
-                self.planned_data[1].clear();
-                self.fin_pending = [false; 2];
-                self.stats.blackout_pauses += 1;
-                return;
-            }
+        if self.blackout_at(reliable_up).is_some_and(|at| now >= at) {
+            self.paused = true;
+            self.next_probe = Some(now + self.cfg.blackout_probe_interval);
+            self.wave_due = None;
+            self.planned_data[0].clear();
+            self.planned_data[1].clear();
+            self.fin_pending = [false; 2];
+            self.stats.blackout_pauses += 1;
+            return;
         }
 
         let retx_after = self.retx_after();
-        let mut oldest_overdue: Option<u64> = None;
+        let mut oldest_overdue: Option<(u64, usize)> = None;
+        let mut room = DGRAM_MAX_BYTES - DGRAM_HEADER_BYTES - DGRAM_BODY_HEADER_BYTES;
         for it in &mut self.unacked {
             if !it.sacked && it.retx_count < DGRAM_MAX_RETX && now >= it.next_retx {
+                // The rest stays due and takes the next packet.
+                let Some(left) = room.checked_sub(entry_wire_len(it.offset, it.len)) else {
+                    break;
+                };
+                room = left;
                 it.retx_count += 1;
                 it.next_retx = now + retx_after;
-                oldest_overdue.get_or_insert(it.offset);
+                oldest_overdue.get_or_insert((it.offset, 0)).1 += 1;
             }
         }
-        if let Some(off) = oldest_overdue {
-            self.wave_due = Some(WaveKind::Retx(off));
+        if let Some((off, n)) = oldest_overdue {
+            self.wave_due = Some(WaveKind::Retx(off, n));
         }
 
         if let Some(f) = self.fin_offset {

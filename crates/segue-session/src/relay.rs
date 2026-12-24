@@ -233,6 +233,29 @@ struct Session {
     promoted_in_gen: bool,
 }
 
+impl Session {
+    /// The UDP path still answers while the reliable carrier is open but has
+    /// stopped moving. The peer accepts datagrams of this generation until it
+    /// re-attaches, so there is no reason to hold tokens back until then.
+    fn dgram_carries(&self) -> bool {
+        self.carrier.is_some()
+            && self
+                .dgram
+                .as_ref()
+                .is_some_and(|d| d.accel.carrying() && d.peer_count() > 0)
+    }
+
+    /// DETACHED, with no path left to send new data on.
+    fn silent(&self) -> bool {
+        self.state == SessionState::Detached && !self.dgram_carries()
+    }
+
+    /// Whether the accelerator's timers run: a paused one keeps probing.
+    fn dgram_timed(&self) -> bool {
+        self.connected && (self.state == SessionState::Active || self.carrier.is_some())
+    }
+}
+
 // Manual so the resume secret never reaches a log.
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1564,7 +1587,7 @@ impl RelayTable {
             self.check_done(&sid, now);
             return true;
         }
-        if s.state == SessionState::Detached {
+        if s.silent() {
             return false;
         }
         if s.send.has_sendable() && !s.send.unacked() {
@@ -1847,7 +1870,7 @@ impl RelayTable {
             let Some(s) = sessions.get_mut(&sid) else {
                 continue;
             };
-            if !s.connected || s.state == SessionState::Detached {
+            if !s.dgram_timed() {
                 continue;
             }
             let Some(d) = s.dgram.as_mut() else {
@@ -1997,11 +2020,15 @@ impl RelayTable {
             if let Some(i) = s.recv.idle_deadline() {
                 put(i);
             }
-            if s.connected && s.state == SessionState::Active {
+            if s.dgram_timed() {
                 if let Some(d) = &s.dgram {
                     let peers = d.peer_count();
                     if d.accel.bound && peers > 0 {
-                        if let Some(due) = d.accel.next_deadline(s.send.acked(), peers) {
+                        if let Some(due) = d.accel.next_deadline(
+                            s.send.acked(),
+                            peers,
+                            s.state == SessionState::Active,
+                        ) {
                             put(due);
                         }
                     }
@@ -2115,11 +2142,14 @@ impl RelayTable {
                         }
                     }
                 }
+            }
+            if s.dgram_timed() {
                 let acked = s.send.acked();
+                let reliable_up = s.state == SessionState::Active;
                 if let Some(d) = s.dgram.as_mut() {
                     let peers = d.peer_count();
                     if d.accel.bound && peers > 0 {
-                        d.accel.handle_timeout(now, acked, peers);
+                        d.accel.handle_timeout(now, acked, peers, reliable_up);
                     }
                 }
             }
