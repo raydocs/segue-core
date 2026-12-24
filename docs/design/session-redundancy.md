@@ -282,9 +282,45 @@ Implemented test coverage across the workspace:
   (`Hedge` supports arbitrary `delay`). `cn163-offpeak` gains cleanly;
   `cn163-peak` tail behavior with spare-carrier `resumes` is tracked as a
   follow-up.
+- **Route opt-in (isolated candidate).** Set `standby: true` on just the
+  `segue.<tag>` used by the test TCP flow, keeping `exit_class: "overseas"`.
+  Omission keeps AI on and overseas off. An overseas route needs a fallback
+  or `redundant_carrier` on its selected exit. After OPENED, the existing
+  standby driver binds one spare on that relay, subject to pool pressure,
+  disconnect and revocation. Check `overseas standby REDUNDANT_OK` on kernel
+  stderr before injecting loss; a configured fallback alone proves no bind.
+  The flag does not change ticket grants, home routing, exit selection or
+  data duplication. Both endpoints time new credit from its first advertisement
+  on either path. Otherwise a later primary ACK can make the measured RTT
+  artificially short and prevent the receive window from growing.
+- **Overseas failover (isolated candidate).** Only the first swap onto a
+  bound, non-demoted spare can happen early. For unacknowledged downlink the
+  relay uses the shorter of its live and stall intervals (default 1 s). An
+  older relay still waits 3 s. For uplink, after at least one initial window
+  has been acknowledged and another is outstanding, the client caps the
+  silence wait at 400 ms unless a frame is arriving. These are swaps, not
+  earlier detach or RESUME timers. No spare means the original budgets apply.
+  When the first mirrored ACK arrives before the primary ACK after idle,
+  count silence from the first outstanding send, not the idle period.
+  More ACKs on the spare cannot extend that deadline.
+  After promotion, fresh delivery protects the replacement from old control
+  loss as for AI, but overseas waits for fresh reads until the original stall
+  deadline instead of starting a handshake longer than that interval.
 - **Second protocol / carrier.** `segue-kernel` now supports
   `Exit.redundant_carrier` so standby/redundant traffic can use a separate
-  outbound in the same egress group without dial racing.
+  outbound in the same egress group without dial racing. Without an override,
+  standby uses the first fallback on the same exit while the primary is
+  selected. A single-carrier exit or an already downgraded ladder stays on
+  its current carrier. Control loss within one second of new in-order data
+  or an advancing upload ACK on a promoted AI carrier does not imply a relay
+  STALL. Duplicate ACKs and credit-only updates do not count. If the carrier
+  goes quiet without outstanding uplink, use the last `t_attach` of its
+  stall interval to bind a fresh spare. A matching `REDUNDANT_OK` proves
+  the relay still has the active session. Without a reply on either path,
+  resume at the original deadline (by default, probe at 3 s, resume at 5 s).
+  Real STALL hints, the unanswered takeover watchdog and the first upload's
+  full stall interval remain independent of that notification. A network
+  change still forces RESUME, even if the two notifications coalesce.
 - **Trigger.** Defaults to `RedundancyMode::Dup { delay: 30 ms }` with
   `ai_only = true` (active when an AI session has a bound standby carrier;
   opt-out via `RedundancyMode::Off`). Relay capacity and per-session

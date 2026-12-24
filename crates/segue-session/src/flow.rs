@@ -1259,7 +1259,13 @@ impl RecvHalf {
     pub fn mark_acked(&mut self) {
         self.last_ack = (self.recv, self.adv_max);
         self.pending_since = None;
-        self.est.on_advertised(self.adv_max, self.now_hint);
+        self.note_credit_sent(self.now_hint);
+    }
+
+    /// A spare can advertise fresh credit before the primary ACK. Start
+    /// timing at the first grant without cancelling the primary's ACK.
+    pub(crate) fn note_credit_sent(&mut self, now: Instant) {
+        self.est.on_advertised(self.adv_max, now);
     }
 
     /// Smoothed RTT measured from window advertisements, if any yet.

@@ -28,7 +28,7 @@ pub mod relay;
 
 pub use dgram::{DgramConfig, DgramStats};
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Fatal protocol errors (the carrier, and for a current carrier the
 /// session, is closed with `RST(protocol)`).
@@ -120,6 +120,31 @@ pub struct Timing {
 /// it is refused by [`Timing::validate_client`] (r10 N3), so the floor
 /// only ever applies to a misbehaving peer.
 pub const MIN_CLIENT_STALL: Duration = Duration::from_millis(100);
+
+/// OPEN timing hint only, matching the kernel's EXIT_OVERSEAS. It grants no exit access.
+pub(crate) const EXIT_CLASS_OVERSEAS: u8 = 0;
+
+/// When a mirrored ACK wins the race after idle, the primary only owed
+/// a reply from the first send. Further spare ACKs cannot restart that wait.
+#[derive(Default)]
+struct SpareProgress {
+    latest: Option<Instant>,
+    since: Option<Instant>,
+}
+
+impl SpareProgress {
+    fn note(&mut self, now: Instant, primary: Instant, expected: Instant) {
+        if self.latest.is_none_or(|at| at <= primary) {
+            self.since = Some(primary.max(expected));
+        }
+        self.latest = Some(now);
+    }
+
+    fn ahead_since(&self, primary: Instant) -> Option<Instant> {
+        self.since
+            .filter(|_| self.latest.is_some_and(|at| at > primary))
+    }
+}
 
 /// OPEN `exit_class` hint for an AI / home session. Both sides use it to
 /// pick [`Timing::t_detached_ai`]. The relay still classifies exits on its

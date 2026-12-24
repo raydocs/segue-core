@@ -971,8 +971,8 @@ where
 /// Optional hooks for [`run_client_ctl`].
 #[derive(Default)]
 pub struct ClientCtl {
-    /// Every change (a network-change epoch) moves the session to a new
-    /// carrier with RESUME (KERNEL_SPEC §7.2 "网络变化").
+    /// A new network epoch forces RESUME (KERNEL_SPEC §7.2 "网络变化").
+    /// A notification at the same epoch signals control loss only.
     pub reattach: Option<tokio::sync::watch::Receiver<u64>>,
     /// `STALL` hints for this session from the control stream: the
     /// relay's `attach_gen` that it saw stall (B1).
@@ -1474,6 +1474,7 @@ where
         moves,
         dgram,
     } = ctl;
+    let mut network = reattach.as_ref().map(|rx| *rx.borrow());
     let mut last_moves = moves.as_ref().map(|_| Box::new(MoveStats::default()));
     let mut report = |s: &mut ClientSession| {
         if let Some(h) = s.take_health() {
@@ -1946,6 +1947,11 @@ where
             r = async { reattach.as_mut().expect("guarded").changed().await }, if reattach.is_some() => {
                 match r {
                     Ok(()) => {
+                        // A coalesced network change always wins over control loss.
+                        let epoch = *reattach.as_mut().expect("guarded").borrow_and_update();
+                        if network.replace(epoch) == Some(epoch) && s.defer_control_loss(now()) {
+                            continue;
+                        }
                         s.reattach(now());
                         dial = None;
                         connecting = false;

@@ -16,12 +16,12 @@
 //! [`Exit::group`]. A named choice is the pin. If that exit (and its group)
 //! is down the dial is refused, not sent to a different egress.
 //!
-//! Once an AI session is OPENED it dials one standby carrier to that same
+//! Once a standby-enabled session is OPENED it dials one spare to that same
 //! exit, so a carrier loss promotes the spare with no new dial. The standby
 //! is replaced after a backoff for the life of the session. A standby dial
 //! failure or a standby death does not mark the exit failed and does not
-//! count as a carrier loss. [`KernelDialer::with_standby_ai`] turns this
-//! off (it is on by default). Other sessions do not dial a standby.
+//! count as a carrier loss. AI routes default on; overseas routes opt in
+//! individually without changing the exit class sent to the relay.
 //!
 //! The app gets success only after the relay answered OPENED, which it does
 //! only once the site connect worked: a refused session (exit_denied,
@@ -168,6 +168,7 @@ impl Exit {
 pub struct SegueRoute {
     pub ticket: Arc<[u8]>,
     pub exit_class: u8,
+    pub standby: bool,
 }
 
 /// One credential snapshot per dialer. Rotate by replacing the entire dialer,
@@ -191,16 +192,27 @@ pub struct SegueRoutes(BTreeMap<String, SegueRoute>);
 
 impl SegueRoutes {
     pub fn new(ticket: Vec<u8>, classes: impl IntoIterator<Item = (String, u8)>) -> Self {
+        Self::with_standby(
+            ticket,
+            classes.into_iter().map(|(tag, class)| (tag, class, None)),
+        )
+    }
+
+    pub(crate) fn with_standby(
+        ticket: Vec<u8>,
+        routes: impl IntoIterator<Item = (String, u8, Option<bool>)>,
+    ) -> Self {
         let ticket: Arc<[u8]> = ticket.into();
         Self(
-            classes
+            routes
                 .into_iter()
-                .map(|(tag, exit_class)| {
+                .map(|(tag, exit_class, standby)| {
                     (
                         tag,
                         SegueRoute {
                             ticket: ticket.clone(),
                             exit_class,
+                            standby: standby.unwrap_or(exit_class == EXIT_AI),
                         },
                     )
                 })
@@ -221,6 +233,7 @@ impl std::fmt::Debug for SegueRoute {
         f.debug_struct("SegueRoute")
             .field("ticket", &"<redacted>")
             .field("exit_class", &self.exit_class)
+            .field("standby", &self.standby)
             .finish()
     }
 }
@@ -460,7 +473,7 @@ impl State {
 /// One exit's control stream and the sessions it can hint.
 #[derive(Default)]
 struct Channel {
-    /// Bumped when the channel is judged dead: every session reattaches.
+    /// Network generation. Control loss notifies without changing it.
     epoch: Arc<watch::Sender<u64>>,
     /// Live sessions on this exit, for `STALL` hints.
     sessions: Arc<Mutex<HashMap<SessionId, mpsc::UnboundedSender<u32>>>>,
@@ -700,8 +713,8 @@ impl KernelDialer {
         }
     }
 
-    /// AI sessions (`exit_class` [`EXIT_AI`]) keep a standby carrier when
-    /// `on`. Default is on. Other sessions never dial one.
+    /// Allow AI routes to keep a standby carrier. Default on. Does not
+    /// override the standby preference of overseas routes.
     pub fn with_standby_ai(mut self, on: bool) -> Self {
         self.standby_ai = on;
         self
@@ -897,8 +910,8 @@ impl KernelDialer {
                             }
                         }
                         ControlHint::Dead => {
-                            eprintln!("segue-kernel: exit {name}: channel dead, resuming sessions");
-                            epoch.send_modify(|e| *e += 1);
+                            eprintln!("segue-kernel: exit {name}: channel dead");
+                            epoch.send_modify(|_| {});
                         }
                         // A control PING/PONG round trip: the exit's RTT
                         // sample for the quality-based exit choice.
@@ -1187,10 +1200,13 @@ impl KernelDialer {
         self.state.lock().unwrap().health[exit].fail_marks
     }
 
-    /// Standby for an AI session when the switch is on. `None` for every
-    /// other session, and when [`Self::with_standby_ai`] turned it off.
-    fn standby_ctl(&self, i: usize, exit_class: u8) -> Option<StandbyCtl> {
-        if !self.standby_ai || exit_class != EXIT_AI {
+    fn standby_ctl(&self, i: usize, route: &SegueRoute) -> Option<StandbyCtl> {
+        let overseas = route.exit_class == EXIT_OVERSEAS;
+        if !route.standby || (route.exit_class == EXIT_AI && !self.standby_ai) {
+            return None;
+        }
+        let exit = &self.exits[i];
+        if overseas && exit.redundant_carrier.is_none() && exit.fallbacks.is_empty() {
             return None;
         }
         let dials = Arc::clone(&self.standby_dials);
@@ -1206,12 +1222,15 @@ impl KernelDialer {
                 !st.user_off && st.revoked.is_none()
             }),
             on_event: Arc::new(move |ev| {
-                let counter = match ev {
-                    StandbyEvent::DialStarted => &dials,
-                    StandbyEvent::Bound => &bound,
-                    StandbyEvent::Promoted => &promotions,
-                    StandbyEvent::Lost => &lost,
+                let (counter, action) = match ev {
+                    StandbyEvent::DialStarted => (&dials, "dial"),
+                    StandbyEvent::Bound => (&bound, "REDUNDANT_OK"),
+                    StandbyEvent::Promoted => (&promotions, "promoted"),
+                    StandbyEvent::Lost => (&lost, "lost"),
                 };
+                if overseas {
+                    eprintln!("segue-kernel: exit {i} overseas standby {action}");
+                }
                 counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }),
             swaps: Some(swaps),
@@ -1301,9 +1320,8 @@ impl KernelDialer {
         self.connector_for(i, true)
     }
 
-    /// `report` is false for a standby dial: a failure marks nothing (not
-    /// the kill switch, not `fail_marks`). A success still reports
-    /// channel-up, the same as a session dial.
+    /// A standby dial (`report = false`) is not an exit probe. Even a
+    /// successful transport connect can still fail the redundant attach.
     fn connector_for(&self, i: usize, report: bool) -> Connector {
         let engine = self.engine.clone();
         let state = self.state.clone();
@@ -1337,20 +1355,22 @@ impl KernelDialer {
             let standby_fail = Arc::clone(&standby_fail);
             Box::pin(async move {
                 // Background standby dials never run parallel carrier racing or
-                // record exit health failures: one dial against `redundant_carrier`
-                // (or the ladder's current carrier) keeps connections <= 2 per AI flow.
+                // record exit health failures. Prefer a distinct path, but don't
+                // go back up a ladder that already fell back from its primary.
                 if !report {
                     if standby_fail.load(std::sync::atomic::Ordering::Relaxed) {
                         return Err(std::io::Error::other("standby dial failed"));
                     }
-                    let (carrier, network) = {
+                    let carrier = {
                         let st = state.lock().unwrap();
                         st.check_connection(&off)?;
-                        let h = &st.health[i];
-                        (
-                            redundant.unwrap_or_else(|| rungs[h.ladder.current()].clone()),
-                            h.network,
-                        )
+                        let current = st.health[i].ladder.current();
+                        let standby = if current == 0 && rungs.len() > 1 {
+                            1
+                        } else {
+                            current
+                        };
+                        redundant.unwrap_or_else(|| rungs[standby].clone())
                     };
                     let timed = tokio::time::timeout(
                         CARRIER_TIMEOUT,
@@ -1359,13 +1379,7 @@ impl KernelDialer {
                     .await;
                     return match timed {
                         Ok(Ok(stream)) => {
-                            let mut st = state.lock().unwrap();
-                            st.check_connection(&off)?;
-                            let h = &mut st.health[i];
-                            if h.network == network && !h.unproven {
-                                h.ks_event(Event::ChannelUp);
-                                h.last_fail = None;
-                            }
+                            state.lock().unwrap().check_connection(&off)?;
                             Ok(Box::new(stream) as BoxCarrier)
                         }
                         Ok(Err(e)) => Err(std::io::Error::other(e.0)),
@@ -1859,12 +1873,12 @@ impl KernelDialer {
                     }
                 })
             }),
-            standby: self.standby_ctl(i, r.exit_class),
+            standby: self.standby_ctl(i, r),
             moves: Some(self.move_hook()),
             dgram: dgram_ctl,
         };
         // Two driver futures. Boxed so the spawn task has one type, and so
-        // a non-AI session's driver is only the plain loop.
+        // sessions without a spare or datagrams use only the plain loop.
         let run: std::pin::Pin<Box<dyn std::future::Future<Output = CloseReason> + Send>> =
             if ctl.standby.is_some() || ctl.dgram.is_some() {
                 Box::pin(run_client_standby(s, far, self.connector(i), ctl))
