@@ -837,3 +837,38 @@ SEGUE_REDUNDANCY=dup SEGUE_CONVO_FAULTS=none,blackout-upload-2s,blackout-tokens-
 - **`clean` & `rtt170`:** `clean` stays at 0.155–0.24 ms `delay_p50` with zero stalls and ~17.6 KB `down_bytes` across all three modes (primary ACKs return before the 30 ms `dup` or 120 ms `hedge` timer). On `rtt170`, `down_bytes` increases from 17,608 (`off`) to 35,105 (`dup`) / 34,957–34,965 (`hedge`) because both `dup` (30 ms) and `hedge` (120 ms) delays are below the 170 ms RTT. In `conversation_baseline` (`rtt170`, `none`), the 3,145,794 B bulk upload uses 3,170,658–3,174,857 B on the wire (~0.9% overhead), confirming `DupQueue::bulk_barrier` avoids duplicating bulk traffic.
 - **`cn163-offpeak`:** Seed 2 sees `delay_p50` drop 31.3x (`3751.317 -> 119.938 ms` in `dup`, `209.839 ms` in `hedge`) and `delay_p99` drop 12.6x (`8610.94 -> 681.555 ms` in `dup`, `stalls_1s` `2 -> 0`, and `1742.362 ms` in `hedge`). Seed 1 `delay_p99` also drops from `152.819 ms` (`off`) to `119.542 ms` (`dup`).
 - **`cn163-peak` (mixed — tracked follow-up):** On `seed 1`, `dup` cuts `delay_p50` 9.8x (`1179.888 -> 120.337 ms`) and `stalls` (`7/3 -> 4/1`); on `new flows`, `dup` cuts `ttfb_p99` on seeds 1 and 2 from `5356.049 / 4228.211 ms` to `388.201 / 579.798 ms` (`hedge`: `479.233 / 666.369 ms`). However, under `cn163-peak` both `dup` and `hedge` hit `standby_dials = 2` and `resumes = 1` across seeds 1–3 (vs `standby_dials = 1`, `resumes = 0` in `off`), raising token tail `delay_p99` on seeds 1–3 (`6299.688 -> 9222.165 / 11484.022 ms`, `8624.746 -> 14002.649 / 11841.213 ms`, `3212.263 -> 5501.205 / 12413.913 ms`) and `seed 2` `delay_p50` (`3765.042 -> 9103.194 / 6940.397 ms`). `RedundancyConfig` defaults to `RedundancyMode::Dup { delay: 30 ms }` for `ai_only = true` (opt-out via `RedundancyMode::Off`), with this `cn163-peak` spare-carrier `resumes` tail interaction tracked for follow-up.
+
+## UDP accelerator
+
+`SEGUE_DGRAM=1|2` adds the datagram accelerator
+([design](../design/session-datagram-redundancy.md)) to the same harness. Each
+flow gets its own impaired UDP path with the profile's delay and loss and its
+own seed. Release build, 30 s streams (1,500 events), 2026-12-24.
+
+| profile | arm | runs | delay p50 ms | delay p99 ms, median (range) | worst ms | stalls >300 ms / >1 s, all runs | TCP kB | UDP kB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| rtt170 | one TCP carrier | 1 | 86 | 89 (89–89) | 89 | 0 / 0 | 65 | 0 |
+| rtt170 | shipped default (standby + 30 ms copies) | 1 | 86 | 89 (89–89) | 89 | 0 / 0 | 129 | 0 |
+| rtt170 | default + 1 UDP path | 1 | 86 | 88 (88–88) | 89 | 0 / 0 | 130 | 415 |
+| rtt170 | default + 2 UDP paths | 1 | 85 | 88 (88–88) | 89 | 0 / 0 | 130 | 626 |
+| cn163-offpeak | one TCP carrier | 6 | 91 | 5249 (5127–8797) | 9096 | 29 / 25 | 59 | 0 |
+| cn163-offpeak | shipped default (standby + 30 ms copies) | 6 | 103 | 9903 (8486–10351) | 10651 | 18 / 15 | 91 | 0 |
+| cn163-offpeak | default + 1 UDP path | 6 | 87 | 195 (126–2543) | 2843 | 4 / 1 | 80 | 414 |
+| cn163-offpeak | default + 2 UDP paths | 6 | 85 | 98 (91–7614) | 7914 | 3 / 2 | 77 | 620 |
+| cn163-peak | one TCP carrier | 6 | 3306 | 8230 (6537–17826) | 18126 | 52 / 38 | 52 | 0 |
+| cn163-peak | shipped default (standby + 30 ms copies) | 6 | 3330 | 11053 (8818–16226) | 16527 | 40 / 32 | 86 | 0 |
+| cn163-peak | default + 1 UDP path | 6 | 89 | 5240 (369–20846) | 21146 | 20 / 6 | 69 | 380 |
+| cn163-peak | default + 2 UDP paths | 6 | 86 | 4058 (167–20844) | 21145 | 15 / 6 | 56 | 572 |
+
+Bytes are both directions, median of a run. UDP includes 28 bytes of headers
+per datagram; TCP is payload only, so the ratio overstates the UDP cost a bit.
+
+- The median delay on `cn163-peak` falls from seconds to the path's own delay,
+  and there are fewer stalls. Multi-second stalls remain in some runs.
+- A trace of four such peak runs shows one cause: after a pause the backlog
+  leaves in one frame over `max_frame_bytes` (1024), which is not sent over
+  UDP, and nothing after it is either until the TCP carrier delivers it. In
+  one run that held the stream for 5 s. The pause before it is not explained.
+- After a re-attach the accelerator is off until it is bound again, over TCP.
+- This is a model of TCP recovery and of two independent UDP paths on
+  loopback. It says nothing about UDP throttling on a real path.

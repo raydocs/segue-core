@@ -14,6 +14,8 @@
 #                         the standby column. Ignored for an overseas route.
 #   SEGUE_REDUNDANCY      off, dup, or hedge (default dup: 30 ms delay,
 #                         <= 1024 B frames on AI sessions).
+#   SEGUE_DGRAM           0, 1 or 2 UDP accelerator flows on the token stream
+#                         (default 0, as shipped)
 #   SEGUE_CONVO_FAULTS    comma-separated fault subset, or none / blackout / all
 #   SEGUE_CONVO_TURNS     conversation turns (default 3)
 #   SEGUE_CONVO_UPLOAD    upload bytes per turn (default 1 MiB)
