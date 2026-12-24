@@ -1199,7 +1199,8 @@ async fn serve_udp_limited(
     loop {
         let (n, peer) = match sock.recv_from(&mut buf).await {
             Ok(r) => r,
-            Err(e) if transient(&e) => continue,
+            // On Windows a query over the buffer is an error, not a cut read.
+            Err(e) if transient(&e) || segue_transport::is_lost_datagram(&e) => continue,
             Err(e) => return Err(e),
         };
         let Ok(permit) = limit.clone().try_acquire_owned() else {
@@ -1473,6 +1474,35 @@ mod tests {
         store.install(&bundle(4, PROXY_X)).unwrap();
         let (_, rc, ips) = pending.await.unwrap();
         assert_eq!((rc, ips.len()), (RCODE_OK, 1));
+    }
+
+    /// Reading a query larger than the buffer fails on Windows alone, which
+    /// must not end the listener.
+    #[tokio::test]
+    async fn an_oversized_udp_query_does_not_end_the_listener() {
+        let (_, store) = signed();
+        let p = slow_pool(Duration::ZERO);
+        let settings = DnsSettings {
+            domestic: vec![],
+            query_timeout: Duration::from_millis(100),
+            cache_size: 16,
+        };
+        let dns = Arc::new(SmartDns::new(store, p.pool.clone(), settings));
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(serve_udp(sock, dns));
+        let big = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        big.send_to(&[0; 5000], addr).await.unwrap();
+        let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        c.send_to(&query_for_test(7, "a.example", TYPE_A), addr)
+            .await
+            .unwrap();
+        let mut b = [0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(5), c.recv(&mut b))
+            .await
+            .expect("the listener still answers")
+            .unwrap();
+        assert_eq!(answers_for_test(&b[..n]).unwrap().0, 7);
     }
 
     /// r7 #5: queries over the UDP in-flight limit are answered SERVFAIL at
