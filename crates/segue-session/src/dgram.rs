@@ -7,7 +7,7 @@
 //!   piggybacking up to `N=2` unacked small frames per datagram (`N=4` when
 //!   `K=1`), bounded by [`DGRAM_MAX_BYTES`] (`1200 B`).
 //! - Never duplicates bulk: a frame over `max_frame_bytes` goes over UDP, in
-//!   slices, only while at most [`BACKLOG_FRAMES`] such frames' worth of bytes
+//!   slices, only while at most `BACKLOG_FRAMES` such frames' worth of bytes
 //!   are unacknowledged (tokens that queued up behind a pause). Past that it
 //!   waits for the acknowledgement (`bulk_barrier`) so bulk tails never leap
 //!   ahead.
