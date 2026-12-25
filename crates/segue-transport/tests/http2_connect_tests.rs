@@ -214,11 +214,11 @@ fn opening_frames(log: &[u8]) -> (Vec<(u16, u32)>, u32) {
 }
 
 #[tokio::test]
-async fn a_tunnel_is_a_connect_stream_opened_with_gos_settings() {
+async fn a_tunnel_is_a_connect_stream_opened_with_chromes_settings() {
     timeout(DEADLINE, async {
         set_memory_class(Some(MemoryClass::Standard));
         let (client, server) = pair(None, vec![Answer::Echo]).await;
-        // A constrained host opens at a quarter of Go's window, as XHTTP does.
+        // A constrained host opens with a smaller window, as XHTTP does.
         set_memory_class(Some(MemoryClass::Constrained));
         let (constrained, constrained_server) = pair(None, vec![Answer::Echo]).await;
         set_memory_class(None);
@@ -227,7 +227,7 @@ async fn a_tunnel_is_a_connect_stream_opened_with_gos_settings() {
         let (settings, _) = opening_frames(&constrained_server.log.lock().unwrap());
         assert_eq!(
             settings,
-            [(0x2, 0), (0x4, 1 << 20), (0x5, 1 << 20), (0x6, 10 << 20)]
+            [(0x1, 64 << 10), (0x2, 0), (0x4, 1 << 20), (0x6, 256 << 10)]
         );
         let mut tunnel = client
             .open(
@@ -264,14 +264,13 @@ async fn a_tunnel_is_a_connect_stream_opened_with_gos_settings() {
                 ("cookie".into(), "b=2".into()),
             ]
         );
-        // Go's client SETTINGS in Go's order; the connection credit is the
-        // engine's 16 MiB, where Go grants 1 GiB.
+        // Chrome's SETTINGS and connection window.
         let (settings, increment) = opening_frames(&server.log.lock().unwrap());
         assert_eq!(
             settings,
-            [(0x2, 0), (0x4, 4 << 20), (0x5, 1 << 20), (0x6, 10 << 20)]
+            [(0x1, 64 << 10), (0x2, 0), (0x4, 6 << 20), (0x6, 256 << 10)]
         );
-        assert_eq!(increment, (16 << 20) - 65_535);
+        assert_eq!(increment, (15 << 20) - 65_535);
     })
     .await
     .unwrap();

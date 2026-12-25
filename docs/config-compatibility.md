@@ -1655,9 +1655,8 @@ rather than being converted to Punycode as Go does.
 When the proxy's TLS picks `h2`, the tunnel is an HTTP/2 stream (RFC 9113
 section 8.5), opened as Xray-core v26.10.31 opens it with Go's HTTP/2 client:
 
-- The connection opens with Go's SETTINGS: push disabled, a 4 MiB stream
-  window, a 1 MiB frame and a 10 MiB header list. It grants 16 MiB of
-  connection receive credit, as XHTTP does, where Go grants 1 GiB.
+- The connection opens as Chrome's, as XHTTP's does: see
+  [the differences](xray-core-differences.md#xhttp-http2-connection).
 - The request carries `:method` and `:authority` only, and the fields of the
   HTTP/1.1 request under Go's HTTP/2 rules. Names are lowercase. `Host`,
   `Content-Length`, `Proxy-Connection` and the other connection-specific fields
@@ -1777,13 +1776,13 @@ Xray derives the Chrome, Firefox, Safari and curl versions in its `User-Agent`
 and `Sec-CH-UA` headers from the calendar minus a random offset seeded with the
 host CPU's identity, so one install reports the same versions until its
 hardware changes. Ours draws that offset from the OS CSPRNG once per process,
-which reproduces the spread across Xray's installs — on 2026-08-07, 55% of them
-said Chrome 148 and the rest 145 to 147 — but not its stability per machine.
+which reproduces the spread across Xray's installs — on 2026-12-25, 38% of them
+say Chrome 159 and the rest 156 to 158 — but not its stability per machine.
 
 Within a process the versions never move: a client whose `User-Agent` changed
 between connections would stand out more than one that never changes. What an
 observer can see is a client whose claimed browser version changes across
-restarts, which is ordinary for a browser on a 35-day release cadence and the
+restarts, which is ordinary for a browser on a two-week release cadence and the
 better side of the trade against a whole user base frozen on one version.
 
 Setting a `User-Agent` in `headers` opts out of all of it. Any value other than
@@ -1896,11 +1895,12 @@ The accepted `xhttpSettings` surface is:
 
 `h2StreamReceiveWindow` is an optional **xray-rust extension**, in bytes.
 It accepts an integer from **65,535 through 16,777,216** inclusive. An absent
-field or `null` selects **4,194,304 bytes (4 MiB)**; zero, fractional numbers,
+field or `null` selects **6,291,456 bytes (6 MiB)**, Chrome's window; zero, fractional numbers,
 strings and ranges are rejected. It controls the receive window of each
 HTTP/2 stream opened by this XHTTP carrier, in all XHTTP modes, including
 reused, rotated and replacement connections. It does not change upload
-credit, H1, H3, gRPC or the fixed **16 MiB connection receive window**.
+credit, H1, H3, gRPC or the fixed **15 MiB connection receive window**. Any
+other value than the default can be told from Chrome's.
 Go Xray-core does not implement this extension.
 
 For example, the following is a `streamSettings` fragment:
@@ -1913,7 +1913,7 @@ For example, the following is a `streamSettings` fragment:
   "xhttpSettings": {
     "path": "/split/",
     "mode": "packet-up",
-    "h2StreamReceiveWindow": 4194304
+    "h2StreamReceiveWindow": 6291456
   }
 }
 ```
@@ -1926,10 +1926,11 @@ it does not inherit the upload carrier's override. H1/H3 carriers accept a
 valid value but do not use it.
 
 Larger values permit more unread data per stream; they do not eagerly
-allocate the entire window. At 8 MiB, two entirely unread streams can exhaust
-the 16 MiB connection credit; at 16 MiB, one can. This setting is not a
+allocate the entire window. A connection holds at most 30 MiB of unread data
+(16 MiB on a constrained host): five entirely unread streams at the default,
+two at 15 MiB. This setting is not a
 process-memory budget, and separate H2 connections have separate limits.
-The 4 MiB default retains the issue #28 policy. See the
+See the
 [window audit](transport-window-audit.md) for measured tradeoffs and the
 [deferred protocol decisions](transport-window-followups.md).
 

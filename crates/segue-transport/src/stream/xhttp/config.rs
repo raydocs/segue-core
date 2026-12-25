@@ -13,12 +13,14 @@ use thiserror::Error;
 
 use super::super::http_headers::HeaderMap;
 
-pub(crate) const DEFAULT_H2_STREAM_RECEIVE_WINDOW: u32 = 4 * 1024 * 1024;
-pub(crate) const H2_CONNECTION_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
+pub(crate) const DEFAULT_H2_STREAM_RECEIVE_WINDOW: u32 = 6 * 1024 * 1024;
+pub(crate) const H2_CONNECTION_RECEIVE_WINDOW: u32 = 15 * 1024 * 1024;
+/// The largest stream window a config may ask for.
+const MAX_H2_STREAM_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
 
 pub(crate) fn h2_stream_receive_window(configured: Option<u32>) -> Result<u32, XhttpConfigError> {
     let value = configured.unwrap_or(DEFAULT_H2_STREAM_RECEIVE_WINDOW);
-    if !(65_535..=H2_CONNECTION_RECEIVE_WINDOW).contains(&value) {
+    if !(65_535..=MAX_H2_STREAM_RECEIVE_WINDOW).contains(&value) {
         return Err(XhttpConfigError::InvalidH2StreamReceiveWindow(value));
     }
     Ok(value)
