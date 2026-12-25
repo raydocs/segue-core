@@ -546,7 +546,7 @@ fn run_gilbert_stream(seed: u64, downlink: bool, k_flows: u8) -> StreamMetrics {
     let mut cfg = Config {
         dgram: DgramConfig {
             flows: k_flows,
-            ..DgramConfig::for_ai_default()
+            ..always_mirrored()
         },
         ..Config::default()
     };
@@ -890,7 +890,7 @@ fn s1_100pct_dgram_drop_and_forged_packets_preserve_reliable_baseline() {
 fn s1_non_ai_and_bulk_excluded_from_udp() {
     // Non-AI session (exit_class = 0): zero UDP binds or transmits.
     let cfg = Config {
-        dgram: DgramConfig::for_ai_default(),
+        dgram: always_mirrored(),
         ..Config::default()
     };
     let mut non_ai = SimPair::new(1, 0, cfg.clone(), LossKind::Clean, LossKind::Clean, 2);
@@ -1029,7 +1029,7 @@ fn s3_uplink_gilbert_k2_n2_meets_acceptance() {
 #[test]
 fn s2_rate_and_packet_cap_shedding() {
     let cfg = Config {
-        dgram: DgramConfig::for_ai_default(),
+        dgram: always_mirrored(),
         ..Config::default()
     };
     // 250 small frames/s * 400 B -> > 32 KB/s byte cap & > 200 pkt/s under K=2.
@@ -1100,7 +1100,7 @@ fn s2_rate_and_packet_cap_shedding() {
 #[test]
 fn s2_udp_blackout_pauses_and_probe_recovers() {
     let cfg = Config {
-        dgram: DgramConfig::for_ai_default(),
+        dgram: always_mirrored(),
         ..Config::default()
     };
     let mut sim = SimPair::new(
@@ -1173,6 +1173,16 @@ fn s2_udp_blackout_pauses_and_probe_recovers() {
         sim.now += Duration::from_millis(20);
     }
     assert_eq!(received, sent + 13);
+}
+
+/// Every frame at once on both flows, as in the design's S2–S4 rows.
+fn always_mirrored() -> DgramConfig {
+    DgramConfig {
+        mirror: true,
+        on_demand: Duration::ZERO,
+        piggyback_k2: 2,
+        ..DgramConfig::for_ai_default()
+    }
 }
 
 /// A bound downlink session whose TCP carrier then stops delivering in both
@@ -1266,6 +1276,87 @@ fn a_small_backlog_in_one_frame_goes_over_udp() {
         "{read} of {} bytes arrived",
         backlog.len() + wrote
     );
+}
+
+#[test]
+fn udp_is_silent_until_tcp_is_late_and_then_takes_turns() {
+    let (mut sim, sid) = sim_with_dead_tcp(24);
+    // Healthy TCP: no UDP data, only what keeps the NAT mapping open.
+    sim.tcp_c2r.loss = PathLoss::new(24, LossKind::Clean);
+    sim.tcp_r2c.loss = PathLoss::new(24, LossKind::Clean);
+    let relay0 = sim.relay.dgram_stats(&sid).unwrap();
+    let client0 = sim.client.dgram_stats();
+    run_downlink(&mut sim, &sid, Duration::from_secs(30), true);
+    let relay1 = sim.relay.dgram_stats(&sid).unwrap();
+    assert_eq!(relay1.tx_packets, relay0.tx_packets);
+    assert_eq!(sim.client.dgram_stats().tx_packets, client0.tx_packets + 2);
+
+    // TCP stops: the first late frame arms UDP, one datagram a token.
+    sim.tcp_c2r.loss = PathLoss::new(24, LossKind::DropAll);
+    sim.tcp_r2c.loss = PathLoss::new(24, LossKind::DropAll);
+    run_downlink(&mut sim, &sid, Duration::from_secs(1), true);
+    let before = sim.relay.dgram_stats(&sid).unwrap();
+    let (wrote, read) = run_downlink(&mut sim, &sid, Duration::from_secs(2), true);
+    let after = sim.relay.dgram_stats(&sid).unwrap();
+    assert_eq!(wrote, read);
+    let sent = after.tx_packets - before.tx_packets;
+    assert!(
+        (100..=110).contains(&sent),
+        "{sent} datagrams for 100 tokens"
+    );
+}
+
+#[test]
+fn udp_carries_the_stream_through_a_reattach() {
+    let (mut sim, sid) = sim_with_dead_tcp(25);
+    // Arm it, then lose the carrier on both sides.
+    run_downlink(&mut sim, &sid, Duration::from_secs(1), true);
+    sim.client.reattach(sim.now);
+    sim.relay.on_carrier_closed(1, sim.now);
+    let (wrote, read) = run_downlink(&mut sim, &sid, Duration::from_secs(3), true);
+    assert_eq!(wrote, read, "no carrier");
+
+    // The new carrier comes up but its frames reach the client only later: UDP
+    // alone keeps the stream going meanwhile.
+    sim.client.attach(2, sim.now);
+    sim.relay.add_carrier(2);
+    let mut wire = Vec::new();
+    let mut held = Vec::new();
+    let mut lag = 0;
+    for step in 0..40 {
+        while sim
+            .client
+            .poll_transmit_into(2, sim.now, &mut wire, 1 << 20)
+            == segue_session::client::Tx::Wrote
+        {
+            let mut dec = FrameDecoder::new();
+            dec.push(&std::mem::take(&mut wire));
+            while let Some(f) = dec.next_frame().unwrap() {
+                sim.relay.on_frame(2, f, sim.now);
+            }
+        }
+        while let Some(f) = sim.relay.poll_transmit(2, sim.now) {
+            held.push(f);
+        }
+        if step >= 20 {
+            for f in held.drain(..) {
+                sim.client.on_frame(2, f, sim.now).unwrap();
+            }
+        }
+        let (wrote, read) = run_downlink(&mut sim, &sid, Duration::from_millis(20), true);
+        lag += wrote as i64 - read as i64;
+        // This loop serves the new carrier every 20 ms, so by one token.
+        assert!(lag <= 30, "{lag} bytes behind while attaching, step {step}");
+    }
+    assert_eq!(sim.client.state(), State::Active);
+    assert_eq!(sim.client.gen(), 1);
+    // Both sides moved to the new binding: datagrams still pass.
+    let bad = sim.client.dgram_stats().rx_dropped_bad;
+    let packets = sim.client.dgram_stats().rx_packets;
+    run_downlink(&mut sim, &sid, Duration::from_millis(500), true);
+    let after = sim.client.dgram_stats();
+    assert_eq!(after.rx_dropped_bad, bad);
+    assert!(after.rx_packets > packets);
 }
 
 #[test]

@@ -234,15 +234,35 @@ struct Session {
 }
 
 impl Session {
-    /// The UDP path still answers while the reliable carrier is open but has
-    /// stopped moving. The peer accepts datagrams of this generation until it
-    /// re-attaches, so there is no reason to hold tokens back until then.
+    /// The UDP path still answers while the reliable carrier has stopped
+    /// moving or is gone. The peer accepts datagrams right through a
+    /// re-attach, so there is no reason to hold tokens back until then.
     fn dgram_carries(&self) -> bool {
-        self.carrier.is_some()
-            && self
-                .dgram
-                .as_ref()
-                .is_some_and(|d| d.accel.carrying() && d.peer_count() > 0)
+        self.dgram
+            .as_ref()
+            .is_some_and(|d| d.accel.carrying() && d.peer_count() > 0)
+    }
+
+    /// With no carrier to write to, new bytes go straight to UDP. The next
+    /// carrier replays all of them: attaching rewinds to `acked`.
+    fn feed_dgram(&mut self, now: Instant) {
+        if self.carrier.is_some() || !self.connected || !self.dgram_carries() {
+            return;
+        }
+        let Some(d) = self.dgram.as_mut() else {
+            return;
+        };
+        let active = d.peer_count();
+        while d.accel.takes(self.send.acked(), self.send.cursor()) {
+            let acked = self.send.acked();
+            match self.send.skip_frame(d.accel.cfg.max_frame_bytes) {
+                Some(SentFrame::Data { offset, len }) => {
+                    d.accel.on_primary_data(acked, offset, len, active, now);
+                }
+                Some(SentFrame::Fin(offset)) => d.accel.on_primary_fin(offset, active, now),
+                None => break,
+            }
+        }
     }
 
     /// DETACHED, with no path left to send new data on.
@@ -252,7 +272,7 @@ impl Session {
 
     /// Whether the accelerator's timers run: a paused one keeps probing.
     fn dgram_timed(&self) -> bool {
-        self.connected && (self.state == SessionState::Active || self.carrier.is_some())
+        self.connected && self.dgram.as_ref().is_some_and(|d| d.accel.bound)
     }
 }
 
@@ -1143,13 +1163,11 @@ impl RelayTable {
         s.last_progress = now;
         s.carrier_rx = now;
         s.promoted_in_gen = false;
+        // The accelerator keeps its binding until the client uses the one of
+        // the new generation.
         if let Some(d) = s.dgram.as_mut() {
-            d.accel.bound = false;
             d.bind_ok_due = false;
-            d.peers = [None; 2];
-            d.last_seen = [None; 2];
         }
-        self.dgram_sessions.remove(sid);
         if s.state == SessionState::Detached {
             s.state = SessionState::Active;
         }
@@ -1208,6 +1226,11 @@ impl RelayTable {
                 {
                     let rx_hw = s.recv.recv_offset();
                     let ack_hw = s.send.acked();
+                    if let Some(d) = s.dgram.as_mut().filter(|d| d.accel.bound) {
+                        d.accel.offer(s.cur_gen, bind.nonce, rx_hw, ack_hw);
+                        d.bind_ok_due = true;
+                        return Ok(false);
+                    }
                     let mut accel = DgramAccel::new(dgram_cfg, *sid, s.cur_gen, bind.nonce, now);
                     accel.bound = true;
                     accel.reliable_rx_hw = rx_hw;
@@ -1248,7 +1271,7 @@ impl RelayTable {
                 if let Some(d) = s.dgram.as_mut() {
                     if from_current && end > d.accel.reliable_rx_hw {
                         d.accel.reliable_rx_hw = end;
-                        d.accel.on_reliable_progress(acked);
+                        d.accel.on_reliable_progress(acked, now);
                         progressed = true;
                     }
                 }
@@ -1316,7 +1339,7 @@ impl RelayTable {
                 if let Some(d) = s.dgram.as_mut() {
                     if from_current && recv_offset > d.accel.reliable_ack_hw {
                         d.accel.reliable_ack_hw = recv_offset;
-                        d.accel.on_reliable_progress(acked);
+                        d.accel.on_reliable_progress(acked, now);
                         reliable_ack_moved = true;
                     } else if ack_progressed {
                         d.accel.prune_acked(acked);
@@ -1569,7 +1592,7 @@ impl RelayTable {
                 d.bind_ok_due = false;
                 sink.emit(Frame::DgramBindOk(DgramBindOk {
                     attach_gen: s.cur_gen,
-                    nonce: d.accel.nonce,
+                    nonce: d.accel.newest().1,
                 }));
                 return true;
             }
@@ -1802,11 +1825,7 @@ impl RelayTable {
         let Some(d) = s.dgram.as_mut() else {
             return false;
         };
-        if !s.connected
-            || !d.accel.bound
-            || hdr.attach_gen != s.cur_gen
-            || !ct_eq(&hdr.nonce, &d.accel.nonce)
-        {
+        if !s.connected || !d.accel.accepts(&hdr) {
             d.accel.stats.rx_dropped_bad += 1;
             return false;
         }
@@ -1873,6 +1892,7 @@ impl RelayTable {
             if !s.dgram_timed() {
                 continue;
             }
+            s.feed_dgram(now);
             let Some(d) = s.dgram.as_mut() else {
                 continue;
             };

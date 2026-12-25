@@ -20,7 +20,7 @@ use crate::codec::{
     code, DgramBind, Frame, Kind, Open, RedundantAttach, Reject, Resume, Secret, SessionId, Target,
     MAX_PAYLOAD, STALL_MS_MAX, VERSION,
 };
-use crate::dgram::{DgramAccel, DgramStats, FLAG_BIND};
+use crate::dgram::{DgramAccel, DgramStats, FLAG_BIND, KEEP_OPEN};
 use crate::flow::{DupQueue, RecvHalf, SendHalf, SentFrame};
 use crate::park::{ParkDecision, ParkTracker};
 use crate::pool::{Pool, BLOCK, FRAME_MAX};
@@ -224,6 +224,8 @@ struct ClientDgram {
     flow_confirmed: [bool; 2],
     bind_ping_attempts: [u8; 2],
     next_bind_ping: [Option<Instant>; 2],
+    /// When a datagram last went out on each flow.
+    last_tx: [Instant; 2],
 }
 
 impl ClientDgram {
@@ -665,6 +667,14 @@ impl ClientSession {
         self.dgram.as_ref().is_some_and(|d| d.accel.bound)
     }
 
+    /// Whether UDP flows should be open: while attached, and through a move
+    /// when a binding is there to use them.
+    pub(crate) fn dgram_wanted(&self) -> bool {
+        !self.is_closed()
+            && self.dgram_enabled()
+            && (self.state == State::Active || self.dgram_bound())
+    }
+
     /// Snapshot of this session's UDP datagram accelerator counters.
     pub fn dgram_stats(&self) -> DgramStats {
         self.dgram
@@ -727,7 +737,6 @@ impl ClientSession {
     /// a datagram queued on UDP flow `flow`.
     pub fn has_dgram_transmit(&self, flow: usize, _now: Instant) -> bool {
         !self.is_closed()
-            && self.confirmed
             && self
                 .dgram
                 .as_ref()
@@ -737,27 +746,31 @@ impl ClientSession {
     /// Encode the next datagram for UDP flow `flow` into `out`, returning
     /// `true` when a packet was written.
     pub fn poll_dgram_transmit(&mut self, flow: usize, now: Instant, out: &mut Vec<u8>) -> bool {
-        if self.is_closed() || !self.confirmed {
+        if self.is_closed() {
             return false;
         }
         let Some(d) = self.dgram.as_mut() else {
             return false;
         };
-        d.accel.poll_transmit(
+        let sent = d.accel.poll_transmit(
             flow,
             &self.send,
             &self.recv,
             usize::from(d.active_flows),
             now,
             out,
-        )
+        );
+        if sent {
+            d.last_tx[flow] = now;
+        }
+        sent
     }
 
     /// Feed an inbound datagram from UDP flow `flow`. Malformed, unauthenticated,
     /// stale-generation, or out-of-window packets are dropped silently and never
     /// reset the session or count toward [`Self::fruitless_carriers`].
     pub fn on_dgram(&mut self, flow: usize, pkt: &[u8], now: Instant) -> bool {
-        if self.is_closed() || !self.confirmed || flow >= 2 {
+        if self.is_closed() || flow >= 2 {
             return false;
         }
         let Some(d) = self.dgram.as_mut() else {
@@ -767,11 +780,7 @@ impl ClientSession {
             d.accel.stats.rx_dropped_bad += 1;
             return false;
         };
-        if !d.accel.bound
-            || decoded.header.session_id != self.session_id
-            || decoded.header.attach_gen != self.gen
-            || !crate::ct_eq(&decoded.header.nonce, &d.accel.nonce)
-        {
+        if !d.accel.accepts(&decoded.header) {
             d.accel.stats.rx_dropped_bad += 1;
             return false;
         }
@@ -1600,7 +1609,10 @@ impl ClientSession {
             Frame::DgramBindOk(ok) if self.confirmed => {
                 if ok.attach_gen == self.gen {
                     if let Some(d) = self.dgram.as_mut() {
-                        if !d.accel.bound && crate::ct_eq(&ok.nonce, &d.accel.nonce) {
+                        let (gen, nonce) = d.accel.newest();
+                        let pending = !d.accel.bound || d.accel.attach_gen != gen;
+                        if pending && gen == self.gen && crate::ct_eq(&ok.nonce, &nonce) {
+                            d.accel.switch();
                             d.accel.bound = true;
                             d.flow_confirmed = [false; 2];
                             d.bind_ping_attempts = [0; 2];
@@ -1626,7 +1638,7 @@ impl ClientSession {
                 if let Some(d) = self.dgram.as_mut() {
                     if end > d.accel.reliable_rx_hw {
                         d.accel.reliable_rx_hw = end;
-                        d.accel.on_reliable_progress(self.send.acked());
+                        d.accel.on_reliable_progress(self.send.acked(), now);
                         reliable_new = true;
                     }
                     d.flush_parked_fin(&mut self.recv, now);
@@ -1648,7 +1660,7 @@ impl ClientSession {
                 if let Some(d) = self.dgram.as_mut() {
                     if recv_offset > d.accel.reliable_ack_hw {
                         d.accel.reliable_ack_hw = recv_offset;
-                        d.accel.on_reliable_progress(acked);
+                        d.accel.on_reliable_progress(acked, now);
                         reliable_new = true;
                     } else if ack_moved {
                         d.accel.prune_acked(acked);
@@ -1736,10 +1748,18 @@ impl ClientSession {
                     flow_confirmed: [false; 2],
                     bind_ping_attempts: [0; 2],
                     next_bind_ping: [None; 2],
+                    last_tx: [now; 2],
                 })
             });
             d.active_flows = active_flows;
-            d.arm(gen, nonce, rx_hw, ack_hw, now);
+            if d.accel.bound {
+                // UDP kept going through the move and does until the new
+                // binding is confirmed.
+                d.accel.offer(gen, nonce, rx_hw, ack_hw);
+                d.bind_due = true;
+            } else {
+                d.arm(gen, nonce, rx_hw, ack_hw, now);
+            }
         }
     }
 
@@ -1869,7 +1889,7 @@ impl ClientSession {
                     return Some(TxNext::Frame(Frame::DgramBind(DgramBind {
                         session_id: self.session_id,
                         attach_gen: self.gen,
-                        nonce: d.accel.nonce,
+                        nonce: d.accel.newest().1,
                     })));
                 }
             }
@@ -2209,16 +2229,17 @@ impl ClientSession {
             }
         }
         put(self.recv.idle_deadline());
-        if self.confirmed {
-            if let Some(d) = &self.dgram {
-                put(d
-                    .accel
-                    .next_deadline(acked, usize::from(d.active_flows), true));
-                if d.accel.bound {
-                    for f in 0..usize::from(d.active_flows) {
-                        if !d.flow_confirmed[f] {
-                            put(d.next_bind_ping[f]);
-                        }
+        if let Some(d) = &self.dgram {
+            put(d
+                .accel
+                .next_deadline(acked, usize::from(d.active_flows), self.confirmed));
+            if d.accel.bound {
+                for f in 0..usize::from(d.active_flows) {
+                    if !d.flow_confirmed[f] {
+                        put(d.next_bind_ping[f]);
+                    }
+                    if !d.accel.is_paused() {
+                        put(Some(d.last_tx[f] + KEEP_OPEN));
                     }
                 }
             }
@@ -2332,23 +2353,24 @@ impl ClientSession {
         if self.backoff_until.is_some_and(|b| now >= b) {
             self.backoff_until = None;
         }
-        if self.confirmed {
-            let acked = self.send.acked();
-            if let Some(d) = self.dgram.as_mut() {
-                d.accel
-                    .handle_timeout(now, acked, usize::from(d.active_flows), true);
-                if d.accel.bound {
-                    let retx = d.accel.retx_after();
-                    for f in 0..usize::from(d.active_flows) {
-                        if !d.flow_confirmed[f] && d.next_bind_ping[f].is_some_and(|due| now >= due)
-                        {
-                            if d.bind_ping_attempts[f] < 3 {
-                                d.bind_ping_attempts[f] += 1;
-                                d.accel.queue_ack_flag(f, FLAG_BIND);
-                                d.next_bind_ping[f] = Some(now + retx);
-                            } else {
-                                d.next_bind_ping[f] = None;
-                            }
+        let acked = self.send.acked();
+        if let Some(d) = self.dgram.as_mut() {
+            d.accel
+                .handle_timeout(now, acked, usize::from(d.active_flows), self.confirmed);
+            if d.accel.bound {
+                let retx = d.accel.retx_after();
+                for f in 0..usize::from(d.active_flows) {
+                    if !d.accel.is_paused() && now >= d.last_tx[f] + KEEP_OPEN {
+                        d.last_tx[f] = now;
+                        d.accel.queue_ack_flag(f, 0);
+                    }
+                    if !d.flow_confirmed[f] && d.next_bind_ping[f].is_some_and(|due| now >= due) {
+                        if d.bind_ping_attempts[f] < 3 {
+                            d.bind_ping_attempts[f] += 1;
+                            d.accel.queue_ack_flag(f, FLAG_BIND);
+                            d.next_bind_ping[f] = Some(now + retx);
+                        } else {
+                            d.next_bind_ping[f] = None;
                         }
                     }
                 }
