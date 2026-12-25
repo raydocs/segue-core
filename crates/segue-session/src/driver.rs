@@ -1381,7 +1381,7 @@ impl DgramDriver {
             }
         }
 
-        if !s.is_closed() && s.state() == State::Active && s.dgram_enabled() {
+        if s.dgram_wanted() {
             for idx in 0..self.target_flows() {
                 if !self.dialing[idx]
                     && self.flows[idx].is_none()
@@ -1843,7 +1843,7 @@ where
             keep.next_at
         });
         let dgram_due = dgram_drv.as_ref().and_then(|drv| {
-            if s.is_closed() || s.state() != State::Active || !s.dgram_enabled() {
+            if !s.dgram_wanted() {
                 return None;
             }
             (0..drv.target_flows())

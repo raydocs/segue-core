@@ -837,3 +837,103 @@ SEGUE_REDUNDANCY=dup SEGUE_CONVO_FAULTS=none,blackout-upload-2s,blackout-tokens-
 - **`clean` & `rtt170`:** `clean` stays at 0.155–0.24 ms `delay_p50` with zero stalls and ~17.6 KB `down_bytes` across all three modes (primary ACKs return before the 30 ms `dup` or 120 ms `hedge` timer). On `rtt170`, `down_bytes` increases from 17,608 (`off`) to 35,105 (`dup`) / 34,957–34,965 (`hedge`) because both `dup` (30 ms) and `hedge` (120 ms) delays are below the 170 ms RTT. In `conversation_baseline` (`rtt170`, `none`), the 3,145,794 B bulk upload uses 3,170,658–3,174,857 B on the wire (~0.9% overhead), confirming `DupQueue::bulk_barrier` avoids duplicating bulk traffic.
 - **`cn163-offpeak`:** Seed 2 sees `delay_p50` drop 31.3x (`3751.317 -> 119.938 ms` in `dup`, `209.839 ms` in `hedge`) and `delay_p99` drop 12.6x (`8610.94 -> 681.555 ms` in `dup`, `stalls_1s` `2 -> 0`, and `1742.362 ms` in `hedge`). Seed 1 `delay_p99` also drops from `152.819 ms` (`off`) to `119.542 ms` (`dup`).
 - **`cn163-peak` (mixed — tracked follow-up):** On `seed 1`, `dup` cuts `delay_p50` 9.8x (`1179.888 -> 120.337 ms`) and `stalls` (`7/3 -> 4/1`); on `new flows`, `dup` cuts `ttfb_p99` on seeds 1 and 2 from `5356.049 / 4228.211 ms` to `388.201 / 579.798 ms` (`hedge`: `479.233 / 666.369 ms`). However, under `cn163-peak` both `dup` and `hedge` hit `standby_dials = 2` and `resumes = 1` across seeds 1–3 (vs `standby_dials = 1`, `resumes = 0` in `off`), raising token tail `delay_p99` on seeds 1–3 (`6299.688 -> 9222.165 / 11484.022 ms`, `8624.746 -> 14002.649 / 11841.213 ms`, `3212.263 -> 5501.205 / 12413.913 ms`) and `seed 2` `delay_p50` (`3765.042 -> 9103.194 / 6940.397 ms`). `RedundancyConfig` defaults to `RedundancyMode::Dup { delay: 30 ms }` for `ai_only = true` (opt-out via `RedundancyMode::Off`), with this `cn163-peak` spare-carrier `resumes` tail interaction tracked for follow-up.
+
+## UDP accelerator
+
+`SEGUE_DGRAM=1|2` adds the datagram accelerator
+([design](../design/session-datagram-redundancy.md)) to the same harness. Each
+flow gets its own impaired UDP path with the profile's delay and loss and its
+own seed. Release build, 30 s streams (1,500 events), 2026-12-24.
+
+| profile | arm | runs | delay p50 ms | delay p99 ms, median (range) | worst ms | stalls >300 ms / >1 s, all runs | TCP kB | UDP kB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| rtt170 | one TCP carrier | 1 | 86 | 89 (89–89) | 89 | 0 / 0 | 65 | 0 |
+| rtt170 | shipped default (standby + 30 ms copies) | 1 | 86 | 89 (89–89) | 89 | 0 / 0 | 129 | 0 |
+| rtt170 | default + 1 UDP path | 1 | 86 | 88 (88–88) | 89 | 0 / 0 | 130 | 415 |
+| rtt170 | default + 2 UDP paths | 1 | 85 | 88 (88–88) | 89 | 0 / 0 | 130 | 626 |
+| cn163-offpeak | one TCP carrier | 6 | 91 | 5249 (5127–8797) | 9096 | 29 / 25 | 59 | 0 |
+| cn163-offpeak | shipped default (standby + 30 ms copies) | 6 | 103 | 9903 (8486–10351) | 10651 | 18 / 15 | 91 | 0 |
+| cn163-offpeak | default + 1 UDP path | 6 | 87 | 195 (126–2543) | 2843 | 4 / 1 | 80 | 414 |
+| cn163-offpeak | default + 2 UDP paths | 6 | 85 | 98 (91–7614) | 7914 | 3 / 2 | 77 | 620 |
+| cn163-peak | one TCP carrier | 6 | 3306 | 8230 (6537–17826) | 18126 | 52 / 38 | 52 | 0 |
+| cn163-peak | shipped default (standby + 30 ms copies) | 6 | 3330 | 11053 (8818–16226) | 16527 | 40 / 32 | 86 | 0 |
+| cn163-peak | default + 1 UDP path | 6 | 89 | 5240 (369–20846) | 21146 | 20 / 6 | 69 | 380 |
+| cn163-peak | default + 2 UDP paths | 6 | 86 | 4058 (167–20844) | 21145 | 15 / 6 | 56 | 572 |
+
+Bytes are both directions, median of a run. UDP includes 28 bytes of headers
+per datagram; TCP is payload only, so the ratio overstates the UDP cost a bit.
+
+- The median delay on `cn163-peak` falls from seconds to the path's own delay,
+  and there are fewer stalls. Multi-second stalls remain in some runs.
+- The next section traces those stalls and measures the fix.
+- This is a model of TCP recovery and of two independent UDP paths on
+  loopback. It says nothing about UDP throttling on a real path.
+
+### After the stall fixes
+
+Traces of the peak runs above showed that UDP itself was silent during the long
+stalls, for three reasons, now changed:
+
+- The relay marked the session DETACHED once TCP had made no progress for
+  `t_live_ai` (5 s) and then sent nothing on UDP either. It now goes on while
+  UDP answers and the TCP carrier is still open.
+- A retransmission repaired one lost frame per interval, and a frame older than
+  the newest 64 was no longer repaired at all. It now fills the datagram with
+  overdue frames and tracks 256.
+- A frame over 1024 bytes stopped UDP until TCP delivered it, even when it was
+  only queued tokens. Up to 8 KiB in flight now goes over UDP in slices.
+
+Same harness and seeds, same date:
+
+| profile | arm | runs | delay p50 ms | delay p99 ms, median (range) | worst ms | stalls >300 ms / >1 s, all runs | TCP kB | UDP kB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| rtt170 | default + 1 UDP path | 1 | 86 | 88 (88–88) | 89 | 0 / 0 | 129 | 415 |
+| rtt170 | default + 2 UDP paths | 1 | 85 | 88 (88–88) | 89 | 0 / 0 | 129 | 626 |
+| cn163-offpeak | default + 1 UDP path | 6 | 87 | 204 (129–291) | 613 | 5 / 0 | 71 | 415 |
+| cn163-offpeak | default + 2 UDP paths | 6 | 85 | 92 (91–151) | 451 | 1 / 0 | 69 | 621 |
+| cn163-peak | default + 1 UDP path | 6 | 88 | 358 (347–861) | 1009 | 14 / 0 | 55 | 421 |
+| cn163-peak | default + 2 UDP paths | 6 | 86 | 264 (92–1002) | 1272 | 8 / 0 | 54 | 605 |
+
+Peak seeds 7–12, not used while fixing, with 2 UDP paths:
+
+| build | delay p50 ms | delay p99 ms, median (range) | worst ms | stalls >300 ms / >1 s, all runs |
+|---|---:|---:|---:|---:|
+| before | 86 | 3791 (1066–12084) | 12384 | 11 / 9 |
+| after | 86 | 326 (302–2570) | 2870 | 7 / 2 |
+
+Both remaining stalls over 1 s, and most of the shorter ones, are re-attaches:
+the client takes no datagrams from the moment it gives the old TCP carrier up
+until the new one is confirmed, which is a round trip at best and seconds when
+that exchange is lost.
+
+### Through re-attaches, and with less traffic
+
+2026-12-25, same harness. UDP now goes on through a re-attach, takes turns on
+the two flows, and stays silent while TCP acknowledges in time (design §4, §6).
+
+| profile | arm | seeds | delay p50 ms | delay p99 ms, median (range) | worst ms | stalls >300 ms / >1 s, all runs | TCP kB | UDP kB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| rtt170 | default + 1 UDP path | 1 | 86 | 89 (89–89) | 89 | 0 / 0 | 129 | 0.4 |
+| rtt170 | default + 2 UDP paths | 1 | 86 | 89 (89–89) | 89 | 0 / 0 | 129 | 0.9 |
+| cn163-offpeak | default + 1 UDP path | 1–6 | 87 | 282 (129–351) | 605 | 1 / 0 | 69 | 315 |
+| cn163-offpeak | default + 2 UDP paths | 1–6 | 87 | 107 (105–282) | 362 | 0 / 0 | 69 | 267 |
+| cn163-offpeak | default + 2 UDP paths | 7–12 | 87 | 121 (93–344) | 644 | 1 / 0 | 65 | 276 |
+| cn163-peak | default + 1 UDP path | 1–12 | 88 | 539 (330–695) | 851 | 18 / 0 | 50 | 382 |
+| cn163-peak | default + 2 UDP paths | 1–12 | 88 | 293 (131–347) | 615 | 2 / 0 | 42 | 324 |
+| cn163-peak | default + 2 UDP paths | 13–24 | 88 | 161 (111–296) | 366 | 1 / 0 | 40 | 316 |
+
+N was chosen on seeds 1–12; 13–24 (peak) and 7–12 (off-peak) were not used.
+
+### Streams that died without UDP
+
+The shipped default (standby, no UDP) on `cn163-peak`, seeds 1–24:
+
+| build | streams that broke | delay p99 ms, median, of those that finished | worst ms |
+|---|---:|---:|---:|
+| before | 2 of 24 (seed 4 reset, seed 11 hung) | 14481 | 45926 |
+| after | 0 of 24 | 14481 | 19668 |
+
+Both came from the two sides promoting the spare at different moments: a copy
+past a gap on the carrier the other side still called current was treated as a
+protocol violation, and a relay coming back from DETACHED forgot the carrier the
+client was using.

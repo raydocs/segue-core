@@ -119,6 +119,40 @@ async fn bytes_come_back_from_an_echo_peer() {
     assert!(seen.segments.iter().all(|segment| segment.conv() == conv));
 }
 
+/// Reading a datagram larger than the buffer fails on Windows alone, which
+/// must not stop the connection from receiving.
+#[tokio::test]
+async fn a_datagram_over_the_buffer_does_not_end_receiving() {
+    let (peer, _) = echo_peer(Vec::new()).await;
+    let front = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = front.local_addr().unwrap();
+    tokio::spawn(async move {
+        let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (mut up, mut down) = (vec![0; 65_535], vec![0; 65_535]);
+        let mut client = None;
+        loop {
+            tokio::select! {
+                Ok((length, from)) = front.recv_from(&mut up) => {
+                    if client.replace(from).is_none() {
+                        front.send_to(&[0; RECEIVE_BUFFER + 1], from).await.unwrap();
+                    }
+                    back.send_to(&up[..length], peer).await.unwrap();
+                }
+                Ok((length, _)) = back.recv_from(&mut down) => {
+                    front.send_to(&down[..length], client.unwrap()).await.unwrap();
+                }
+            }
+        }
+    });
+    let mut stream = connect(&[address], None, &config(Vec::new()), None, None)
+        .await
+        .unwrap();
+    stream.write_all(b"still here").await.unwrap();
+    let mut echoed = [0; 10];
+    within(stream.read_exact(&mut echoed)).await.unwrap();
+    assert_eq!(&echoed, b"still here");
+}
+
 #[tokio::test]
 async fn nothing_goes_out_until_the_first_write() {
     let (peer, seen) = echo_peer(Vec::new()).await;

@@ -27,6 +27,9 @@
 //! `SEGUE_PROFILES` and `SEGUE_SEEDS` (comma-separated, or `all`) restrict
 //! which rows run. Unset runs every profile and seed.
 //!
+//! `SEGUE_DGRAM=0|1|2` (default 0, as shipped) adds the UDP datagram
+//! accelerator to the token stream over that many separately impaired paths.
+//!
 //! Relay, ticket and SOCKS wiring matches `roaming_e2e.rs`. An AI route also
 //! needs a home line: the relay sends a confirmed AI target there, not direct.
 
@@ -34,7 +37,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -42,7 +45,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use base64::Engine as _;
 use segue_bench::impair::{self, TcpLoss};
-use segue_kernel::dial::{DialError, Dialer, Stream};
+use segue_kernel::dial::{Datagrams, DialError, Dialer, Stream, UdpSession};
 use segue_kernel::rules::{Action, RuleSet};
 use segue_kernel::session::{Exit, KernelDialer, SegueRoutes};
 use segue_kernel::socks::{serve, Kernel, REP_OK};
@@ -50,15 +53,15 @@ use segue_relay::cidr::Cidr;
 use segue_relay::config::Config;
 use segue_relay::dial::Resolver;
 use segue_relay::guard::Guard;
-use segue_relay::server::{serve as serve_relay, Relay};
+use segue_relay::server::{serve_with_dgram, Relay};
 use segue_relay::system_clock;
 use segue_relay::ticket::{generate_pkcs8, Claims, ExitClass, Signer};
 use segue_session::pool::Pool;
-use segue_session::{RedundancyConfig, RedundancyMode};
+use segue_session::{DgramConfig, RedundancyConfig, RedundancyMode};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, watch};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{mpsc, oneshot, watch};
 
 const EVENT_LEN: usize = 30;
 const EVENT_EVERY: Duration = Duration::from_millis(20);
@@ -134,6 +137,17 @@ fn redundancy_cfg() -> RedundancyConfig {
     RedundancyConfig {
         mode,
         ..Default::default()
+    }
+}
+
+/// `SEGUE_DGRAM=0|1|2`: UDP accelerator flows beside the TCP carrier, each
+/// through its own impaired path. Default 0, as shipped.
+fn dgram_flows() -> usize {
+    match std::env::var("SEGUE_DGRAM").as_deref() {
+        Err(_) | Ok("0") => 0,
+        Ok("1") => 1,
+        Ok("2") => 2,
+        Ok(v) => panic!("SEGUE_DGRAM={v} is not 0, 1 or 2"),
     }
 }
 
@@ -275,6 +289,9 @@ fn relay_env(home: Option<SocketAddr>) -> RelayEnv {
     );
     let mut cfg = Config::parse_in(&json, &dir.0).unwrap();
     cfg.redundancy = redundancy_cfg();
+    if dgram_flows() > 0 {
+        cfg.dgram = DgramConfig::for_ai_default();
+    }
     let guard = Guard {
         extra_blocked: vec![],
         exceptions: vec![Cidr::parse("127.0.0.1/32").unwrap()],
@@ -315,7 +332,113 @@ fn ticket(env: &RelayEnv) -> Vec<u8> {
     })
 }
 
-struct PlainCarrier;
+/// Plain TCP carriers, and the UDP path of each accelerator flow.
+struct PlainCarrier {
+    udp: Vec<SocketAddr>,
+}
+
+struct UdpPath(UdpSocket);
+
+#[async_trait]
+impl UdpSession for UdpPath {
+    fn max_payload(&self, _addr: &segue_routing::TargetAddr, _port: u16) -> usize {
+        1200
+    }
+
+    async fn send(
+        &self,
+        _addr: &segue_routing::TargetAddr,
+        _port: u16,
+        payload: &[u8],
+    ) -> Result<(), DialError> {
+        let sent = self.0.send(payload).await;
+        sent.map(drop).map_err(|e| DialError(e.to_string()))
+    }
+
+    async fn recv(&self, buf: &mut Vec<u8>) -> Result<(segue_routing::TargetAddr, u16), DialError> {
+        buf.clear();
+        buf.reserve(2048);
+        let read = self.0.recv_buf(buf).await;
+        read.map_err(|e| DialError(e.to_string()))?;
+        Ok((segue_routing::TargetAddr::Ip([127, 0, 0, 1].into()), 1))
+    }
+}
+
+/// What the accelerator put on the wire: datagrams and their bytes with an
+/// IPv4 and UDP header each, counted before the path loses any.
+#[derive(Default)]
+struct UdpWire {
+    packets: AtomicU64,
+    bytes: AtomicU64,
+}
+
+/// One UDP path to the relay with `profile`'s delay and loss each way.
+async fn spawn_udp_path(
+    relay: SocketAddr,
+    profile: impair::ImpairProfile,
+    seed: u64,
+    wire: Arc<UdpWire>,
+) -> SocketAddr {
+    let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let local = front.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut clients = std::collections::HashMap::new();
+        let mut buf = [0u8; 2048];
+        while let Ok((n, client)) = front.recv_from(&mut buf).await {
+            let up = match clients.get(&client) {
+                Some(up) => up,
+                None => {
+                    let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                    back.connect(relay).await.unwrap();
+                    let flow = seed.wrapping_add(clients.len() as u64 * 7919);
+                    let up = shape(profile.clone(), flow, wire.clone(), {
+                        let back = back.clone();
+                        move |data| drop(back.try_send(&data))
+                    });
+                    let down = shape(profile.clone(), !flow, wire.clone(), {
+                        let front = front.clone();
+                        move |data| drop(front.try_send_to(&data, client))
+                    });
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        while let Ok(n) = back.recv(&mut buf).await {
+                            let _ = down.send(buf[..n].to_vec());
+                        }
+                    });
+                    clients.entry(client).or_insert(up)
+                }
+            };
+            let _ = up.send(buf[..n].to_vec());
+        }
+    });
+    local
+}
+
+/// Loses or delays each datagram as `profile` says, then hands it to `send`.
+fn shape(
+    profile: impair::ImpairProfile,
+    seed: u64,
+    wire: Arc<UdpWire>,
+    send: impl Fn(Vec<u8>) + Clone + Send + 'static,
+) -> mpsc::UnboundedSender<Vec<u8>> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        let mut shaper = impair::Shaper::new(profile, seed);
+        while let Some(data) = rx.recv().await {
+            wire.packets.fetch_add(1, Ordering::Relaxed);
+            wire.bytes
+                .fetch_add(data.len() as u64 + 28, Ordering::Relaxed);
+            if let Some(at) = shaper.schedule(tokio::time::Instant::now(), data.len()) {
+                let send = send.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep_until(at).await;
+                    send(data);
+                });
+            }
+        }
+    });
+    tx
+}
 
 #[async_trait]
 impl Dialer for PlainCarrier {
@@ -336,6 +459,29 @@ impl Dialer for PlainCarrier {
             .map_err(|e| DialError(e.to_string()))?;
         let _ = stream.set_nodelay(true);
         Ok(Box::new(stream))
+    }
+
+    async fn dial_udp(
+        &self,
+        tag: Option<&str>,
+        _addr: &segue_routing::TargetAddr,
+        _port: u16,
+    ) -> Result<Datagrams, DialError> {
+        let path = match tag {
+            Some("udp1") => self.udp.first(),
+            Some("udp2") => self.udp.get(1),
+            _ => None,
+        };
+        let path = path.ok_or_else(|| DialError(format!("no udp path {tag:?}")))?;
+        let open = async {
+            let socket = UdpSocket::bind("127.0.0.1:0").await?;
+            socket.connect(path).await?;
+            io::Result::Ok(socket)
+        };
+        match open.await {
+            Ok(socket) => Ok(Box::new(UdpPath(socket))),
+            Err(e) => Err(DialError(e.to_string())),
+        }
     }
 }
 
@@ -411,6 +557,7 @@ async fn home_socks_one(sock: &mut TcpStream) -> io::Result<()> {
 fn session_dialer(
     engine: Arc<dyn Dialer>,
     proxy: SocketAddr,
+    dgram_relay: Option<SocketAddr>,
     ticket: Vec<u8>,
 ) -> Arc<KernelDialer> {
     let class = if exit_is_ai() {
@@ -430,8 +577,13 @@ fn session_dialer(
             name: "exit".into(),
             carrier: "tcp".into(),
             redundant_carrier: None,
-            dgram_carriers: Vec::new(),
-            dgram_relay: None,
+            // The accelerator asks for two flows; with one tag both share it,
+            // so a single-path run lets the second dial fail.
+            dgram_carriers: match dgram_flows() {
+                0 => Vec::new(),
+                _ => vec!["udp1".into(), "udp2".into()],
+            },
+            dgram_relay,
             fallbacks: Vec::new(),
             relay: proxy,
             node_id: 1,
@@ -691,6 +843,8 @@ async fn convo_session(sock: &mut TcpStream, buf: &mut Vec<u8>, waiters: Option<
 struct Stack {
     origin: SocketAddr,
     relay_addr: SocketAddr,
+    /// The relay's datagram socket, when the accelerator is on.
+    dgram_addr: Option<SocketAddr>,
     ticket: Vec<u8>,
     _stop: watch::Sender<bool>,
     _env: RelayEnv,
@@ -709,13 +863,19 @@ async fn stack() -> Stack {
     let relay_addr = listener.local_addr().unwrap();
     let (stop, stop_rx) = watch::channel(false);
     let relay = env.relay.clone();
+    let dgram = match dgram_flows() {
+        0 => None,
+        _ => Some(Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap())),
+    };
+    let dgram_addr = dgram.as_ref().map(|s| s.local_addr().unwrap());
     tokio::spawn(async move {
-        serve_relay(relay, listener, stop_rx).await;
+        serve_with_dgram(relay, listener, dgram, stop_rx).await;
     });
     let ticket = ticket(&env);
     Stack {
         origin,
         relay_addr,
+        dgram_addr,
         ticket,
         _stop: stop,
         _env: env,
@@ -759,6 +919,8 @@ struct TokenRow {
     resumes: u64,
     up_bytes: u64,
     down_bytes: u64,
+    udp_packets: u64,
+    udp_bytes: u64,
     payload_bytes: u64,
 }
 
@@ -774,8 +936,21 @@ async fn open_path(
     stack: &Stack,
     profile_name: &str,
     seed: u64,
-) -> (SocketAddr, impair::TcpRelay, Arc<KernelDialer>) {
+) -> (
+    SocketAddr,
+    impair::TcpRelay,
+    Arc<KernelDialer>,
+    Arc<UdpWire>,
+) {
     let profile = impair::profile(profile_name).expect("profile");
+    let wire = Arc::new(UdpWire::default());
+    let mut udp = Vec::new();
+    if let Some(relay) = stack.dgram_addr {
+        for flow in 1..=dgram_flows() as u64 {
+            let seed = seed.wrapping_add(flow * 1_000_003);
+            udp.push(spawn_udp_path(relay, profile.clone(), seed, wire.clone()).await);
+        }
+    }
     let impair = impair::serve_tcp(
         "127.0.0.1:0".parse().unwrap(),
         stack.relay_addr,
@@ -785,15 +960,20 @@ async fn open_path(
     )
     .await
     .expect("impair relay");
-    let dialer = session_dialer(Arc::new(PlainCarrier), impair.local, stack.ticket.clone());
+    let dialer = session_dialer(
+        Arc::new(PlainCarrier { udp }),
+        impair.local,
+        stack.dgram_addr,
+        stack.ticket.clone(),
+    );
     let socks_dialer: Arc<dyn Dialer> = dialer.clone();
     let socks = spawn_socks(socks_dialer, route_tag()).await;
-    (socks, impair, dialer)
+    (socks, impair, dialer, wire)
 }
 
 async fn run_token(stack: &Stack, profile: &'static str, seed: u64, seconds: u64) -> TokenRow {
     println!("run token {profile} seed {seed}");
-    let (socks, impair, dialer) = open_path(stack, profile, seed).await;
+    let (socks, impair, dialer, wire) = open_path(stack, profile, seed).await;
     let n = event_count(seconds);
     let connect_start = Instant::now();
     let mut sock = socks_connect(socks, "echo.test", stack.origin.port()).await;
@@ -874,13 +1054,15 @@ async fn run_token(stack: &Stack, profile: &'static str, seed: u64, seconds: u64
         resumes,
         up_bytes,
         down_bytes,
+        udp_packets: wire.packets.load(Ordering::Relaxed),
+        udp_bytes: wire.bytes.load(Ordering::Relaxed),
         payload_bytes: REQUEST.len() as u64 + n * EVENT_LEN as u64,
     }
 }
 
 async fn run_flows(stack: &Stack, profile: &'static str, seed: u64) -> FlowRow {
     println!("run flows {profile} seed {seed}");
-    let (socks, impair, dialer) = open_path(stack, profile, seed).await;
+    let (socks, impair, dialer, _wire) = open_path(stack, profile, seed).await;
     let mut samples = Vec::with_capacity(NEW_FLOWS);
     for i in 0..NEW_FLOWS {
         let t0 = Instant::now();
@@ -915,14 +1097,14 @@ fn print_token_table(rows: &[TokenRow]) {
     let class = class_name();
     println!("## token stream (redundancy={red})");
     println!(
-        "| class | standby | redundancy | profile | seed | ttft_ms | delay_p50_ms | delay_p99_ms | delay_p99.9_ms | delay_max_ms | ia_p50_ms | ia_p99_ms | ia_p99.9_ms | stalls_300 | stalls_1s | standby_dials | standby_bound | promotions | swaps | resumes | up_bytes | down_bytes | payload_bytes |"
+        "| class | standby | redundancy | profile | seed | ttft_ms | delay_p50_ms | delay_p99_ms | delay_p99.9_ms | delay_max_ms | ia_p50_ms | ia_p99_ms | ia_p99.9_ms | stalls_300 | stalls_1s | standby_dials | standby_bound | promotions | swaps | resumes | up_bytes | down_bytes | dgram | udp_packets | udp_bytes | payload_bytes |"
     );
     println!(
-        "|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+        "|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
     );
     for r in rows {
         println!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             class,
             mode,
             red,
@@ -945,6 +1127,9 @@ fn print_token_table(rows: &[TokenRow]) {
             r.resumes,
             r.up_bytes,
             r.down_bytes,
+            dgram_flows(),
+            r.udp_packets,
+            r.udp_bytes,
             r.payload_bytes
         );
     }
@@ -991,6 +1176,9 @@ fn token_json(row: &TokenRow) -> Value {
         "resumes": row.resumes,
         "up_bytes": row.up_bytes,
         "down_bytes": row.down_bytes,
+        "dgram_flows": dgram_flows(),
+        "udp_packets": row.udp_packets,
+        "udp_bytes": row.udp_bytes,
         "payload_bytes": row.payload_bytes,
     })
 }
@@ -1730,7 +1918,7 @@ async fn open_convo(
     .await
     .map_err(|err| io::Error::other(err.to_string()))?;
     let engine = Arc::new(CountingDialer { counts });
-    let dialer = session_dialer(engine, impair.local, stack.ticket.clone());
+    let dialer = session_dialer(engine, impair.local, None, stack.ticket.clone());
     let socks_dialer: Arc<dyn Dialer> = dialer.clone();
     let socks = spawn_socks(socks_dialer, route_tag()).await;
     let sock = tokio::time::timeout(

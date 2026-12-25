@@ -302,3 +302,80 @@ fn redundant_attach_rejected_when_connecting_or_detached() {
     assert!(relay.take_closed_carriers().contains(&3));
     assert_eq!(relay.redundant_carrier(&sid), None);
 }
+
+#[test]
+fn the_current_carrier_may_bring_a_copy_past_a_gap() {
+    let Opened {
+        mut relay,
+        sid,
+        secret,
+        now,
+        ..
+    } = opened();
+    relay.add_carrier(2);
+    relay.on_frame(2, attach(sid, secret), now);
+    // The client promoted carrier 2 and copies small frames to 1, which is
+    // still current here. The first one was lost with the old writer.
+    let data = |offset, data: &[u8]| Frame::Data {
+        offset,
+        data: data.to_vec(),
+        pad: 0,
+    };
+    relay.on_frame(1, data(5, b"world"), now);
+    assert_eq!(relay.state(&sid), Some(SessionState::Active));
+    relay.on_frame(2, data(0, b"hello"), now);
+    let mut buf = [0u8; 16];
+    assert_eq!(relay.read(&sid, &mut buf, now), 10);
+    assert_eq!(&buf[..10], b"helloworld");
+}
+
+#[test]
+fn a_detached_session_that_comes_back_on_its_spare_keeps_the_other_carrier() {
+    let Opened {
+        mut relay,
+        sid,
+        secret,
+        now,
+        ..
+    } = opened();
+    relay.add_carrier(2);
+    relay.on_frame(2, attach(sid, secret), now);
+    assert!(matches!(
+        relay.poll_transmit(2, now),
+        Some(Frame::RedundantOk(_))
+    ));
+    assert_eq!(relay.site_data(&sid, b"token"), 5);
+    assert!(relay.poll_transmit(1, now).is_some());
+
+    // Nothing is acknowledged: first the spare takes over, then the session
+    // detaches.
+    let live = Config::default().timing.t_live;
+    let swapped = now + live;
+    relay.handle_timeout(swapped);
+    assert_eq!(relay.current_carrier(&sid), Some(2));
+    while relay.poll_transmit(2, swapped).is_some() {}
+    let detached = swapped + live;
+    relay.handle_timeout(detached);
+    assert_eq!(relay.state(&sid), Some(SessionState::Detached));
+
+    // The client is heard on carrier 1. It may still use 2 as its current one.
+    let ack = Frame::Ack {
+        recv_offset: 5,
+        max_offset: 16 * 1024,
+    };
+    relay.on_frame(1, ack, detached);
+    assert_eq!(relay.state(&sid), Some(SessionState::Active));
+    assert_eq!(relay.current_carrier(&sid), Some(1));
+    assert_eq!(relay.redundant_carrier(&sid), Some(2));
+    relay.on_frame(
+        2,
+        Frame::Data {
+            offset: 0,
+            data: b"hello".to_vec(),
+            pad: 0,
+        },
+        detached,
+    );
+    let mut buf = [0u8; 8];
+    assert_eq!(relay.read(&sid, &mut buf, detached), 5);
+}

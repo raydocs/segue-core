@@ -367,6 +367,16 @@ impl SendHalf {
         }
     }
 
+    /// Move the cursor past the next frame, of at most `max_bytes`, without
+    /// sending it: something other than a carrier carries it. It is replayed
+    /// like any other unacknowledged byte.
+    pub(crate) fn skip_frame(&mut self, max_bytes: usize) -> Option<SentFrame> {
+        Some(match self.poll_next(max_bytes)? {
+            Next::Data { offset, n, .. } => SentFrame::Data { offset, len: n },
+            Next::Fin(offset) => SentFrame::Fin(offset),
+        })
+    }
+
     fn dup_slice_bounds(&self, offset: u64, len: usize) -> Option<(u64, usize, usize)> {
         let end = offset.checked_add(len as u64)?.min(self.data_end());
         let start_off = offset.max(self.acked);
@@ -1062,6 +1072,11 @@ impl RecvHalf {
             added += fresh.len();
         }
         added
+    }
+
+    /// Whether data past a missing byte is waiting.
+    pub(crate) fn has_gap(&self) -> bool {
+        !self.ooo.is_empty()
     }
 
     /// Populate `out` with up to `max` buffered out-of-order segment offsets.

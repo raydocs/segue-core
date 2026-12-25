@@ -379,6 +379,12 @@ Rules:
   about the carrier already left and is ignored. If that spare later goes
   quiet, the hint is a real loss: the session promotes a newer spare or
   re-attaches with RESUME, the ordinary way.
+- The two sides promote at different moments, so for a while each may write
+  its stream to the carrier the other still calls the spare, and small copies
+  to the other one. Once a spare was bound in a generation, both sides park
+  DATA past a gap on either carrier until the gap is filled. A relay that was
+  DETACHED and hears the client on the spare promotes it and keeps the
+  carrier it leaves bound: the client may be using that one.
 - After a promotion the client may ask again (`request_redundant`).
   `wants_redundant` is true once the session is active and no spare is
   attached. Nothing asks on its own.
