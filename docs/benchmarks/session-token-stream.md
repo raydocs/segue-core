@@ -905,3 +905,35 @@ Both remaining stalls over 1 s, and most of the shorter ones, are re-attaches:
 the client takes no datagrams from the moment it gives the old TCP carrier up
 until the new one is confirmed, which is a round trip at best and seconds when
 that exchange is lost.
+
+### Through re-attaches, and with less traffic
+
+2026-12-25, same harness. UDP now goes on through a re-attach, takes turns on
+the two flows, and stays silent while TCP acknowledges in time (design §4, §6).
+
+| profile | arm | seeds | delay p50 ms | delay p99 ms, median (range) | worst ms | stalls >300 ms / >1 s, all runs | TCP kB | UDP kB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| rtt170 | default + 1 UDP path | 1 | 86 | 89 (89–89) | 89 | 0 / 0 | 129 | 0.4 |
+| rtt170 | default + 2 UDP paths | 1 | 86 | 89 (89–89) | 89 | 0 / 0 | 129 | 0.9 |
+| cn163-offpeak | default + 1 UDP path | 1–6 | 87 | 282 (129–351) | 605 | 1 / 0 | 69 | 315 |
+| cn163-offpeak | default + 2 UDP paths | 1–6 | 87 | 107 (105–282) | 362 | 0 / 0 | 69 | 267 |
+| cn163-offpeak | default + 2 UDP paths | 7–12 | 87 | 121 (93–344) | 644 | 1 / 0 | 65 | 276 |
+| cn163-peak | default + 1 UDP path | 1–12 | 88 | 539 (330–695) | 851 | 18 / 0 | 50 | 382 |
+| cn163-peak | default + 2 UDP paths | 1–12 | 88 | 293 (131–347) | 615 | 2 / 0 | 42 | 324 |
+| cn163-peak | default + 2 UDP paths | 13–24 | 88 | 161 (111–296) | 366 | 1 / 0 | 40 | 316 |
+
+N was chosen on seeds 1–12; 13–24 (peak) and 7–12 (off-peak) were not used.
+
+### Streams that died without UDP
+
+The shipped default (standby, no UDP) on `cn163-peak`, seeds 1–24:
+
+| build | streams that broke | delay p99 ms, median, of those that finished | worst ms |
+|---|---:|---:|---:|
+| before | 2 of 24 (seed 4 reset, seed 11 hung) | 14481 | 45926 |
+| after | 0 of 24 | 14481 | 19668 |
+
+Both came from the two sides promoting the spare at different moments: a copy
+past a gap on the carrier the other side still called current was treated as a
+protocol violation, and a relay coming back from DETACHED forgot the carrier the
+client was using.

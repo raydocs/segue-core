@@ -227,10 +227,10 @@ struct Session {
     /// Last frame received on the current carrier. A stall swap follows the
     /// client when it starts sending on a spare after primary silence.
     carrier_rx: Instant,
-    /// Current carrier was promoted in-place in this generation (no RESUME),
-    /// so in-flight Stage 2 duplicates/FIN may arrive out of order relative to
-    /// `recv_offset`.
-    promoted_in_gen: bool,
+    /// A spare was bound in this generation. The client may promote it before
+    /// this side does, or the reverse, so either carrier can bring duplicates
+    /// or a FIN past `recv_offset`.
+    spare_in_gen: bool,
 }
 
 impl Session {
@@ -619,7 +619,9 @@ impl RelayTable {
                             promote_detached = true;
                         }
                     }
-                    if promote_detached && self.promote_bound_spare(&sid, now, false) {
+                    // The carrier left stays bound: the client may have made it its
+                    // current one, and would wait on it for good.
+                    if promote_detached && self.promote_bound_spare(&sid, now, true) {
                         is_current = true;
                     }
                 }
@@ -667,7 +669,7 @@ impl RelayTable {
     /// Replays unacked downlink from the last acknowledged offset.
     ///
     /// `demote` keeps the previous current carrier bound as the spare. A hard
-    /// close (or detached recovery) passes `false`. A spare that was itself
+    /// close passes `false`. A spare that was itself
     /// demoted and has received nothing since is not promoted.
     fn promote_bound_spare(&mut self, sid: &SessionId, now: Instant, demote: bool) -> bool {
         let Some(red) = self
@@ -710,7 +712,6 @@ impl RelayTable {
         s.detached_since = None;
         s.last_progress = now;
         s.carrier_rx = now;
-        s.promoted_in_gen = true;
         if s.connected && s.state != SessionState::Connecting {
             s.state = SessionState::Active;
         }
@@ -957,7 +958,7 @@ impl RelayTable {
                     keepalive: self.keepalive_for(o.t_stall_ms),
                     exit_class: o.exit_class,
                     carrier_rx: now,
-                    promoted_in_gen: false,
+                    spare_in_gen: false,
                 };
                 let device = s.device;
                 self.sessions.insert(sid, s);
@@ -1103,6 +1104,7 @@ impl RelayTable {
             }
         }
         if let Some(s) = self.sessions.get_mut(&sid) {
+            s.spare_in_gen = true;
             s.redundant = Some(Box::new(RelayRedundant {
                 cid,
                 demoted_at: None,
@@ -1162,7 +1164,7 @@ impl RelayTable {
         s.detached_since = None;
         s.last_progress = now;
         s.carrier_rx = now;
-        s.promoted_in_gen = false;
+        s.spare_in_gen = false;
         // The accelerator keeps its binding until the client uses the one of
         // the new generation.
         if let Some(d) = s.dgram.as_mut() {
@@ -1214,7 +1216,7 @@ impl RelayTable {
         let hold = self.hold_fin;
         let dgram_cfg = self.cfg.dgram;
         let s = self.sessions.get_mut(sid).unwrap();
-        let allow_gap = !from_current || s.promoted_in_gen;
+        let allow_gap = !from_current || s.spare_in_gen;
         let mut progressed = false;
         match frame {
             Frame::DgramBind(bind) => {

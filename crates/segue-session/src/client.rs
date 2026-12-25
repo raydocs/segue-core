@@ -274,6 +274,10 @@ pub struct ClientSession {
     /// generation did not change. A `STALL` hint that arrives while this
     /// carrier is still receiving is about the carrier already left.
     promoted_in_gen: bool,
+    /// A spare was bound in this generation. The relay may promote it before
+    /// this side does, or the reverse, so either carrier can bring duplicates
+    /// or a FIN past `recv_offset`.
+    spare_in_gen: bool,
     /// The current carrier's OPEN/RESUME has been answered.
     confirmed: bool,
     hello: Option<Box<Frame>>,
@@ -398,6 +402,7 @@ impl ClientSession {
             dgram_flows: 0,
             want_redundant: false,
             promoted_in_gen: false,
+            spare_in_gen: false,
             confirmed: false,
             hello: None,
             rst: None,
@@ -854,6 +859,7 @@ impl ClientSession {
         // the old generation; keeping it would make that generation
         // ambiguous, so it is dropped (rule 6).
         self.promoted_in_gen = false;
+        self.spare_in_gen = false;
         self.stall_hint = None;
         if self.carrier != Some(cid) {
             self.drop_spare_for_move();
@@ -1421,6 +1427,7 @@ impl ClientSession {
         if let Frame::RedundantOk(ok) = frame {
             let bound = self.redundant_bound();
             if gen == Some(ok.attach_gen) && !bound {
+                self.spare_in_gen = true;
                 if let Some(r) = self.redundant.as_mut() {
                     r.bound = true;
                     r.hello = false;
@@ -1629,7 +1636,7 @@ impl ClientSession {
             Frame::Pad(_) | Frame::Dgram { .. } => {}
             Frame::Data { offset, data, .. } if self.confirmed => {
                 let end = offset.saturating_add(data.len() as u64);
-                let n = if self.promoted_in_gen {
+                let n = if self.spare_in_gen {
                     self.recv.on_data_ooo(offset, &data, now)?
                 } else {
                     self.recv.on_data(offset, &data, now)?
@@ -1671,7 +1678,7 @@ impl ClientSession {
                 }
             }
             Frame::Fin { offset } if self.confirmed => {
-                if self.promoted_in_gen && offset > self.recv.recv_offset() {
+                if self.spare_in_gen && offset > self.recv.recv_offset() {
                     return Ok(());
                 }
                 if let Some(d) = self.dgram.as_mut() {
