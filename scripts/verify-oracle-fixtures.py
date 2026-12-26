@@ -72,7 +72,25 @@ XRAY_CORE_COMMIT = "676eaf66f8f05d4d558ee7a74b4736623d3feeb9"
 XRAY_CORE_MODULE_VERSION = "v1.260327.1-0.20261109052709-676eaf66f8f0"
 XRAY_CORE_MODULE_SUM = "h1:p2uoadP+ulClbJ9dn+QioF2SfBqRly6VoKJosHqwcRo="
 XRAY_CORE_GO_MOD_SUM = "h1:qOpfp0I7DlfhmEHyiv0OV+6jbalzb41EFGegv0UfzBE="
-XRAY_CORE_MODULES = (MASQUERADE_MODULE, GRPC_MODULE)
+# The masquerade oracle is pinned to a commit of main after that release, for
+# the two-week Chrome and Firefox versions of #7725. Go back to the release pin
+# once a release has them.
+MASQUERADE_XRAY_CORE_COMMIT = "cb0b20ee851d"
+# Module: what it is, then its version, sum and go.mod sum.
+XRAY_CORE_MODULES = {
+    MASQUERADE_MODULE: (
+        f"main after {XRAY_CORE_TAG} ({MASQUERADE_XRAY_CORE_COMMIT})",
+        "v1.260327.1-0.20261222153708-cb0b20ee851d",
+        "h1:fKiNm8MvviHMyYHbkBGort9bV0C5zzbIeDYP7h1Inaw=",
+        "h1:dBSBOKvWmlqnvZKc9s+I+fbNO9STPtxfbmQf6+HF1cc=",
+    ),
+    GRPC_MODULE: (
+        f"{XRAY_CORE_TAG} ({XRAY_CORE_COMMIT})",
+        XRAY_CORE_MODULE_VERSION,
+        XRAY_CORE_MODULE_SUM,
+        XRAY_CORE_GO_MOD_SUM,
+    ),
+}
 XRAY_CORE_ALLOWED_UNTRACKED = frozenset(("xray", "xray.exe", "target/"))
 
 # The browsers a masquerade header block draws a version for, in the order the
@@ -176,7 +194,7 @@ def verify_xray_core_checkout(checkout: Path) -> None:
 
 
 def verify_xray_core_source_pin() -> None:
-    """Require every oracle source to resolve to Xray-core v26.11.9.
+    """Require every oracle source to resolve to its pinned Xray-core.
 
     CI needs no Xray-core checkout because the Go modules consume the immutable
     pseudo-version. A developer checkout remains optional for the same reason,
@@ -184,7 +202,7 @@ def verify_xray_core_source_pin() -> None:
     directory exists, silently accepting a different HEAD would make local
     oracle and interoperability evidence describe different reference sources.
     """
-    for module in XRAY_CORE_MODULES:
+    for module, (source, *pin) in XRAY_CORE_MODULES.items():
         resolved = subprocess.run(
             [
                 "go",
@@ -222,17 +240,13 @@ def verify_xray_core_source_pin() -> None:
             metadata.get("Sum"),
             metadata.get("GoModSum"),
         )
-        expected = (
-            XRAY_CORE_MODULE_VERSION,
-            XRAY_CORE_MODULE_SUM,
-            XRAY_CORE_GO_MOD_SUM,
-        )
+        expected = tuple(pin)
         if actual != expected:
             raise SystemExit(
                 f"{module} resolves the wrong Xray-core source: "
                 f"version={actual[0]!r}, sum={actual[1]!r}, "
-                f"go.mod sum={actual[2]!r}; expected {XRAY_CORE_TAG} "
-                f"({XRAY_CORE_COMMIT}), module {expected[0]!r}, "
+                f"go.mod sum={actual[2]!r}; expected {source}, "
+                f"module {expected[0]!r}, "
                 f"sum={expected[1]!r}, go.mod sum={expected[2]!r}"
             )
 

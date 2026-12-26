@@ -1980,6 +1980,33 @@ async fn unknown_session_then_home_unavailable_leaves_the_exit_down() {
     );
     assert_ne!(la_posture(&l), Posture::Connected);
     ai_refused_fast(&l, "Home down").await;
+    // The relay answers, but Home is what is missing.
+    let _ = l.d.probe().await;
+    assert_ne!(la_posture(&l), Posture::Connected);
+}
+
+/// A relay restart ends the AI session it no longer knows, and leaves the
+/// exit unproven with no session to prove it. The helper's guard keeps new
+/// AI flows away until the kernel is connected, so the probe has to recover
+/// the exit by itself, once the relay really answers.
+#[tokio::test]
+async fn a_probe_proves_an_exit_whose_failed_session_is_gone() {
+    let l = lab();
+    l.d.set_exit("la").unwrap();
+    l.d.probe().await.unwrap();
+    let gone = HealthReporter::new(l.d.state.clone(), 0);
+    gone.report(SessionHealth::Failed);
+    l.d.probe().await.unwrap();
+    assert_ne!(la_posture(&l), Posture::Connected, "beside a live failure");
+    drop(gone);
+    // A carrier that connects and carries nothing is no proof.
+    l.la_drop_plan.lock().unwrap().extend([true, true, true]);
+    assert!(l.d.probe().await.is_err());
+    assert_ne!(la_posture(&l), Posture::Connected, "without an answer");
+    l.la_drop_plan.lock().unwrap().clear();
+    l.d.probe().await.unwrap();
+    assert_eq!(la_posture(&l), Posture::Connected);
+    roundtrip(l.d.dial(Some("ai"), &site(), 443).await.unwrap()).await;
 }
 
 /// Refuses OPENs to `denied.example`, allows the rest.
@@ -3522,10 +3549,12 @@ async fn network_change_clears_old_path_unproven_latch_and_keeps_ai_pin() {
         assert_eq!(st.health[0].ks.posture(), Posture::Reconnecting);
     }
     l.d.set_exit("la").unwrap();
-    // Without an OS network change, a bare carrier probe does not clear
-    // `unproven` (r9 F5).
-    l.d.probe().await.unwrap();
+    // Without an OS network change, a carrier that connects but gets no
+    // answer from the relay does not clear `unproven` (r9 F5).
+    l.la_drop_plan.lock().unwrap().extend([true, true, true]);
+    assert!(l.d.probe().await.is_err());
     assert_eq!(l.d.posture(), Posture::Reconnecting);
+    l.la_drop_plan.lock().unwrap().clear();
 
     // An OS route change moves onto a new network: old-network failure state is
     // cleared while AI egress pinning and user disconnect remain respected.

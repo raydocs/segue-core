@@ -89,6 +89,13 @@ pub struct Iter {
     /// client writes a request.
     go_order: bool,
 
+    /// xray-rust: names every value of a repeated field, so that each of them
+    /// is looked up and indexed on its own.
+    repeat_names: bool,
+
+    /// The name of the last field, for `repeat_names`.
+    last_name: Option<HeaderName>,
+
     /// Header fields
     fields: header::IntoIter<HeaderValue>,
 }
@@ -289,16 +296,30 @@ impl Headers {
         // At this point, the `is_end_headers` flag should always be set
         debug_assert!(self.flags.is_end_headers());
 
+        // xray-rust: Chromium's request HEADERS carry a priority.
+        let weight = (encoder.chromium() && self.header_block.pseudo.method.is_some())
+            .then(|| chromium_weight(&self.header_block.fields));
+
         // Get the HEADERS frame head
-        let head = self.head();
+        let head = self.head(weight.is_some());
 
         self.header_block
             .into_encoding(encoder)
-            .encode(&head, dst, Some(encoder), |_| {})
+            .encode(&head, dst, Some(encoder), |dst| {
+                if let Some(weight) = weight {
+                    // Exclusive, on stream 0.
+                    dst.put_u32(1 << 31);
+                    dst.put_u8(weight);
+                }
+            })
     }
 
-    fn head(&self) -> Head {
-        Head::new(Kind::Headers, self.flags.into(), self.stream_id)
+    fn head(&self, priority: bool) -> Head {
+        let mut flags = self.flags;
+        if priority {
+            flags.0 |= PRIORITY;
+        }
+        Head::new(Kind::Headers, flags.into(), self.stream_id)
     }
 }
 
@@ -326,6 +347,23 @@ impl fmt::Debug for Headers {
         // `fields` and `pseudo` purposefully not included
         builder.finish()
     }
+}
+
+/// xray-rust: the weight Chromium gives a request, less one as on the wire,
+/// for the urgency in its `priority` field, or for the `u=1` of a `fetch()`
+/// without one (`Spdy3PriorityToHttp2Weight`). Its lowest is `u=5`.
+fn chromium_weight(fields: &HeaderMap) -> u8 {
+    let urgency = fields
+        .get_all("priority")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|member| member.trim().strip_prefix("u=")?.parse::<u8>().ok())
+        .rfind(|urgency| *urgency <= 7)
+        .unwrap_or(1)
+        .min(5);
+
+    (255.9_f32 / 7.0 * f32::from(7 - urgency)) as u8
 }
 
 // ===== util =====
@@ -769,9 +807,15 @@ impl Iterator for Iter {
 
         self.pseudo = None;
 
-        self.fields
-            .next()
-            .map(|(name, value)| Field { name, value })
+        let (mut name, value) = self.fields.next()?;
+        if self.repeat_names {
+            if name.is_some() {
+                self.last_name.clone_from(&name);
+            } else {
+                name.clone_from(&self.last_name);
+            }
+        }
+        Some(Field { name, value })
     }
 }
 
@@ -1021,6 +1065,8 @@ impl HeaderBlock {
             pseudo: Some(self.pseudo),
             authority_first: encoder.authority_first(),
             go_order: encoder.go_pseudo_order(),
+            repeat_names: encoder.chromium(),
+            last_name: None,
             fields: self.fields.into_iter(),
         };
 

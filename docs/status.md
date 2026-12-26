@@ -177,10 +177,10 @@ accepted. Without VLESS encryption, Vision remains refused because XHTTP returns
 rather than the security connection Vision needs to splice into.
 
 The unreleased XHTTP/H2 implementation raises per-stream receive credit from
-65,535 bytes to 4 MiB to address the single-download RTT ceiling in issue #28.
-The connection window stays at 16 MiB. An optional Rust-specific
+65,535 bytes to 6 MiB, Chrome's, to address the single-download RTT ceiling in
+issue #28. The connection window is Chrome's 15 MiB. An optional Rust-specific
 `xhttpSettings.h2StreamReceiveWindow`
-selects 65,535–16,777,216 bytes; absent/null retains 4 MiB. Independent
+selects 65,535–16,777,216 bytes; absent/null retains 6 MiB. Independent
 downloads have their own setting. Other protocol decisions are recorded in
 the [follow-up plan](transport-window-followups.md). Larger credit permits
 more data per unread response and fewer completely stalled responses before

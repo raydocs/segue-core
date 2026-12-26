@@ -365,6 +365,10 @@ pub struct Builder {
 
     /// xray-rust: request pseudo-headers in the order of Go's client.
     go_request_pseudo_order: bool,
+
+    /// xray-rust: opens the connection and writes requests as Chromium does,
+    /// with this many unread bytes returned to the connection window.
+    chromium_unread_allowance: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -699,6 +703,7 @@ impl Builder {
             authority_after_method: false,
             go_hpack_choices: false,
             go_request_pseudo_order: false,
+            chromium_unread_allowance: None,
         }
     }
 
@@ -1205,6 +1210,27 @@ impl Builder {
         self
     }
 
+    /// Opens the connection and writes requests the way Chromium does.
+    ///
+    /// - The preface, `SETTINGS` and the connection's `WINDOW_UPDATE` go out
+    ///   in one write, and every later frame in one of its own.
+    /// - Requests have their pseudo-headers as `:method`, `:authority`,
+    ///   `:scheme`, `:path`, HPACK representations as Chromium's encoder picks
+    ///   them, and the priority of their `priority` field on `HEADERS`.
+    /// - A `WINDOW_UPDATE` is due once almost half of a window is released.
+    /// - A user `PING` carries its number.
+    ///
+    /// The values of `SETTINGS` and the order of header fields stay the
+    /// caller's. Up to `unread_allowance` bytes that no stream has read yet
+    /// are returned to the connection window when they arrive, so that a few
+    /// stalled streams do not stop the others; unread data is thus limited to
+    /// the connection window plus the allowance. This takes precedence over
+    /// [`Self::stream_window_update_threshold`].
+    pub fn chromium(&mut self, unread_allowance: u32) -> &mut Self {
+        self.chromium_unread_allowance = Some(unread_allowance);
+        self
+    }
+
     /// Sends a stream's WINDOW_UPDATE once `size` bytes of released capacity
     /// have accumulated, or once the update would at least double the window
     /// the peer sees, instead of waiting for half of the remaining window.
@@ -1390,14 +1416,16 @@ where
 
 // ===== impl Connection =====
 
+/// The client connection preface.
+const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
 async fn bind_connection<T>(io: &mut T) -> Result<(), crate::Error>
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
     tracing::debug!("binding client connection");
 
-    let msg: &'static [u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-    io.write_all(msg).await.map_err(crate::Error::from_io)?;
+    io.write_all(PREFACE).await.map_err(crate::Error::from_io)?;
 
     tracing::debug!("client connection bound");
 
@@ -1413,10 +1441,17 @@ where
         mut io: T,
         builder: Builder,
     ) -> Result<(SendRequest<B>, Connection<T, B>), crate::Error> {
-        bind_connection(&mut io).await?;
+        let chromium = builder.chromium_unread_allowance.is_some();
+        if !chromium {
+            bind_connection(&mut io).await?;
+        }
 
         // Create the codec
         let mut codec = Codec::new(io);
+
+        if chromium {
+            codec.buffer_preface(PREFACE);
+        }
 
         if let Some(max) = builder.settings.max_frame_size() {
             codec.set_max_recv_frame_size(max as usize);
@@ -1432,6 +1467,9 @@ where
         codec.set_authority_first(builder.authority_after_method);
         codec.set_go_hpack_choices(builder.go_hpack_choices);
         codec.set_go_pseudo_order(builder.go_request_pseudo_order);
+        if chromium {
+            codec.set_chromium_requests();
+        }
 
         // Send initial settings frame
         codec
@@ -1451,6 +1489,7 @@ where
                 settings: builder.settings,
                 data_frame_budget: builder.data_frame_budget,
                 stream_window_update_threshold: builder.stream_window_update_threshold,
+                chromium_unread_allowance: builder.chromium_unread_allowance,
             },
         );
         let send_request = SendRequest {
@@ -1461,6 +1500,13 @@ where
         let mut connection = Connection { inner };
         if let Some(sz) = builder.initial_target_connection_window_size {
             connection.set_target_window_size(sz);
+        }
+
+        if chromium {
+            std::future::poll_fn(|cx| connection.inner.poll_flush_opening(cx))
+                .await
+                .map_err(crate::Error::from_io)?;
+            connection.inner.set_flush_each_frame();
         }
 
         Ok((send_request, connection))

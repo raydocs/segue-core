@@ -1,4 +1,4 @@
-use crate::frame::Reason;
+use crate::frame::{self, Reason};
 use crate::proto::{WindowSize, MAX_WINDOW_SIZE};
 
 use std::fmt;
@@ -63,6 +63,43 @@ fn a_minimum_update_releases_anything_that_doubles_a_nearly_closed_window() {
     flow.assign_capacity(1000).unwrap();
 
     assert_eq!(flow.unclaimed_capacity_at(Some(4096)), Some(1000));
+}
+
+/// xray-rust: how much of a receive window of `window` bytes is held before it
+/// goes back to the peer. Chromium holds half, so what is left on the way never
+/// reaches a second update and a fast sender uses only half of the window per
+/// round trip. Holding a 64th less gives two updates per round trip, still as
+/// many per byte as Chromium's.
+fn chromium_hold(window: WindowSize) -> WindowSize {
+    window / 2 - window / 64
+}
+
+#[test]
+fn chromium_returns_credit_only_past_almost_half_of_the_window() {
+    const WINDOW: WindowSize = 6 << 20;
+    let mut flow = FlowControl::new();
+    flow.inc_window(WINDOW).unwrap();
+    flow.assign_capacity(WINDOW).unwrap();
+
+    // The sender used the whole window; the reader has released some of it.
+    flow.send_data(WINDOW).unwrap();
+    flow.assign_capacity(chromium_hold(WINDOW)).unwrap();
+    assert_eq!(flow.chromium_due(WINDOW, 0), 0);
+
+    flow.assign_capacity(1).unwrap();
+    let due = flow.chromium_due(WINDOW, 0);
+    assert_eq!(due, chromium_hold(WINDOW) + 1);
+
+    // Released before the update is written: it waits for the next one.
+    flow.assign_capacity(16_384).unwrap();
+    assert_eq!(flow.chromium_due(WINDOW, due), due);
+    flow.inc_window(due).unwrap();
+    assert_eq!(flow.chromium_due(WINDOW, 0), 0);
+
+    // Which the same window still has room for, or a fast sender would use
+    // only half of it per round trip.
+    flow.assign_capacity(WINDOW - due - 16_384).unwrap();
+    assert_eq!(flow.chromium_due(WINDOW, 0), chromium_hold(WINDOW) + 16_384);
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -165,6 +202,26 @@ impl FlowControl {
         } else {
             Some(unclaimed as WindowSize)
         }
+    }
+
+    /// xray-rust: Chromium's policy for a receive window of `window` bytes,
+    /// called whenever capacity is released: the size of the next
+    /// WINDOW_UPDATE, which grows from `due` once more than [`chromium_hold`]
+    /// further bytes are unclaimed.
+    ///
+    /// Chromium releases a DATA frame at a time. What a larger release, or
+    /// one made before the update is written, has beyond that waits for the
+    /// next update; adding it would leave too little of the window for a
+    /// second one per round trip.
+    pub fn chromium_due(&self, window: WindowSize, mut due: WindowSize) -> WindowSize {
+        let unclaimed = i64::from(self.available.0) - i64::from(self.window_size.0);
+        let hold = chromium_hold(window);
+
+        while unclaimed - i64::from(due) > i64::from(hold) {
+            let frame = i64::from(hold) + i64::from(frame::DEFAULT_MAX_FRAME_SIZE);
+            due += (unclaimed - i64::from(due)).min(frame) as WindowSize;
+        }
+        due
     }
 
     /// Increase the window size.
