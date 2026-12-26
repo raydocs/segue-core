@@ -254,6 +254,10 @@ struct Health {
     /// are black-holed. Cleared by [`SessionHealth::Up`] (OPENED, or data
     /// moving end to end).
     unproven: bool,
+    /// The last word on this exit was a refusal ([`refusal_fails_exit`]):
+    /// the relay answers, but does not serve this device's sessions, so
+    /// its answer to a CTRL_HELLO clears nothing.
+    refused: bool,
     /// Every live session on this exit, by reporter id: its own health,
     /// apart from its recovery budget (r10 N6).
     sessions: HashMap<u64, SessionMark>,
@@ -300,6 +304,7 @@ impl Health {
             network: 0,
             last_fail: None,
             unproven: false,
+            refused: false,
             sessions: HashMap::new(),
             quality: QualityTracker::new(),
             ladder: ladder::Ladder::new(1),
@@ -321,6 +326,12 @@ impl Health {
     /// Live sessions whose last report was a failure.
     fn failing(&self) -> usize {
         self.sessions.values().filter(|m| m.failing).count()
+    }
+
+    /// Unproven by sessions that are gone, not by a refusal: nothing left
+    /// here will prove it (a live failing session redials and does).
+    fn orphaned(&self) -> bool {
+        self.unproven && !self.refused && self.failing() == 0
     }
 
     /// A live session, not failing, proved the path or showed it alive
@@ -1049,6 +1060,7 @@ impl KernelDialer {
             h.ks_event(Event::UserConnect);
             h.last_fail = None;
             h.unproven = false;
+            h.refused = false;
         }
         self.off.send_replace(false);
     }
@@ -1115,6 +1127,7 @@ impl KernelDialer {
                 h.ladder.on_probe(None);
                 h.last_fail = None;
                 h.unproven = false;
+                h.refused = false;
                 for m in h.sessions.values_mut() {
                     m.failing = false;
                 }
@@ -1160,6 +1173,23 @@ impl KernelDialer {
             };
             match result {
                 Ok(carrier) => {
+                    let orphaned = {
+                        let st = self.state.lock().unwrap();
+                        if st.check_connection(&off).is_err() {
+                            return Err(DialError("probe cancelled".into()));
+                        }
+                        st.health[i].orphaned()
+                    };
+                    if orphaned {
+                        match self.prove(i, carrier, &off).await {
+                            Ok(()) => return Ok(()),
+                            Err(e) => last = e,
+                        }
+                        if !auto {
+                            break;
+                        }
+                        continue;
+                    }
                     let st = self.state.lock().unwrap();
                     if st.check_connection(&off).is_err() {
                         return Err(DialError("probe cancelled".into()));
@@ -1180,6 +1210,58 @@ impl KernelDialer {
             return Ok(());
         }
         Err(last)
+    }
+
+    /// Exit `i` is down because of sessions that have all ended since, so
+    /// none of them can bring the proof. Waiting for a new one waits
+    /// forever: the AI lock's guard keeps AI traffic away from a kernel that
+    /// is not connected. Ask the relay itself, on the carrier just dialed:
+    /// its CTRL_HELLO answer is a valid protocol answer end to end.
+    async fn prove(
+        &self,
+        i: usize,
+        carrier: BoxCarrier,
+        off: &watch::Receiver<bool>,
+    ) -> Result<(), DialError> {
+        let Some(route) = self.routes.values().next() else {
+            return Ok(());
+        };
+        let network = self.state.lock().unwrap().health[i].network;
+        let hello = CtrlHello {
+            version: VERSION,
+            ticket: route.ticket.to_vec(),
+            held_anchors: vec![self.exits[i].node_id],
+        };
+        let mut disconnect = off.clone();
+        let answer = tokio::select! {
+            biased;
+            _ = disconnect.changed() => return Err(DialError("disconnected".into())),
+            a = tokio::time::timeout(ladder::FALLBACK_AFTER, ladder::check_relay(carrier, &hello)) => {
+                a.ok().flatten()
+            }
+        };
+        let mut st = self.state.lock().unwrap();
+        st.check_connection(off)
+            .map_err(|e| DialError(e.to_string()))?;
+        match answer {
+            Some(Ok(())) => {
+                let h = &mut st.health[i];
+                if h.network == network && h.orphaned() {
+                    h.unproven = false;
+                    h.last_fail = None;
+                    h.ks_event(Event::ChannelUp);
+                }
+                Ok(())
+            }
+            Some(Err(c)) => {
+                *self.channels[i].rejected.lock().unwrap() = Some(c);
+                if c == code::REVOKED {
+                    st.revoke(c, &self.revoked, &self.warm);
+                }
+                Err(DialError(format!("relay refused (code {c})")))
+            }
+            None => Err(DialError("relay did not answer".into())),
+        }
     }
 
     #[cfg(test)]
@@ -1921,6 +2003,7 @@ impl KernelDialer {
             let h = &mut st.health[i];
             if !h.proven(Instant::now()) {
                 h.unproven = true;
+                h.refused = true;
                 mark_failed(h);
             }
         }
@@ -1971,6 +2054,7 @@ fn session_health(h: &mut Health, id: u64, r: SessionHealth, now: Instant) {
             m.failing = false;
             m.ok_at = Some(now);
             h.unproven = false;
+            h.refused = false;
             h.last_fail = None;
             h.ks_event(Event::ChannelUp);
         }
