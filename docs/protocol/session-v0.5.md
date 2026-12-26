@@ -478,6 +478,7 @@ used for the fatal checks of rules 2 and 6. Sending is bounded by the peer's
 advertised `max_offset` (`peer_max`): `poll_next` stops at
   `min(data_end, peer_max)` (`flow.rs:260-288`). New application bytes are
 accepted only while the replay buffer (capped by `replay_cap`, default 2 MiB,
+4 MiB on a relay,
 `lib.rs:139-156`) and the pool grant cover them — backpressure, never loss
 (`write`/`write_capacity`, `flow.rs:127-205`).
 
@@ -502,7 +503,11 @@ the cap limits it" (`flow.rs:519-535`). Growth is **not** taken back when the
 app reads slowly (like TCP receive autotuning); the window falls back to the
 initial credit only after `idle_after` (1 s) with no data (`update_credit`,
 `flow.rs:709-775`). Under pool pressure the target is capped at the pool's fair
-share (`flow.rs:742-744`).
+share (`flow.rs:742-744`). `window_cap` is 4 MiB by default and 2 MiB on a
+relay. One session takes at most 4/5 of the growth budget the others left
+(`GROWTH_TAKE`), so later sessions always find room to grow and busy ones end up
+with equal windows. A relay reads the site for a non-AI session only up to twice
+the client's credit ahead (at least 64 KiB), not up to its replay cap.
 
 ### 4.4 Attach generations and what is retransmitted
 

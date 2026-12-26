@@ -248,10 +248,11 @@ fn window_is_bounded_by_the_cap_on_an_unlimited_link() {
     let run = bulk(rtt, None, None, Duration::from_secs(3));
     let cap = Limits::default().window_cap;
     assert!(run.max_grant <= cap, "grant {} > cap {cap}", run.max_grant);
-    // Window-limited at the cap: about cap per RTT.
-    let expect = cap as f64 / rtt.as_secs_f64();
+    // Limited by the window or by what the sender may keep for replay,
+    // whichever is smaller: about that much per RTT.
+    let expect = cap.min(Limits::default().replay_cap) as f64 / rtt.as_secs_f64();
     eprintln!(
-        "unlimited link: steady {:.2} MB/s (cap/RTT {:.2} MB/s)",
+        "unlimited link: steady {:.2} MB/s (limit/RTT {:.2} MB/s)",
         run.steady / MB,
         expect / MB
     );
@@ -401,6 +402,48 @@ fn quiet_grown_sessions_leave_the_pool_to_admission() {
         (elastic - held) / 1024
     );
     assert!(fresh.len() >= 200, "{} fresh sessions", fresh.len());
+}
+
+#[test]
+fn a_later_download_gets_its_part_from_one_that_filled_the_window() {
+    // One download may take a window as large as the whole growth budget.
+    // The next ones must not stay at the initial credit because of it.
+    let (pool_s, pool_r) = (Pool::new(64 << 20), Pool::new(8 << 20));
+    let rtt = Duration::from_millis(100);
+    let t0 = Instant::now();
+    let flow = |now| {
+        let mut f = Flow::new(&pool_s, &pool_r, rtt, None, now).unwrap();
+        // One socket buffer per tick, not the whole window at once.
+        f.piece = 16 * 1024;
+        f
+    };
+    let mut flows = vec![flow(t0)];
+    let mut now = t0;
+    let mut mark = Vec::new();
+    while now < t0 + Duration::from_secs(7) {
+        if flows.len() == 1 && now >= t0 + Duration::from_secs(3) {
+            assert!(flows[0].r.grant_bytes() > 2 << 20, "the first one grew");
+            flows.extend([flow(now), flow(now), flow(now)]);
+        }
+        if mark.is_empty() && now >= t0 + Duration::from_secs(5) {
+            mark = flows.iter().map(|f| f.r.consumed()).collect();
+        }
+        for f in &mut flows {
+            f.step(now);
+        }
+        now += TICK;
+    }
+    let got: Vec<u64> = flows
+        .iter()
+        .zip(&mark)
+        .map(|(f, m)| f.r.consumed() - m)
+        .collect();
+    let (min, max) = (got.iter().min().unwrap(), got.iter().max().unwrap());
+    eprintln!("bytes in the last 2 s: {got:?}");
+    assert!(min * 2 >= *max, "uneven: {got:?}");
+    let budget = pool_r.limit(Tier::Elastic) * BLOCK / GROWTH_SHARE_DIV;
+    let per_rtt = got.iter().sum::<u64>() as f64 / 2.0 * rtt.as_secs_f64();
+    assert!(per_rtt >= 0.7 * budget as f64, "{per_rtt:.0} of {budget}");
 }
 
 #[test]
