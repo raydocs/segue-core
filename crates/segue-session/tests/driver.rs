@@ -3232,3 +3232,85 @@ async fn reattach_aborts_in_flight_primary_dial_and_clears_backoff() {
     client.abort();
     relay.abort();
 }
+
+/// One relay loop with many sessions at once, over a pool too small for all
+/// of them: each session gets its own bytes, both ways, though the loop only
+/// looks at the sessions with news and some wait for memory others give back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn many_sessions_share_a_tight_relay_pool() {
+    const SESSIONS: usize = 48;
+    const LEN: usize = 300_000;
+    let mut cfg = Config::default();
+    cfg.timing.t_stall = Duration::from_secs(60);
+    cfg.timing.t_live = Duration::from_secs(60);
+    cfg.timing.t_attach = Duration::from_secs(60);
+    let table = RelayTable::new(
+        cfg.clone(),
+        Pool::new(SESSIONS * (40 << 10)),
+        Box::new(AllowAll),
+        INSTANCE,
+    );
+    let (accept_tx, accept_rx) = mpsc::channel::<BoxCarrier>(SESSIONS);
+    // No byte moves before every session is open: a pool the first ones
+    // filled would refuse the next OPEN.
+    let open = Arc::new(tokio::sync::Barrier::new(2 * SESSIONS));
+    let site_open = open.clone();
+    let site_conn: SiteConnector = Arc::new(move |target, _| {
+        let open = site_open.clone();
+        let Target::Domain(_, n) = target else {
+            panic!("unexpected target")
+        };
+        let (ours, theirs) = tokio::io::duplex(8 << 10);
+        tokio::spawn(async move {
+            let (got, up) = oneshot::channel();
+            open.wait().await;
+            site(theirs, pattern(LEN, n as u8), got).await;
+            assert!(up.await.unwrap() == pattern(LEN, !(n as u8)), "uplink {n}");
+        });
+        Box::pin(async move { Ok(Box::new(ours) as BoxCarrier) })
+    });
+    let relay = tokio::spawn(run_relay(table, accept_rx, site_conn, None));
+    let pool = Pool::new(64 << 20);
+    let mut all = Vec::new();
+    for n in 0..SESSIONS {
+        let params = OpenParams {
+            ticket: b"t".to_vec(),
+            kind: Kind::Tcp,
+            target: Target::Domain("example.com".into(), n as u16),
+            exit_class: 0,
+            anchor_node_id: 1,
+            instance_hint: INSTANCE,
+        };
+        let session = ClientSession::new(cfg.clone(), &pool, params, Instant::now()).unwrap();
+        let accept_tx = accept_tx.clone();
+        let connector: Connector = Arc::new(move || {
+            let accept_tx = accept_tx.clone();
+            Box::pin(async move {
+                let (a, b) = tokio::io::duplex(8 << 10);
+                accept_tx
+                    .send(Box::new(b))
+                    .await
+                    .map_err(|_| std::io::Error::other("relay gone"))?;
+                Ok(Box::new(a) as BoxCarrier)
+            })
+        });
+        let open = open.clone();
+        all.push(tokio::spawn(async move {
+            let (app, far) = tokio::io::duplex(8 << 10);
+            let client = tokio::spawn(run_client(session, far, connector));
+            open.wait().await;
+            let (got, down) = oneshot::channel();
+            site(app, pattern(LEN, !(n as u8)), got).await;
+            assert!(down.await.unwrap() == pattern(LEN, n as u8), "downlink {n}");
+            assert_eq!(client.await.unwrap(), CloseReason::Clean, "session {n}");
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(60), async {
+        for h in all {
+            h.await.unwrap();
+        }
+    })
+    .await
+    .expect("sessions stalled");
+    relay.abort();
+}

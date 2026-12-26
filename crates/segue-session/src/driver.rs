@@ -6,7 +6,7 @@
 //! room, so nothing queues without bound. Site reads are requested one at a
 //! time and never larger than the session's replay capacity.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -859,10 +859,20 @@ impl ReadBuffer {
 /// bounds that with [`Tasks::drain`] or aborts the task). A write failure
 /// closes the queue (later sends fail, nothing is silently swallowed) and
 /// runs `on_err`, which reports it to the state machine.
-fn spawn_writer<W, F>(mut w: W, writable: Arc<Notify>, on_err: F) -> (mpsc::Sender<Out>, Task)
+fn spawn_writer<W, F>(w: W, writable: Arc<Notify>, on_err: F) -> (mpsc::Sender<Out>, Task)
 where
     W: AsyncWrite + Unpin + Send + 'static,
     F: Future<Output = ()> + Send + 'static,
+{
+    spawn_writer_with(w, move || writable.notify_one(), on_err)
+}
+
+/// [`spawn_writer`] that calls `on_room` after each message it wrote.
+fn spawn_writer_with<W, F, R>(mut w: W, on_room: R, on_err: F) -> (mpsc::Sender<Out>, Task)
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+    F: Future<Output = ()> + Send + 'static,
+    R: Fn() + Send + 'static,
 {
     let (tx, mut rx) = mpsc::channel::<Out>(WRITE_QUEUE);
     let h = spawn(async move {
@@ -881,7 +891,7 @@ where
                 }
             };
             drop(m);
-            writable.notify_one();
+            on_room();
             if r.is_err() {
                 drop(rx);
                 on_err.await;
@@ -2796,12 +2806,112 @@ pub async fn run_relay(
 
 const RELAY_BATCH: usize = 64;
 
+/// The relay loop looks only at sessions with news. This often, while there
+/// is news at all, it looks at every one: some of what a session waits for
+/// depends on the others (the pool's pressure shortens its idle time).
+const RELAY_SWEEP: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Whose writer took a message, or whose deadline passed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum RelayKey {
+    Carrier(u64),
+    Session(SessionId),
+}
+
+/// The queues that got room since the relay loop last looked.
+#[derive(Default)]
+struct Room {
+    keys: std::sync::Mutex<Vec<RelayKey>>,
+    notify: Notify,
+}
+
+impl Room {
+    fn add(&self, k: RelayKey) {
+        self.keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(k);
+        self.notify.notify_one();
+    }
+
+    fn take(&self) -> Vec<RelayKey> {
+        std::mem::take(
+            &mut *self
+                .keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
+
+/// The sessions and carriers the relay loop has to look at.
+#[derive(Default)]
+struct News {
+    sessions: HashSet<SessionId>,
+    carriers: HashSet<u64>,
+    all: bool,
+}
+
+impl News {
+    /// Carrier `cid` and the session it is bound to now. Called before and
+    /// after a frame is applied, which can bind it or let it go.
+    fn carrier(&mut self, cid: u64, table: &RelayTable) {
+        self.carriers.insert(cid);
+        self.sessions.extend(table.carrier_session(cid));
+    }
+}
+
+/// The next deadline of each session and control stream.
+#[derive(Default)]
+struct Deadlines {
+    order: BTreeSet<(std::time::Instant, RelayKey)>,
+    at: HashMap<RelayKey, std::time::Instant>,
+}
+
+impl Deadlines {
+    fn set(&mut self, k: RelayKey, at: Option<std::time::Instant>) {
+        let old = match at {
+            Some(at) => self.at.insert(k, at),
+            None => self.at.remove(&k),
+        };
+        if old == at {
+            return;
+        }
+        if let Some(old) = old {
+            self.order.remove(&(old, k));
+        }
+        if let Some(at) = at {
+            self.order.insert((at, k));
+        }
+    }
+
+    fn next(&self) -> Option<std::time::Instant> {
+        self.order.first().map(|&(at, _)| at)
+    }
+
+    fn pop_due(&mut self, now: std::time::Instant) -> Option<RelayKey> {
+        let &(at, k) = self.order.first()?;
+        if at > now {
+            return None;
+        }
+        self.set(k, None);
+        Some(k)
+    }
+}
+
 fn apply_carrier_ev(
     ev: CarrierEv,
     t: std::time::Instant,
     table: &mut RelayTable,
     carriers: &mut HashMap<u64, CarrierIo>,
+    news: &mut News,
 ) {
+    let (CarrierEv::Frame(cid, ..)
+    | CarrierEv::Progress(cid, _)
+    | CarrierEv::Closed(cid)
+    | CarrierEv::Stuck(cid)
+    | CarrierEv::Io(cid)) = ev;
+    news.carrier(cid, table);
     match ev {
         CarrierEv::Frame(cid, Ok(f), _) => table.on_frame(cid, f.into_frame(), t),
         CarrierEv::Frame(cid, Err(e), _) => table.on_decode_error(cid, e),
@@ -2814,6 +2924,7 @@ fn apply_carrier_ev(
             table.on_carrier_closed(cid, t);
         }
     }
+    news.carrier(cid, table);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2825,8 +2936,11 @@ fn apply_site_ev(
     sites: &mut HashMap<SessionId, SiteIo>,
     site_tx: &mpsc::Sender<SiteEv>,
     flushed_tx: &mpsc::UnboundedSender<SessionId>,
-    writable: &Arc<Notify>,
+    room: &Arc<Room>,
+    news: &mut News,
 ) {
+    let (SiteEv::Connected(sid, _) | SiteEv::Data(sid, _) | SiteEv::Error(sid)) = &ev;
+    news.sessions.insert(*sid);
     match ev {
         SiteEv::Connected(sid, Ok(stream)) => {
             dials.remove(&sid);
@@ -2845,7 +2959,9 @@ fn apply_site_ev(
                 wrote: wrote.clone(),
             };
             let etx = site_tx.clone();
-            let (tx, writer) = spawn_writer(w, writable.clone(), async move {
+            let room = room.clone();
+            let on_room = move || room.add(RelayKey::Session(sid));
+            let (tx, writer) = spawn_writer_with(w, on_room, async move {
                 let _ = etx.send(SiteEv::Error(sid)).await;
             });
             let (req, mut req_rx) = mpsc::channel::<usize>(1);
@@ -2930,6 +3046,11 @@ pub async fn run_relay_ctl_dgram(
     run_relay_inner(table, accept, site, notices, ctrl, dgram).await
 }
 
+/// The session a datagram names.
+fn dgram_session(pkt: &[u8]) -> Option<SessionId> {
+    crate::dgram::decode_dgram_header(pkt).map(|h| h.session_id)
+}
+
 async fn run_relay_inner(
     mut table: RelayTable,
     mut accept: mpsc::Receiver<BoxCarrier>,
@@ -2938,7 +3059,7 @@ async fn run_relay_inner(
     mut ctrl: Option<mpsc::Receiver<RelayCtrl>>,
     dgram: Option<Arc<tokio::net::UdpSocket>>,
 ) {
-    let writable = Arc::new(Notify::new());
+    let room = Arc::new(Room::default());
     let (ev_tx, mut ev_rx) = mpsc::channel::<CarrierEv>(256);
     let (site_tx, mut site_rx) = mpsc::channel::<SiteEv>(256);
     let (flushed_tx, mut flushed_rx) = mpsc::unbounded_channel::<SessionId>();
@@ -2971,15 +3092,46 @@ async fn run_relay_inner(
     let mut next_cid = 0u64;
     let mut accepting = true;
     let mut buf = vec![0u8; CHUNK];
-    let mut timeout_due = true;
-    let mut last_deadline: Option<std::time::Instant> = None;
+    let mut news = News {
+        all: true,
+        ..News::default()
+    };
+    let mut deadlines = Deadlines::default();
+    // Sessions that would read their site but for the pool: tried again on
+    // every pass, since any session can give memory back.
+    let mut starved: HashSet<SessionId> = HashSet::new();
+    let mut sweep_at: Option<std::time::Instant> = None;
 
     loop {
         let t = now();
-        if timeout_due || last_deadline.is_some_and(|d| t >= d) {
-            table.handle_timeout(t);
-            timeout_due = false;
+        for k in room.take() {
+            match k {
+                RelayKey::Carrier(cid) => news.carrier(cid, &table),
+                RelayKey::Session(sid) => {
+                    news.sessions.insert(sid);
+                }
+            }
         }
+        if sweep_at.is_some_and(|at| t >= at) {
+            news.all = true;
+        }
+        let (mut due, mut due_ctrl) = (Vec::new(), Vec::new());
+        while let Some(k) = deadlines.pop_due(t) {
+            match k {
+                RelayKey::Carrier(cid) => due_ctrl.push(cid),
+                RelayKey::Session(sid) => due.push(sid),
+            }
+        }
+        if news.all {
+            table.handle_timeout(t);
+        } else if !due.is_empty()
+            || !due_ctrl.is_empty()
+            || table.tomb_deadline().is_some_and(|d| t >= d)
+        {
+            table.handle_timeout_for(&due, &due_ctrl, t);
+        }
+        news.sessions.extend(due);
+        news.carriers.extend(due_ctrl);
         // Upload drains that stopped progressing or ran too long (`Flush`).
         let tnow = tokio::time::Instant::now();
         let stuck: Vec<SessionId> = draining_sites
@@ -3025,6 +3177,8 @@ async fn run_relay_inner(
                     session_id,
                     attach_gen,
                 } => {
+                    // Queued on the device's control streams.
+                    news.carriers.extend(table.ctrl_carriers());
                     if let Some(n) = &notices {
                         let _ = n.send(RelayNotice::Stall {
                             device,
@@ -3041,6 +3195,8 @@ async fn run_relay_inner(
                         h.abort();
                     }
                     draining_sites.remove(&session_id);
+                    starved.remove(&session_id);
+                    deadlines.set(RelayKey::Session(session_id), None);
                     if let Some(io) = sites.remove(&session_id) {
                         io.reader.abort();
                         if close_code == code::CLEAN {
@@ -3064,7 +3220,22 @@ async fn run_relay_inner(
                 }
             }
         }
-        for (&cid, io) in &carriers {
+        let all = std::mem::take(&mut news.all);
+        if all {
+            news.sessions.extend(table.session_ids());
+            news.carriers.extend(carriers.keys().copied());
+            sweep_at = None;
+        } else if !news.sessions.is_empty() || !news.carriers.is_empty() {
+            sweep_at.get_or_insert(t + RELAY_SWEEP);
+        }
+        for sid in &news.sessions {
+            news.carriers.extend(table.current_carrier(sid));
+            news.carriers.extend(table.redundant_carrier(sid));
+        }
+        for &cid in &news.carriers {
+            let Some(io) = carriers.get(&cid) else {
+                continue;
+            };
             if io.tx.capacity() <= 1 {
                 table.drop_redundant_dups_if_busy(cid, t);
             }
@@ -3094,10 +3265,16 @@ async fn run_relay_inner(
                 drop(io.tx);
                 tasks.drain(io.writer);
             }
+            deadlines.set(RelayKey::Carrier(cid), None);
+            news.sessions.extend(table.carrier_session(cid));
             table.on_carrier_closed(cid, t);
         }
         tasks.prune();
-        for (sid, io) in sites.iter_mut() {
+        news.sessions.extend(starved.drain());
+        for sid in &news.sessions {
+            let Some(io) = sites.get_mut(sid) else {
+                continue;
+            };
             while io.tx.capacity() > 0 && !io.shut && !io.tx.is_closed() {
                 let n = table.read(sid, &mut buf, t);
                 if n > 0 {
@@ -3117,6 +3294,8 @@ async fn run_relay_inner(
                 let cap = table.site_read_capacity(sid).min(CHUNK);
                 if cap > 0 && io.req.try_send(cap).is_ok() {
                     io.outstanding = true;
+                } else if cap == 0 && table.site_read_starved(sid) {
+                    starved.insert(*sid);
                 }
             }
         }
@@ -3130,14 +3309,27 @@ async fn run_relay_inner(
         }
         if let (Some(sock), Some((_, _, out))) = (&dgram, &mut dgram_state) {
             out.clear();
-            while let Some(peer) = table.poll_dgram_transmit(t, out) {
-                let _ = sock.try_send_to(out, peer);
-                out.clear();
+            for sid in &news.sessions {
+                while let Some(peer) = table.poll_dgram_transmit_for(sid, t, out) {
+                    let _ = sock.try_send_to(out, peer);
+                    out.clear();
+                }
             }
         }
-        last_deadline = table
-            .poll_timeout_writable(|cid| carriers.get(&cid).is_some_and(|io| io.tx.capacity() > 0));
-        let deadline = last_deadline.map(tokio::time::Instant::from_std);
+        for sid in news.sessions.drain() {
+            let at = table.session_deadline(&sid, |cid| {
+                carriers.get(&cid).is_some_and(|io| io.tx.capacity() > 0)
+            });
+            deadlines.set(RelayKey::Session(sid), at);
+        }
+        for cid in news.carriers.drain() {
+            deadlines.set(RelayKey::Carrier(cid), table.ctrl_deadline(cid));
+        }
+        let deadline = [deadlines.next(), table.tomb_deadline(), sweep_at]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(tokio::time::Instant::from_std);
         let drain = tasks.next_deadline();
         let tm = table.timing();
         let flush = draining_sites
@@ -3157,36 +3349,42 @@ async fn run_relay_inner(
                     let rx_at = Stamp::new();
                     let reader = spawn_reader(cid, r, ev_tx.clone(), None, rx_at.clone());
                     let etx = ev_tx.clone();
-                    let (tx, writer) = spawn_writer(w, writable.clone(), async move {
+                    let on_room = {
+                        let room = room.clone();
+                        move || room.add(RelayKey::Carrier(cid))
+                    };
+                    let (tx, writer) = spawn_writer_with(w, on_room, async move {
                         let _ = etx.send(CarrierEv::Closed(cid)).await;
                     });
                     carriers.insert(cid, CarrierIo { tx, reader, writer, tx_at, rx_at, _charge: None });
                     table.add_carrier(cid);
+                    news.carriers.insert(cid);
                 }
                 None => accepting = false,
             },
             ev = ev_rx.recv() => {
                 let t = now();
                 if let Some(ev) = ev {
-                    apply_carrier_ev(ev, t, &mut table, &mut carriers);
+                    apply_carrier_ev(ev, t, &mut table, &mut carriers, &mut news);
                     for _ in 1..RELAY_BATCH {
                         let Ok(ev) = ev_rx.try_recv() else { break };
-                        apply_carrier_ev(ev, t, &mut table, &mut carriers);
+                        apply_carrier_ev(ev, t, &mut table, &mut carriers, &mut news);
                     }
                 }
             }
             ev = site_rx.recv() => {
                 let t = now();
                 if let Some(ev) = ev {
-                    apply_site_ev(ev, t, &mut table, &mut dials, &mut sites, &site_tx, &flushed_tx, &writable);
+                    apply_site_ev(ev, t, &mut table, &mut dials, &mut sites, &site_tx, &flushed_tx, &room, &mut news);
                     for _ in 1..RELAY_BATCH {
                         let Ok(ev) = site_rx.try_recv() else { break };
-                        apply_site_ev(ev, t, &mut table, &mut dials, &mut sites, &site_tx, &flushed_tx, &writable);
+                        apply_site_ev(ev, t, &mut table, &mut dials, &mut sites, &site_tx, &flushed_tx, &room, &mut news);
                     }
                 }
             }
             Some(sid) = flushed_rx.recv() => {
                 let mut mark_flushed = |sid: SessionId| {
+                    news.sessions.insert(sid);
                     if let Some(io) = sites.get_mut(&sid) {
                         io.flush = Flush::Done;
                     }
@@ -3200,7 +3398,10 @@ async fn run_relay_inner(
                 }
             }
             c = async { ctrl.as_mut().unwrap().recv().await }, if ctrl.is_some() => match c {
-                Some(RelayCtrl::ResetDevice { device, close_code }) => table.reset_device(device, close_code),
+                Some(RelayCtrl::ResetDevice { device, close_code }) => {
+                    table.reset_device(device, close_code);
+                    news.all = true;
+                }
                 None => ctrl = None,
             },
             d = async { dgram_state.as_mut().unwrap().1.recv().await }, if dgram_state.is_some() => {
@@ -3208,10 +3409,12 @@ async fn run_relay_inner(
                 match d {
                     Some((peer, pkt)) => {
                         table.on_dgram(peer, &pkt, t);
+                        news.sessions.extend(dgram_session(&pkt));
                         if let Some((_, rx, _)) = dgram_state.as_mut() {
                             for _ in 1..RELAY_BATCH {
                                 let Ok((peer, pkt)) = rx.try_recv() else { break };
                                 table.on_dgram(peer, &pkt, t);
+                                news.sessions.extend(dgram_session(&pkt));
                             }
                         }
                     }
@@ -3220,14 +3423,8 @@ async fn run_relay_inner(
                     }
                 }
             },
-            _ = writable.notified() => {
-                if !carriers.is_empty() {
-                    timeout_due = true;
-                }
-            }
-            _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
-                timeout_due = true;
-            }
+            _ = room.notify.notified() => {}
+            _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {}
             _ = tokio::time::sleep_until(drain.unwrap_or_else(tokio::time::Instant::now)), if drain.is_some() => {}
             _ = tokio::time::sleep_until(flush.unwrap_or_else(tokio::time::Instant::now)), if flush.is_some() => {}
         }
@@ -3420,4 +3617,29 @@ async fn write_within<W: AsyncWrite + Unpin>(w: &mut W, f: Frame, d: std::time::
 
 async fn sleep_until_dead(last_rx: tokio::time::Instant, dead_after: std::time::Duration) {
     tokio::time::sleep_until(last_rx + dead_after).await
+}
+
+#[cfg(test)]
+mod relay_loop_tests {
+    use super::*;
+
+    #[test]
+    fn deadlines_come_due_in_order_and_once() {
+        let t0 = std::time::Instant::now();
+        let at = |ms| t0 + std::time::Duration::from_millis(ms);
+        let (a, b) = (RelayKey::Session([1; 16]), RelayKey::Carrier(7));
+        let mut d = Deadlines::default();
+        d.set(a, Some(at(10)));
+        d.set(b, Some(at(20)));
+        // Moved later, then removed and set again: only the last one counts.
+        d.set(a, Some(at(30)));
+        d.set(b, None);
+        assert_eq!(d.next(), Some(at(30)));
+        d.set(b, Some(at(5)));
+        assert_eq!(d.pop_due(at(4)), None);
+        assert_eq!(d.pop_due(at(40)), Some(b));
+        assert_eq!(d.pop_due(at(40)), Some(a));
+        assert_eq!(d.pop_due(at(40)), None);
+        assert!(d.next().is_none() && d.at.is_empty());
+    }
 }

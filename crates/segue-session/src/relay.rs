@@ -466,6 +466,16 @@ impl RelayTable {
         self.sessions.get(sid).and_then(|s| s.carrier)
     }
 
+    /// The session carrier `cid` is bound to.
+    pub(crate) fn carrier_session(&self, cid: CarrierId) -> Option<SessionId> {
+        self.carriers.get(&cid).and_then(|c| c.session)
+    }
+
+    /// The live control streams.
+    pub(crate) fn ctrl_carriers(&self) -> impl Iterator<Item = CarrierId> + '_ {
+        self.ctrl_carriers.iter().copied()
+    }
+
     /// The session's redundant carrier, if one is bound (v0.6 draft).
     pub fn redundant_carrier(&self, sid: &SessionId) -> Option<CarrierId> {
         self.sessions
@@ -1755,6 +1765,17 @@ impl RelayTable {
         }
     }
 
+    /// [`site_read_capacity`](Self::site_read_capacity) is 0 only because the
+    /// pool is out of memory.
+    pub(crate) fn site_read_starved(&self, sid: &SessionId) -> bool {
+        self.sessions.get(sid).is_some_and(|s| {
+            s.connected
+                && (s.state == SessionState::Active
+                    || (s.exit_class == crate::EXIT_CLASS_AI && s.state == SessionState::Detached))
+                && s.send.pool_starved()
+        })
+    }
+
     pub fn site_data(&mut self, sid: &SessionId, data: &[u8]) -> usize {
         match self.sessions.get_mut(sid) {
             Some(s) => s.send.write(data),
@@ -1882,35 +1903,33 @@ impl RelayTable {
         if self.dgram_sessions.is_empty() {
             return None;
         }
-        let Self {
-            sessions,
-            dgram_sessions,
-            ..
-        } = self;
-        for &sid in dgram_sessions.iter() {
-            let Some(s) = sessions.get_mut(&sid) else {
+        let sids: Vec<SessionId> = self.dgram_sessions.iter().copied().collect();
+        sids.iter()
+            .find_map(|sid| self.poll_dgram_transmit_for(sid, now, out))
+    }
+
+    /// [`poll_dgram_transmit`](Self::poll_dgram_transmit) for one session.
+    pub(crate) fn poll_dgram_transmit_for(
+        &mut self,
+        sid: &SessionId,
+        now: Instant,
+        out: &mut Vec<u8>,
+    ) -> Option<SocketAddr> {
+        let s = self.sessions.get_mut(sid)?;
+        if !s.dgram_timed() {
+            return None;
+        }
+        s.feed_dgram(now);
+        let d = s.dgram.as_mut()?;
+        let peer_count = d.peer_count();
+        for flow in 0..peer_count {
+            let Some(peer) = d.peers[flow] else {
                 continue;
             };
-            if !s.dgram_timed() {
-                continue;
-            }
-            s.feed_dgram(now);
-            let Some(d) = s.dgram.as_mut() else {
-                continue;
-            };
-            let peer_count = d.peer_count();
-            if !d.accel.bound || peer_count == 0 {
-                continue;
-            }
-            for flow in 0..peer_count {
-                let Some(peer) = d.peers[flow] else {
-                    continue;
-                };
-                if d.accel
-                    .poll_transmit(flow, &s.send, &s.recv, peer_count, now, out)
-                {
-                    return Some(peer);
-                }
+            if d.accel
+                .poll_transmit(flow, &s.send, &s.recv, peer_count, now, out)
+            {
+                return Some(peer);
             }
         }
         None
@@ -1977,90 +1996,108 @@ impl RelayTable {
     /// drains. The driver waits for the writer instead (it wakes on every
     /// message the writer finishes) and calls this again.
     pub fn poll_timeout_writable(&self, writable: impl Fn(CarrierId) -> bool) -> Option<Instant> {
+        self.sessions
+            .values()
+            .filter_map(|s| self.deadline_of(s, &writable))
+            .chain(self.ctrl_carriers().filter_map(|c| self.ctrl_deadline(c)))
+            .chain(self.tomb_deadline())
+            .min()
+    }
+
+    /// When the oldest tombstone expires.
+    pub(crate) fn tomb_deadline(&self) -> Option<Instant> {
+        self.tombs_exp.peek().map(|&Reverse((until, _))| until)
+    }
+
+    /// When control stream `cid` is closed unless a frame arrives.
+    pub(crate) fn ctrl_deadline(&self, cid: CarrierId) -> Option<Instant> {
         let t = &self.cfg.timing;
-        let mut d: Option<Instant> = self.tombs_exp.peek().map(|&Reverse((until, _))| until);
+        let c = self.carriers.get(&cid).filter(|c| !c.close_after)?;
+        c.control?;
+        Some((c.ctrl_seen? + t.t_ctrl_idle).min(c.ctrl_since? + t.max_lifetime))
+    }
+
+    /// The part of [`poll_timeout_writable`](Self::poll_timeout_writable)
+    /// that belongs to session `sid`.
+    pub(crate) fn session_deadline(
+        &self,
+        sid: &SessionId,
+        writable: impl Fn(CarrierId) -> bool,
+    ) -> Option<Instant> {
+        self.deadline_of(self.sessions.get(sid)?, &writable)
+    }
+
+    fn deadline_of(&self, s: &Session, writable: &impl Fn(CarrierId) -> bool) -> Option<Instant> {
+        let t = &self.cfg.timing;
+        let mut d: Option<Instant> = None;
         let mut put = |x: Instant| d = Some(d.map_or(x, |d| d.min(x)));
-        for s in self.sessions.values() {
-            put(s.created + t.max_lifetime);
-            if let Some(ds) = s.detached_since {
-                put(ds + t.detach_for(s.exit_class));
-            }
-            let live = t.live_for(s.exit_class);
-            let ka_ai = t.keepalive_ai_for(s.exit_class);
-            if let Some(r) = &s.redundant {
-                if let Some(at) = r.demoted_at {
-                    put(at + t.t_detached_standby);
-                    if s.connected
-                        && s.state == SessionState::Active
-                        && writable(r.cid)
-                        && !r.ack_due
-                    {
-                        if let Some(p) = r.next_probe {
-                            put(p);
-                        }
-                    }
-                }
-                if s.state == SessionState::Active {
-                    if r.demoted_at.is_none() && r.progressed_at.is_some_and(|rx| rx > s.carrier_rx)
-                    {
-                        put(s.carrier_rx + live);
-                    }
-                    if s.connected && writable(r.cid) {
-                        if let Some(due) = r.dup.next_due_unacked(s.send.acked()) {
-                            put(due);
-                        }
-                        if r.demoted_at.is_none() && !r.ack_due {
-                            if let Some(ka) = ka_ai {
-                                put(r.last_activity + ka);
-                            }
-                        }
+        put(s.created + t.max_lifetime);
+        if let Some(ds) = s.detached_since {
+            put(ds + t.detach_for(s.exit_class));
+        }
+        let live = t.live_for(s.exit_class);
+        let ka_ai = t.keepalive_ai_for(s.exit_class);
+        if let Some(r) = &s.redundant {
+            if let Some(at) = r.demoted_at {
+                put(at + t.t_detached_standby);
+                if s.connected && s.state == SessionState::Active && writable(r.cid) && !r.ack_due {
+                    if let Some(p) = r.next_probe {
+                        put(p);
                     }
                 }
             }
-            if s.state == SessionState::Active && s.send.unacked() {
-                put(s.last_progress + live);
-            }
-            let sendable = s.connected && s.carrier.is_some_and(&writable);
-            // The keepalive goes out only where `poll_transmit` sends it:
-            // never while DETACHED (r9 F3: the deadline stayed in the past
-            // and the driver spun until T_detached).
-            if s.held_fin.is_some() && sendable && s.state == SessionState::Active {
-                put(s.last_sent + s.keepalive);
-            }
-            if sendable && s.state == SessionState::Active && !s.ka_due {
-                if let Some(ka) = ka_ai {
-                    put(s.last_sent.max(s.carrier_rx) + ka);
+            if s.state == SessionState::Active {
+                if r.demoted_at.is_none() && r.progressed_at.is_some_and(|rx| rx > s.carrier_rx) {
+                    put(s.carrier_rx + live);
                 }
-            }
-            // ACKs go out only once connected (`poll_transmit` holds them
-            // back before), so an earlier deadline could never be served.
-            if sendable {
-                if let Some(a) = s.recv.ack_deadline() {
-                    put(a);
-                }
-            }
-            if let Some(i) = s.recv.idle_deadline() {
-                put(i);
-            }
-            if s.dgram_timed() {
-                if let Some(d) = &s.dgram {
-                    let peers = d.peer_count();
-                    if d.accel.bound && peers > 0 {
-                        if let Some(due) = d.accel.next_deadline(
-                            s.send.acked(),
-                            peers,
-                            s.state == SessionState::Active,
-                        ) {
-                            put(due);
+                if s.connected && writable(r.cid) {
+                    if let Some(due) = r.dup.next_due_unacked(s.send.acked()) {
+                        put(due);
+                    }
+                    if r.demoted_at.is_none() && !r.ack_due {
+                        if let Some(ka) = ka_ai {
+                            put(r.last_activity + ka);
                         }
                     }
                 }
             }
         }
-        for cid in &self.ctrl_carriers {
-            if let Some(c) = self.carriers.get(cid).filter(|c| !c.close_after) {
-                if let (Some(since), Some(seen)) = (c.ctrl_since, c.ctrl_seen) {
-                    put((seen + t.t_ctrl_idle).min(since + t.max_lifetime));
+        if s.state == SessionState::Active && s.send.unacked() {
+            put(s.last_progress + live);
+        }
+        let sendable = s.connected && s.carrier.is_some_and(writable);
+        // The keepalive goes out only where `poll_transmit` sends it:
+        // never while DETACHED (r9 F3: the deadline stayed in the past
+        // and the driver spun until T_detached).
+        if s.held_fin.is_some() && sendable && s.state == SessionState::Active {
+            put(s.last_sent + s.keepalive);
+        }
+        if sendable && s.state == SessionState::Active && !s.ka_due {
+            if let Some(ka) = ka_ai {
+                put(s.last_sent.max(s.carrier_rx) + ka);
+            }
+        }
+        // ACKs go out only once connected (`poll_transmit` holds them
+        // back before), so an earlier deadline could never be served.
+        if sendable {
+            if let Some(a) = s.recv.ack_deadline() {
+                put(a);
+            }
+        }
+        if let Some(i) = s.recv.idle_deadline() {
+            put(i);
+        }
+        if s.dgram_timed() {
+            if let Some(d) = &s.dgram {
+                let peers = d.peer_count();
+                if d.accel.bound && peers > 0 {
+                    if let Some(due) = d.accel.next_deadline(
+                        s.send.acked(),
+                        peers,
+                        s.state == SessionState::Active,
+                    ) {
+                        put(due);
+                    }
                 }
             }
         }
@@ -2068,6 +2105,19 @@ impl RelayTable {
     }
 
     pub fn handle_timeout(&mut self, now: Instant) {
+        let sids = self.session_ids();
+        let ctrl: Vec<CarrierId> = self.ctrl_carriers().collect();
+        self.handle_timeout_for(&sids, &ctrl, now);
+    }
+
+    /// [`handle_timeout`](Self::handle_timeout) for the sessions and control
+    /// streams whose deadline passed. Tombstones are always checked.
+    pub(crate) fn handle_timeout_for(
+        &mut self,
+        sids: &[SessionId],
+        ctrl: &[CarrierId],
+        now: Instant,
+    ) {
         self.clock = self.clock.max(now);
         let t = self.cfg.timing.clone();
         while let Some(&Reverse((until, sid))) = self.tombs_exp.peek() {
@@ -2079,8 +2129,7 @@ impl RelayTable {
                 self.tombs.remove(&sid);
             }
         }
-        let ctrl_done: Vec<CarrierId> = self
-            .ctrl_carriers
+        let ctrl_done: Vec<CarrierId> = ctrl
             .iter()
             .copied()
             .filter(|cid| {
@@ -2107,7 +2156,10 @@ impl RelayTable {
         let mut promote_on_live: Vec<SessionId> = Vec::new();
         let mut promote_on_rx: Vec<SessionId> = Vec::new();
         let mut standby: Vec<(SessionId, CarrierId)> = Vec::new();
-        for (sid, s) in self.sessions.iter_mut() {
+        for sid in sids {
+            let Some(s) = self.sessions.get_mut(sid) else {
+                continue;
+            };
             if now >= s.created + t.max_lifetime {
                 s.rst = Some(code::MAX_LIFETIME);
                 too_old.push(*sid);

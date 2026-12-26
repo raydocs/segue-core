@@ -173,6 +173,14 @@ impl SendHalf {
         cap
     }
 
+    /// The buffer has room under its own cap but the pool granted none of it:
+    /// memory another session gives back lets this one go on.
+    pub(crate) fn pool_starved(&self) -> bool {
+        self.fin.is_none()
+            && self.buf.len() < self.replay_cap
+            && self.grant.bytes() <= self.buf.len()
+    }
+
     /// Queue application bytes. Returns how many were accepted (backpressure:
     /// bounded by the replay cap and the pool). Grows the grant only for
     /// `data` (and what is still promised), no read-ahead.

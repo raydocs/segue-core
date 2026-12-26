@@ -147,7 +147,11 @@ fn start_relay() -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
             });
             let table = RelayTable::new(
                 Config::default(),
-                Pool::new(64 << 20),
+                // Room for every site's bytes at once and for the sessions still
+                // opening: a relay whose pool the first downloads filled
+                // refuses the next OPEN (CAPACITY). Only the client's memory is
+                // tested here.
+                Pool::new(128 << 20),
                 Box::new(AllowAll),
                 1,
             );
