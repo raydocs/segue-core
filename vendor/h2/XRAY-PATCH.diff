@@ -1,6 +1,6 @@
 --- a/src/client.rs
 +++ b/src/client.rs
-@@ -348,6 +348,23 @@
+@@ -348,6 +348,27 @@
      ///
      /// When this gets exhausted, we issue a GOAWAY with `ENHANCE_YOUR_CALM`.
      data_frame_budget: proto::DataFrameBudget,
@@ -21,10 +21,14 @@
 +
 +    /// xray-rust: request pseudo-headers in the order of Go's client.
 +    go_request_pseudo_order: bool,
++
++    /// xray-rust: opens the connection and writes requests as Chromium does,
++    /// with this many unread bytes returned to the connection window.
++    chromium_unread_allowance: Option<u32>,
  }
  
  #[derive(Debug)]
-@@ -375,6 +392,14 @@
+@@ -375,6 +396,14 @@
          Poll::Ready(Ok(()))
      }
  
@@ -39,7 +43,7 @@
      /// Consumes `self`, returning a future that returns `self` back once it is
      /// ready to send a request.
      ///
-@@ -669,6 +694,11 @@
+@@ -669,6 +698,12 @@
              stream_id: 1.into(),
              local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
              data_frame_budget: proto::DataFrameBudget::Auto,
@@ -48,13 +52,35 @@
 +            authority_after_method: false,
 +            go_hpack_choices: false,
 +            go_request_pseudo_order: false,
++            chromium_unread_allowance: None,
          }
      }
  
-@@ -1175,6 +1205,53 @@
+@@ -1175,6 +1210,74 @@
          self
      }
  
++    /// Opens the connection and writes requests the way Chromium does.
++    ///
++    /// - The preface, `SETTINGS` and the connection's `WINDOW_UPDATE` go out
++    ///   in one write, and every later frame in one of its own.
++    /// - Requests have their pseudo-headers as `:method`, `:authority`,
++    ///   `:scheme`, `:path`, HPACK representations as Chromium's encoder picks
++    ///   them, and the priority of their `priority` field on `HEADERS`.
++    /// - A `WINDOW_UPDATE` is due once almost half of a window is released.
++    /// - A user `PING` carries its number.
++    ///
++    /// The values of `SETTINGS` and the order of header fields stay the
++    /// caller's. Up to `unread_allowance` bytes that no stream has read yet
++    /// are returned to the connection window when they arrive, so that a few
++    /// stalled streams do not stop the others; unread data is thus limited to
++    /// the connection window plus the allowance. This takes precedence over
++    /// [`Self::stream_window_update_threshold`].
++    pub fn chromium(&mut self, unread_allowance: u32) -> &mut Self {
++        self.chromium_unread_allowance = Some(unread_allowance);
++        self
++    }
++
 +    /// Sends a stream's WINDOW_UPDATE once `size` bytes of released capacity
 +    /// have accumulated, or once the update would at least double the window
 +    /// the peer sees, instead of waiting for half of the remaining window.
@@ -105,7 +131,46 @@
      /// Sets the first stream ID to something other than 1.
      #[cfg(feature = "unstable")]
      pub fn initial_stream_id(&mut self, stream_id: u32) -> &mut Self {
-@@ -1349,6 +1426,13 @@
+@@ -1313,14 +1416,16 @@
+ 
+ // ===== impl Connection =====
+ 
++/// The client connection preface.
++const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
++
+ async fn bind_connection<T>(io: &mut T) -> Result<(), crate::Error>
+ where
+     T: AsyncRead + AsyncWrite + Unpin,
+ {
+     tracing::debug!("binding client connection");
+ 
+-    let msg: &'static [u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+-    io.write_all(msg).await.map_err(crate::Error::from_io)?;
++    io.write_all(PREFACE).await.map_err(crate::Error::from_io)?;
+ 
+     tracing::debug!("client connection bound");
+ 
+@@ -1336,11 +1441,18 @@
+         mut io: T,
+         builder: Builder,
+     ) -> Result<(SendRequest<B>, Connection<T, B>), crate::Error> {
+-        bind_connection(&mut io).await?;
++        let chromium = builder.chromium_unread_allowance.is_some();
++        if !chromium {
++            bind_connection(&mut io).await?;
++        }
+ 
+         // Create the codec
+         let mut codec = Codec::new(io);
+ 
++        if chromium {
++            codec.buffer_preface(PREFACE);
++        }
++
+         if let Some(max) = builder.settings.max_frame_size() {
+             codec.set_max_recv_frame_size(max as usize);
+         }
+@@ -1349,6 +1461,16 @@
              codec.set_max_recv_header_list_size(max as usize);
          }
  
@@ -115,21 +180,65 @@
 +        codec.set_authority_first(builder.authority_after_method);
 +        codec.set_go_hpack_choices(builder.go_hpack_choices);
 +        codec.set_go_pseudo_order(builder.go_request_pseudo_order);
++        if chromium {
++            codec.set_chromium_requests();
++        }
 +
          // Send initial settings frame
          codec
              .buffer(builder.settings.clone().into())
-@@ -1366,6 +1450,7 @@
+@@ -1366,6 +1488,8 @@
                  local_error_reset_streams_max: builder.local_max_error_reset_streams,
                  settings: builder.settings,
                  data_frame_budget: builder.data_frame_budget,
 +                stream_window_update_threshold: builder.stream_window_update_threshold,
++                chromium_unread_allowance: builder.chromium_unread_allowance,
              },
          );
          let send_request = SendRequest {
+@@ -1378,6 +1502,13 @@
+             connection.set_target_window_size(sz);
+         }
+ 
++        if chromium {
++            std::future::poll_fn(|cx| connection.inner.poll_flush_opening(cx))
++                .await
++                .map_err(crate::Error::from_io)?;
++            connection.inner.set_flush_each_frame();
++        }
++
+         Ok((send_request, connection))
+     }
+ 
 --- a/src/codec/framed_write.rs
 +++ b/src/codec/framed_write.rs
-@@ -343,6 +343,26 @@
+@@ -52,6 +52,9 @@
+ 
+     /// Min buffer required to attempt to write a frame
+     min_buffer_capacity: usize,
++
++    /// xray-rust: whether a buffered frame is flushed before the next one.
++    flush_each_frame: bool,
+ }
+ 
+ #[derive(Debug)]
+@@ -99,6 +102,7 @@
+                 max_frame_size: frame::DEFAULT_MAX_FRAME_SIZE,
+                 chain_threshold,
+                 min_buffer_capacity: chain_threshold + frame::HEADER_LEN,
++                flush_each_frame: false,
+             },
+         }
+     }
+@@ -308,6 +312,7 @@
+ 
+     fn has_capacity(&self) -> bool {
+         self.next.is_none()
++            && !(self.flush_each_frame && self.buf.has_remaining())
+             && (self.buf.get_ref().capacity() - self.buf.get_ref().len()
+                 >= self.min_buffer_capacity)
+     }
+@@ -343,6 +348,44 @@
          self.encoder.hpack.update_max_size(val);
      }
  
@@ -153,12 +262,30 @@
 +        self.encoder.hpack.set_go_pseudo_order(enabled);
 +    }
 +
++    /// xray-rust: writes requests as Chromium does.
++    pub fn set_chromium_requests(&mut self) {
++        self.encoder.hpack.set_chromium();
++    }
++
++    /// xray-rust: puts the client preface ahead of the first frame, so that
++    /// both go out in one write.
++    pub fn buffer_preface(&mut self, preface: &[u8]) {
++        debug_assert!(self.encoder.buf.get_ref().is_empty());
++        self.encoder.buf.get_mut().put_slice(preface);
++    }
++
++    /// xray-rust: has every frame flushed before the next one is buffered, so
++    /// that each is a write, and over TLS a record, of its own.
++    pub fn set_flush_each_frame(&mut self) {
++        self.encoder.flush_each_frame = true;
++    }
++
      /// Retrieve the last data frame that has been sent
      pub fn take_last_data_frame(&mut self) -> Option<frame::Data<B>> {
          self.encoder.last_data_frame.take()
 --- a/src/codec/mod.rs
 +++ b/src/codec/mod.rs
-@@ -95,6 +95,26 @@
+@@ -95,6 +95,41 @@
          self.framed_write().set_header_table_size(val)
      }
  
@@ -177,6 +304,21 @@
 +        self.framed_write().set_go_hpack_choices(enabled)
 +    }
 +
++    /// xray-rust: writes requests as Chromium does.
++    pub fn set_chromium_requests(&mut self) {
++        self.framed_write().set_chromium_requests()
++    }
++
++    /// xray-rust: puts the client preface ahead of the first frame.
++    pub fn buffer_preface(&mut self, preface: &[u8]) {
++        self.framed_write().buffer_preface(preface)
++    }
++
++    /// xray-rust: writes every frame on its own from here on.
++    pub fn set_flush_each_frame(&mut self) {
++        self.framed_write().set_flush_each_frame()
++    }
++
 +    /// xray-rust: request pseudo-headers in the order of Go's client.
 +    pub fn set_go_pseudo_order(&mut self, enabled: bool) {
 +        self.framed_write().set_go_pseudo_order(enabled)
@@ -187,7 +329,7 @@
          self.inner.set_header_table_size(val)
 --- a/src/frame/headers.rs
 +++ b/src/frame/headers.rs
-@@ -82,6 +82,13 @@
+@@ -82,6 +82,20 @@
      /// Pseudo headers
      pseudo: Option<Pseudo>,
  
@@ -198,10 +340,76 @@
 +    /// client writes a request.
 +    go_order: bool,
 +
++    /// xray-rust: names every value of a repeated field, so that each of them
++    /// is looked up and indexed on its own.
++    repeat_names: bool,
++
++    /// The name of the last field, for `repeat_names`.
++    last_name: Option<HeaderName>,
++
      /// Header fields
      fields: header::IntoIter<HeaderValue>,
  }
-@@ -717,10 +724,28 @@
+@@ -282,16 +296,30 @@
+         // At this point, the `is_end_headers` flag should always be set
+         debug_assert!(self.flags.is_end_headers());
+ 
++        // xray-rust: Chromium's request HEADERS carry a priority.
++        let weight = (encoder.chromium() && self.header_block.pseudo.method.is_some())
++            .then(|| chromium_weight(&self.header_block.fields));
++
+         // Get the HEADERS frame head
+-        let head = self.head();
++        let head = self.head(weight.is_some());
+ 
+         self.header_block
+             .into_encoding(encoder)
+-            .encode(&head, dst, Some(encoder), |_| {})
++            .encode(&head, dst, Some(encoder), |dst| {
++                if let Some(weight) = weight {
++                    // Exclusive, on stream 0.
++                    dst.put_u32(1 << 31);
++                    dst.put_u8(weight);
++                }
++            })
+     }
+ 
+-    fn head(&self) -> Head {
+-        Head::new(Kind::Headers, self.flags.into(), self.stream_id)
++    fn head(&self, priority: bool) -> Head {
++        let mut flags = self.flags;
++        if priority {
++            flags.0 |= PRIORITY;
++        }
++        Head::new(Kind::Headers, flags.into(), self.stream_id)
+     }
+ }
+ 
+@@ -321,6 +349,23 @@
+     }
+ }
+ 
++/// xray-rust: the weight Chromium gives a request, less one as on the wire,
++/// for the urgency in its `priority` field, or for the `u=1` of a `fetch()`
++/// without one (`Spdy3PriorityToHttp2Weight`). Its lowest is `u=5`.
++fn chromium_weight(fields: &HeaderMap) -> u8 {
++    let urgency = fields
++        .get_all("priority")
++        .iter()
++        .filter_map(|value| value.to_str().ok())
++        .flat_map(|value| value.split(','))
++        .filter_map(|member| member.trim().strip_prefix("u=")?.parse::<u8>().ok())
++        .rfind(|urgency| *urgency <= 7)
++        .unwrap_or(1)
++        .min(5);
++
++    (255.9_f32 / 7.0 * f32::from(7 - urgency)) as u8
++}
++
+ // ===== util =====
+ 
+ #[derive(Debug, PartialEq, Eq)]
+@@ -717,10 +762,28 @@
          use crate::hpack::Header::*;
  
          if let Some(ref mut pseudo) = self.pseudo {
@@ -230,22 +438,40 @@
              if let Some(scheme) = pseudo.scheme.take() {
                  return Some(Scheme(scheme));
              }
-@@ -994,6 +1019,8 @@
+@@ -744,9 +807,15 @@
+ 
+         self.pseudo = None;
+ 
+-        self.fields
+-            .next()
+-            .map(|(name, value)| Field { name, value })
++        let (mut name, value) = self.fields.next()?;
++        if self.repeat_names {
++            if name.is_some() {
++                self.last_name.clone_from(&name);
++            } else {
++                name.clone_from(&self.last_name);
++            }
++        }
++        Some(Field { name, value })
+     }
+ }
+ 
+@@ -994,6 +1063,10 @@
          hpack.clear();
          let headers = Iter {
              pseudo: Some(self.pseudo),
 +            authority_first: encoder.authority_first(),
 +            go_order: encoder.go_pseudo_order(),
++            repeat_names: encoder.chromium(),
++            last_name: None,
              fields: self.fields.into_iter(),
          };
  
-@@ -1103,6 +1130,63 @@
-     fn huff_decode(src: &[u8]) -> BytesMut {
-         let mut buf = BytesMut::new();
-         huffman::decode(src, &mut buf).unwrap()
-+    }
-+
-+    #[test]
+@@ -1106,6 +1179,63 @@
+     }
+ 
+     #[test]
 +    fn authority_first_follows_method() {
 +        let pseudo_names = |authority_first: bool| {
 +            let mut encoder = Encoder::default();
@@ -300,12 +526,15 @@
 +            })
 +            .unwrap();
 +        assert_eq!(names, [":authority", ":method", ":path", ":scheme"]);
-     }
- 
-     #[test]
++    }
++
++    #[test]
+     fn test_connect_request_pseudo_headers_omits_path_and_scheme() {
+         // CONNECT requests MUST NOT include :scheme & :path pseudo-header fields
+         // See: https://datatracker.ietf.org/doc/html/rfc9113#section-8.5
 --- a/src/hpack/encoder.rs
 +++ b/src/hpack/encoder.rs
-@@ -18,6 +18,16 @@
+@@ -18,6 +18,18 @@
      /// across frames instead of being allocated and freed per frame. See
      /// `take_scratch` / `return_scratch`.
      scratch: BytesMut,
@@ -319,16 +548,19 @@
 +    /// `net/http` HTTP/2 client: `:authority`, `:method`, `:path`,
 +    /// `:scheme`.
 +    go_pseudo_order: bool,
++    /// xray-rust: whether requests are written as Chromium writes them.
++    chromium: bool,
  }
  
  #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-@@ -35,11 +45,16 @@
+@@ -35,11 +47,17 @@
              max_allowed_size: DEFAULT_MAX_ALLOWED_SIZE,
              size_update: None,
              scratch: BytesMut::new(),
 +            authority_first: false,
 +            go_choices: false,
 +            go_pseudo_order: false,
++            chromium: false,
          }
      }
  
@@ -341,7 +573,7 @@
          self.max_allowed_size = max;
  
          if self.table.max_size() > max {
-@@ -47,6 +62,48 @@
+@@ -47,6 +65,67 @@
          }
      }
  
@@ -377,6 +609,25 @@
 +        self.table.set_go_indexing(enabled);
 +    }
 +
++    /// xray-rust: writes requests as Chromium does: `:method`, `:authority`,
++    /// `:scheme`, `:path`, a string in Huffman code only when that is shorter,
++    /// every field but the other pseudo-headers indexed, and the priority of
++    /// the `priority` field in the HEADERS frame.
++    pub(crate) fn set_chromium(&mut self) {
++        self.chromium = true;
++        self.authority_first = true;
++        self.table.set_chromium_indexing(true);
++    }
++
++    /// xray-rust: whether requests are written as Chromium writes them.
++    pub(crate) fn chromium(&self) -> bool {
++        self.chromium
++    }
++
++    fn shortest_strings(&self) -> bool {
++        self.go_choices || self.chromium
++    }
++
 +    /// The static index a name is referenced by: Go's `byName` keeps a
 +    /// name's last entry.
 +    fn name_index(&self, idx: usize) -> usize {
@@ -390,7 +641,7 @@
      /// Takes the reusable buffer for one header-block encode.
      ///
      /// The buffer is returned by `return_scratch` once the encoded block has
-@@ -160,7 +217,13 @@
+@@ -160,7 +239,13 @@
              Index::Name(idx, _) => {
                  let header = self.table.resolve(index);
  
@@ -399,20 +650,20 @@
 +                    self.name_index(idx),
 +                    header.value_slice(),
 +                    header.is_sensitive(),
-+                    self.go_choices,
++                    self.shortest_strings(),
 +                    dst,
 +                );
              }
              Index::Inserted(_) => {
                  let header = self.table.resolve(index);
-@@ -169,16 +232,16 @@
+@@ -169,16 +254,16 @@
  
                  dst.put_u8(0b0100_0000);
  
 -                encode_str(header.name().as_slice(), dst);
 -                encode_str(header.value_slice(), dst);
-+                encode_str(header.name().as_slice(), self.go_choices, dst);
-+                encode_str(header.value_slice(), self.go_choices, dst);
++                encode_str(header.name().as_slice(), self.shortest_strings(), dst);
++                encode_str(header.value_slice(), self.shortest_strings(), dst);
              }
              Index::InsertedValue(idx, _) => {
                  let header = self.table.resolve(index);
@@ -422,19 +673,19 @@
 -                encode_int(idx, 6, 0b0100_0000, dst);
 -                encode_str(header.value_slice(), dst);
 +                encode_int(self.name_index(idx), 6, 0b0100_0000, dst);
-+                encode_str(header.value_slice(), self.go_choices, dst);
++                encode_str(header.value_slice(), self.shortest_strings(), dst);
              }
              Index::NotIndexed(_) => {
                  let header = self.table.resolve(index);
-@@ -187,6 +250,7 @@
+@@ -187,6 +272,7 @@
                      header.name().as_slice(),
                      header.value_slice(),
                      header.is_sensitive(),
-+                    self.go_choices,
++                    self.shortest_strings(),
                      dst,
                  );
              }
-@@ -206,7 +270,13 @@
+@@ -206,7 +292,13 @@
              | Index::InsertedValue(..) => {
                  let idx = self.table.resolve_idx(last);
  
@@ -443,21 +694,21 @@
 +                    self.name_index(idx),
 +                    value.as_ref(),
 +                    value.is_sensitive(),
-+                    self.go_choices,
++                    self.shortest_strings(),
 +                    dst,
 +                );
              }
              Index::NotIndexed(_) => {
                  let last = self.table.resolve(last);
-@@ -215,6 +285,7 @@
+@@ -215,6 +307,7 @@
                      last.name().as_slice(),
                      value.as_ref(),
                      value.is_sensitive(),
-+                    self.go_choices,
++                    self.shortest_strings(),
                      dst,
                  );
              }
-@@ -232,28 +303,36 @@
+@@ -232,28 +325,36 @@
      encode_int(val, 5, 0b0010_0000, dst)
  }
  
@@ -500,7 +751,7 @@
      if !val.is_empty() {
          let idx = position(dst);
  
-@@ -265,6 +344,13 @@
+@@ -265,6 +366,13 @@
  
          let huff_len = position(dst) - (idx + 1);
  
@@ -514,12 +765,10 @@
          if encode_int_one_byte(huff_len, 7) {
              // Write the string head
              dst[idx] = 0x80 | huff_len as u8;
-@@ -749,6 +835,87 @@
-     #[ignore]
-     fn test_evicted_overflow() {
+@@ -751,6 +859,87 @@
          // Not sure what the best way to do this is.
-+    }
-+
+     }
+ 
 +    #[test]
 +    fn a_zero_table_limit_announces_itself_and_indexes_nothing() {
 +        let mut encoder = Encoder::default();
@@ -599,34 +848,40 @@
 +        let mut upstream = Encoder::default();
 +        let path = encode(&mut upstream, vec![Header::Path(BytesStr::from_static("/v1/object"))]);
 +        assert_eq!(0x04, path[0]);
-     }
- 
++    }
++
      fn encode(e: &mut Encoder, hdrs: Vec<Header<Option<HeaderName>>>) -> BytesMut {
+         let mut dst = BytesMut::with_capacity(1024);
+         e.encode(hdrs, &mut dst);
 --- a/src/hpack/table.rs
 +++ b/src/hpack/table.rs
-@@ -18,6 +18,9 @@
+@@ -18,6 +18,11 @@
      // Size is in bytes
      size: usize,
      max_size: usize,
 +    /// xray-rust: index as Go's `hpack.Encoder` does, every field that fits
 +    /// the table.
 +    go_indexing: bool,
++    /// xray-rust: indexes as Chromium's encoder does.
++    chromium_indexing: bool,
  }
  
  #[derive(Debug)]
-@@ -81,6 +84,7 @@
+@@ -81,6 +86,8 @@
                  inserted: 0,
                  size: 0,
                  max_size,
 +                go_indexing: false,
++                chromium_indexing: false,
              }
          } else {
              let capacity = cmp::max(to_raw_capacity(capacity).next_power_of_two(), 8);
-@@ -92,10 +96,19 @@
+@@ -92,10 +99,28 @@
                  inserted: 0,
                  size: 0,
                  max_size,
 +                go_indexing: false,
++                chromium_indexing: false,
              }
          }
      }
@@ -639,10 +894,18 @@
 +        self.go_indexing = enabled;
 +    }
 +
++    /// xray-rust: indexes as Chromium's encoder does: every field goes into
++    /// the table whenever it fits, and of the pseudo-headers only
++    /// `:authority`.
++    pub(crate) fn set_chromium_indexing(&mut self, enabled: bool) {
++        self.go_indexing = enabled;
++        self.chromium_indexing = enabled;
++    }
++
      #[inline]
      pub fn capacity(&self) -> usize {
          usable_capacity(self.indices.len())
-@@ -136,7 +149,7 @@
+@@ -136,7 +161,7 @@
          let statik = index_static(&header);
  
          // Don't index certain headers. This logic is borrowed from nghttp2.
@@ -651,9 +914,19 @@
              // Right now, if this is true, the header name is always in the
              // static table. At some point in the future, this might not be true
              // and this logic will need to be updated.
-@@ -150,7 +163,12 @@
+@@ -149,8 +174,22 @@
+             return Index::Indexed(n, header);
          }
  
++        if self.chromium_indexing
++            && matches!(
++                header,
++                Header::Method(..) | Header::Scheme(..) | Header::Path(..) | Header::Protocol(..)
++            )
++        {
++            return Index::new(statik, header);
++        }
++
          // Don't index large headers
 -        if header.len() * 4 > self.max_size * 3 {
 +        let large = if self.go_indexing {
@@ -678,35 +951,127 @@
  pub use crate::error::{Error, Reason};
 --- a/src/proto/connection.rs
 +++ b/src/proto/connection.rs
-@@ -87,6 +87,7 @@
+@@ -87,6 +87,8 @@
      pub local_error_reset_streams_max: Option<usize>,
      pub settings: frame::Settings,
      pub data_frame_budget: DataFrameBudget,
 +    pub stream_window_update_threshold: Option<WindowSize>,
++    pub chromium_unread_allowance: Option<WindowSize>,
  }
  
  #[derive(Clone, Copy, Debug)]
-@@ -152,6 +153,7 @@
+@@ -152,6 +154,8 @@
                      .map(|max| max as usize),
                  local_max_error_reset_streams: config.local_error_reset_streams_max,
                  data_frame_budget: config.data_frame_budget,
 +                local_stream_window_update_threshold: config.stream_window_update_threshold,
++                local_chromium_unread_allowance: config.chromium_unread_allowance,
              }
          }
          let streams = Streams::new(streams_config(&config));
+@@ -164,7 +168,7 @@
+                 error: None,
+                 go_away: GoAway::new(),
+                 pending_refusal: None,
+-                ping_pong: PingPong::new(),
++                ping_pong: PingPong::new(config.chromium_unread_allowance.is_some()),
+                 settings: Settings::new(config.settings),
+                 streams,
+                 span,
+@@ -180,6 +184,17 @@
+         debug_assert!(_res.is_ok());
+     }
+ 
++    /// xray-rust: writes what is buffered, the connection's WINDOW_UPDATE
++    /// included, before any stream can be opened.
++    pub(crate) fn poll_flush_opening(&mut self, cx: &mut Context) -> Poll<std::io::Result<()>> {
++        self.inner.streams.poll_complete(cx, &mut self.codec)
++    }
++
++    /// xray-rust: writes every frame on its own from here on.
++    pub(crate) fn set_flush_each_frame(&mut self) {
++        self.codec.set_flush_each_frame();
++    }
++
+     /// Send a new SETTINGS frame with an updated initial window size.
+     pub(crate) fn set_initial_window_size(&mut self, size: WindowSize) -> Result<(), UserError> {
+         let mut settings = frame::Settings::default();
+--- a/src/proto/ping_pong.rs
++++ b/src/proto/ping_pong.rs
+@@ -16,6 +16,9 @@
+     pending_ping: Option<PendingPing>,
+     pending_pong: Option<PingPayload>,
+     user_pings: Option<UserPingsRx>,
++    /// xray-rust: the last user PING's number, which is its payload as in
++    /// Chromium, where upstream sends the same eight bytes every time.
++    numbered: Option<u64>,
+ }
+ 
+ #[derive(Debug)]
+@@ -61,11 +64,12 @@
+ // ===== impl PingPong =====
+ 
+ impl PingPong {
+-    pub(crate) fn new() -> Self {
++    pub(crate) fn new(numbered: bool) -> Self {
+         PingPong {
+             pending_ping: None,
+             pending_pong: None,
+             user_pings: None,
++            numbered: numbered.then_some(0),
+         }
+     }
+ 
+@@ -116,7 +120,7 @@
+             }
+ 
+             if let Some(ref users) = self.user_pings {
+-                if ping.payload() == &Ping::USER && users.receive_pong() {
++                if ping.payload() == &self.user_payload() && users.receive_pong() {
+                     tracing::trace!("recv PING USER ack");
+                     return ReceivedPing::Unknown;
+                 }
+@@ -134,6 +138,10 @@
+         }
+     }
+ 
++    fn user_payload(&self) -> PingPayload {
++        self.numbered.map_or(Ping::USER, u64::to_be_bytes)
++    }
++
+     /// Send any pending pongs.
+     pub(crate) fn send_pending_pong<T, B>(
+         &mut self,
+@@ -183,7 +191,8 @@
+                     return Poll::Pending;
+                 }
+ 
+-                dst.buffer(Ping::new(Ping::USER).into())
++                self.numbered = self.numbered.map(|number| number.wrapping_add(1));
++                dst.buffer(Ping::new(self.numbered.map_or(Ping::USER, u64::to_be_bytes)).into())
+                     .expect("invalid ping frame");
+                 users
+                     .0
 --- a/src/proto/streams/counts.rs
 +++ b/src/proto/streams/counts.rs
-@@ -390,6 +390,7 @@
+@@ -390,6 +390,8 @@
              remote_max_initiated: None,
              local_max_error_reset_streams: None,
              data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
 +            local_stream_window_update_threshold: None,
++            local_chromium_unread_allowance: None,
          }
      }
  
 --- a/src/proto/streams/flow_control.rs
 +++ b/src/proto/streams/flow_control.rs
-@@ -26,6 +26,45 @@
+@@ -1,4 +1,4 @@
+-use crate::frame::Reason;
++use crate::frame::{self, Reason};
+ use crate::proto::{WindowSize, MAX_WINDOW_SIZE};
+ 
+ use std::fmt;
+@@ -26,6 +26,82 @@
      assert!(UNCLAIMED_DENOMINATOR > 0);
  }
  
@@ -749,19 +1114,50 @@
 +    assert_eq!(flow.unclaimed_capacity_at(Some(4096)), Some(1000));
 +}
 +
++/// xray-rust: how much of a receive window of `window` bytes is held before it
++/// goes back to the peer. Chromium holds half, so what is left on the way never
++/// reaches a second update and a fast sender uses only half of the window per
++/// round trip. Holding a 64th less gives two updates per round trip, still as
++/// many per byte as Chromium's.
++fn chromium_hold(window: WindowSize) -> WindowSize {
++    window / 2 - window / 64
++}
++
++#[test]
++fn chromium_returns_credit_only_past_almost_half_of_the_window() {
++    const WINDOW: WindowSize = 6 << 20;
++    let mut flow = FlowControl::new();
++    flow.inc_window(WINDOW).unwrap();
++    flow.assign_capacity(WINDOW).unwrap();
++
++    // The sender used the whole window; the reader has released some of it.
++    flow.send_data(WINDOW).unwrap();
++    flow.assign_capacity(chromium_hold(WINDOW)).unwrap();
++    assert_eq!(flow.chromium_due(WINDOW, 0), 0);
++
++    flow.assign_capacity(1).unwrap();
++    let due = flow.chromium_due(WINDOW, 0);
++    assert_eq!(due, chromium_hold(WINDOW) + 1);
++
++    // Released before the update is written: it waits for the next one.
++    flow.assign_capacity(16_384).unwrap();
++    assert_eq!(flow.chromium_due(WINDOW, due), due);
++    flow.inc_window(due).unwrap();
++    assert_eq!(flow.chromium_due(WINDOW, 0), 0);
++
++    // Which the same window still has room for, or a fast sender would use
++    // only half of it per round trip.
++    flow.assign_capacity(WINDOW - due - 16_384).unwrap();
++    assert_eq!(flow.chromium_due(WINDOW, 0), chromium_hold(WINDOW) + 16_384);
++}
++
  #[derive(Copy, Clone, Debug)]
  pub struct FlowControl {
      /// Window the peer knows about.
-@@ -101,6 +140,27 @@
-         let threshold = self.window_size.0 / UNCLAIMED_DENOMINATOR * UNCLAIMED_NUMERATOR;
+@@ -107,6 +183,47 @@
+         }
+     }
  
-         if unclaimed < threshold {
-+            None
-+        } else {
-+            Some(unclaimed as WindowSize)
-+        }
-+    }
-+
 +    /// [`Self::unclaimed_capacity`], or with `min_update` set, Go's
 +    /// `x/net/http2` policy: an update is due once `min_update` bytes are
 +    /// unclaimed, or once it would at least double the window the peer sees.
@@ -777,12 +1173,38 @@
 +
 +        let unclaimed = available.0 - self.window_size.0;
 +        if unclaimed < min_update as i32 && unclaimed < self.window_size.0 {
-             None
-         } else {
-             Some(unclaimed as WindowSize)
++            None
++        } else {
++            Some(unclaimed as WindowSize)
++        }
++    }
++
++    /// xray-rust: Chromium's policy for a receive window of `window` bytes,
++    /// called whenever capacity is released: the size of the next
++    /// WINDOW_UPDATE, which grows from `due` once more than [`chromium_hold`]
++    /// further bytes are unclaimed.
++    ///
++    /// Chromium releases a DATA frame at a time. What a larger release, or
++    /// one made before the update is written, has beyond that waits for the
++    /// next update; adding it would leave too little of the window for a
++    /// second one per round trip.
++    pub fn chromium_due(&self, window: WindowSize, mut due: WindowSize) -> WindowSize {
++        let unclaimed = i64::from(self.available.0) - i64::from(self.window_size.0);
++        let hold = chromium_hold(window);
++
++        while unclaimed - i64::from(due) > i64::from(hold) {
++            let frame = i64::from(hold) + i64::from(frame::DEFAULT_MAX_FRAME_SIZE);
++            due += (unclaimed - i64::from(due)).min(frame) as WindowSize;
++        }
++        due
++    }
++
+     /// Increase the window size.
+     ///
+     /// This is called after receiving a WINDOW_UPDATE frame
 --- a/src/proto/streams/mod.rs
 +++ b/src/proto/streams/mod.rs
-@@ -81,6 +81,10 @@
+@@ -81,6 +81,14 @@
  
      /// Connection-level budget policy for DATA framing overhead.
      pub(crate) data_frame_budget: DataFrameBudget,
@@ -790,12 +1212,16 @@
 +    /// Released stream capacity that triggers a WINDOW_UPDATE, or `None` to
 +    /// wait for half of the remaining window.
 +    pub local_stream_window_update_threshold: Option<WindowSize>,
++
++    /// xray-rust: returns receive credit as Chromium does, and up to this many
++    /// unread bytes of the connection window as soon as they arrive.
++    pub local_chromium_unread_allowance: Option<WindowSize>,
  }
  
  trait DebugStructExt<'a, 'b> {
 --- a/src/proto/streams/recv.rs
 +++ b/src/proto/streams/recv.rs
-@@ -15,6 +15,10 @@
+@@ -15,6 +15,24 @@
      /// Initial window size of remote initiated streams
      init_window_sz: WindowSize,
  
@@ -803,55 +1229,283 @@
 +    /// wait for half of the remaining window.
 +    stream_window_update_threshold: Option<WindowSize>,
 +
++    /// xray-rust: set for Chromium's receive windows; the most unread bytes of
++    /// the connection window returned to the peer as they arrive.
++    chromium_unread_allowance: Option<WindowSize>,
++
++    /// xray-rust: the unread bytes returned that way and not read yet.
++    returned_unread: WindowSize,
++
++    /// xray-rust: the connection window the peer is brought back up to.
++    connection_window: WindowSize,
++
++    /// xray-rust: the size of the connection's next WINDOW_UPDATE under
++    /// Chromium's policy.
++    connection_update_due: WindowSize,
++
      /// Connection level flow control governing received data
      flow: FlowControl,
  
-@@ -98,6 +102,7 @@
+@@ -98,6 +116,11 @@
  
          Recv {
              init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
 +            stream_window_update_threshold: config.local_stream_window_update_threshold,
++            chromium_unread_allowance: config.local_chromium_unread_allowance,
++            returned_unread: 0,
++            connection_window: DEFAULT_INITIAL_WINDOW_SIZE,
++            connection_update_due: 0,
              flow,
              in_flight_data: 0 as WindowSize,
              next_stream_id: Ok(next_stream_id.into()),
-@@ -484,7 +489,11 @@
+@@ -438,8 +461,38 @@
+         Ok(())
+     }
+ 
++    /// xray-rust: the WINDOW_UPDATE due for the connection, if any.
++    fn connection_update(&self) -> Option<WindowSize> {
++        // Chromium always reads. Here stalled streams may keep more than the
++        // allowance, and credit held back could be all that is left.
++        if self.chromium_unread_allowance.is_none() || self.in_flight_data > 0 {
++            self.flow.unclaimed_capacity()
++        } else {
++            Some(self.connection_update_due).filter(|due| *due > 0)
++        }
++    }
++
++    /// xray-rust: the WINDOW_UPDATE due for a stream, if any.
++    fn stream_update(&self, stream: &Stream) -> Option<WindowSize> {
++        if self.chromium_unread_allowance.is_some() {
++            Some(stream.recv_update_due).filter(|due| *due > 0)
++        } else {
++            stream
++                .recv_flow
++                .unclaimed_capacity_at(self.stream_window_update_threshold)
++        }
++    }
++
+     /// Releases capacity of the connection
+     pub fn release_connection_capacity(&mut self, capacity: WindowSize, task: &mut Option<Waker>) {
++        // xray-rust: what went back on arrival is not returned a second time.
++        // What did not comes first: the peer may be waiting for it.
++        let returned = capacity.saturating_sub(self.in_flight_data);
++        self.returned_unread -= returned;
++        self.return_connection_capacity(capacity - returned, task);
++    }
++
++    fn return_connection_capacity(&mut self, capacity: WindowSize, task: &mut Option<Waker>) {
+         tracing::trace!(
+             "release_connection_capacity; size={}, connection in_flight_data={}",
+             capacity,
+@@ -453,8 +506,11 @@
+         // TODO: proper error handling
+         let _res = self.flow.assign_capacity(capacity);
+         debug_assert!(_res.is_ok());
++        self.connection_update_due = self
++            .flow
++            .chromium_due(self.connection_window, self.connection_update_due);
+ 
+-        if self.flow.unclaimed_capacity().is_some() {
++        if self.connection_update().is_some() {
+             if let Some(task) = task.take() {
+                 task.wake();
+             }
+@@ -483,8 +539,13 @@
+         // TODO: proper error handling
          let _res = stream.recv_flow.assign_capacity(capacity);
          debug_assert!(_res.is_ok());
++        if self.chromium_unread_allowance.is_some() {
++            stream.recv_update_due = stream
++                .recv_flow
++                .chromium_due(self.init_window_sz, stream.recv_update_due);
++        }
  
 -        if stream.recv_flow.unclaimed_capacity().is_some() {
-+        if stream
-+            .recv_flow
-+            .unclaimed_capacity_at(self.stream_window_update_threshold)
-+            .is_some()
-+        {
++        if self.stream_update(stream).is_some() {
              // Queue the stream for sending the WINDOW_UPDATE frame.
              self.pending_window_updates.push(stream);
  
-@@ -1159,6 +1168,7 @@
+@@ -543,6 +604,8 @@
+             self.in_flight_data,
+         );
+ 
++        self.connection_window = target;
++
+         // The current target connection window is our `available` plus any
+         // in-flight data reserved by streams.
+         //
+@@ -558,11 +621,17 @@
+         } else {
+             self.flow.claim_capacity(current - target)?;
+         }
++        // A new target is announced whole.
++        self.connection_update_due = self
++            .flow
++            .available()
++            .as_size()
++            .saturating_sub(self.flow.window_size());
+ 
+         // If changing the target capacity means we gained a bunch of capacity,
+         // enough that we went over the update threshold, then schedule sending
+         // a connection WINDOW_UPDATE.
+-        if self.flow.unclaimed_capacity().is_some() {
++        if self.connection_update().is_some() {
+             if let Some(task) = task.take() {
+                 task.wake();
+             }
+@@ -811,6 +880,14 @@
+ 
+         // Track the data as in-flight
+         self.in_flight_data += sz;
++
++        // xray-rust: a stream nobody reads must not close the connection
++        // window for the others, so a bounded amount goes back on arrival.
++        if let Some(allowance) = self.chromium_unread_allowance {
++            let returned = sz.min(allowance.saturating_sub(self.returned_unread));
++            self.returned_unread += returned;
++            self.return_connection_capacity(returned, &mut None);
++        }
+         Ok(())
+     }
+ 
+@@ -1127,7 +1204,7 @@
          T: AsyncWrite + Unpin,
          B: Buf,
      {
-+        let threshold = self.stream_window_update_threshold;
-         loop {
+-        if let Some(incr) = self.flow.unclaimed_capacity() {
++        if let Some(incr) = self.connection_update() {
+             let frame = frame::WindowUpdate::new(StreamId::zero(), incr);
+ 
              // Ensure the codec has capacity
-             if !dst.has_send_capacity() {
-@@ -1186,7 +1196,7 @@
+@@ -1143,6 +1220,7 @@
+             self.flow
+                 .inc_window(incr)
+                 .expect("unexpected flow control state");
++            self.connection_update_due = 0;
+         }
+ 
+         Ok(BufferStatus::Complete)
+@@ -1171,6 +1249,7 @@
+                 None => return Ok(BufferStatus::Complete),
+             };
+ 
++            let this = &*self;
+             counts.transition(stream, |_, stream| {
+                 tracing::trace!("pending_window_updates -- pop; stream={:?}", stream.id);
+                 debug_assert!(!stream.is_pending_window_update);
+@@ -1186,7 +1265,7 @@
                  }
  
                  // TODO: de-dup
 -                if let Some(incr) = stream.recv_flow.unclaimed_capacity() {
-+                if let Some(incr) = stream.recv_flow.unclaimed_capacity_at(threshold) {
++                if let Some(incr) = this.stream_update(stream) {
                      // Create the WINDOW_UPDATE frame
                      let frame = frame::WindowUpdate::new(stream.id, incr);
  
-@@ -1291,6 +1301,7 @@
+@@ -1199,6 +1278,7 @@
+                         .recv_flow
+                         .inc_window(incr)
+                         .expect("unexpected flow control state");
++                    stream.recv_update_due = 0;
+                 }
+             })
+         }
+@@ -1273,6 +1353,66 @@
+ mod tests {
+     use super::*;
+ 
++    fn chromium_recv(allowance: WindowSize, window: WindowSize) -> Recv {
++        let config = Config {
++            initial_max_send_streams: 0,
++            local_max_buffer_size: 0,
++            local_next_stream_id: 1.into(),
++            local_push_enabled: false,
++            extended_connect_protocol_enabled: false,
++            local_reset_duration: Duration::ZERO,
++            local_reset_max: 0,
++            remote_reset_max: 0,
++            remote_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
++            remote_max_initiated: None,
++            local_max_error_reset_streams: None,
++            data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
++            local_stream_window_update_threshold: None,
++            local_chromium_unread_allowance: Some(allowance),
++        };
++        let mut recv = Recv::new(peer::Dyn::Client, &config);
++        recv.set_target_connection_window(window, &mut None)
++            .unwrap();
++        let update = recv.connection_update().expect("the opening update");
++        assert_eq!(update, window - DEFAULT_INITIAL_WINDOW_SIZE);
++        recv.flow.inc_window(update).unwrap();
++        recv.connection_update_due = 0;
++        recv
++    }
++
++    #[test]
++    fn unread_data_returns_connection_credit_only_up_to_the_allowance() {
++        const WINDOW: WindowSize = 1 << 20;
++        const ALLOWANCE: WindowSize = 1 << 20;
++        let mut recv = chromium_recv(ALLOWANCE, WINDOW);
++
++        // Nobody reads. The peer may send the window and the allowance, and
++        // not a byte more.
++        let mut received = 0;
++        while recv.flow.window_size() > 0 {
++            let sz = recv.flow.window_size().min(16_384);
++            recv.consume_connection_window(sz).unwrap();
++            received += sz;
++            if let Some(incr) = recv.connection_update() {
++                recv.flow.inc_window(incr).unwrap();
++                recv.connection_update_due = 0;
++            }
++        }
++        assert_eq!(received, WINDOW + ALLOWANCE);
++
++        // The first bytes read reopen the closed window.
++        recv.release_connection_capacity(1, &mut None);
++        assert_eq!(recv.connection_update(), Some(1));
++
++        // Reading everything gives the whole window back, once.
++        recv.release_connection_capacity(received - 1, &mut None);
++        let incr = recv.connection_update().expect("credit returns");
++        recv.flow.inc_window(incr).unwrap();
++        assert_eq!(recv.returned_unread, 0);
++        assert_eq!(recv.in_flight_data, 0);
++        assert_eq!(recv.flow.window_size(), WINDOW);
++    }
++
+     #[test]
+     fn clear_recv_buffer_caps_capacity_before_overflow() {
+         const FRAME_LEN: usize = 1 << 20;
+@@ -1291,6 +1431,8 @@
              remote_max_initiated: None,
              local_max_error_reset_streams: None,
              data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
 +            local_stream_window_update_threshold: None,
++            local_chromium_unread_allowance: None,
          };
          let mut recv = Recv::new(peer::Dyn::Server, &config);
          let mut store = Store::new();
+--- a/src/proto/streams/stream.rs
++++ b/src/proto/streams/stream.rs
+@@ -85,6 +85,9 @@
+ 
+     pub in_flight_recv_data: WindowSize,
+ 
++    /// xray-rust: the size of the next WINDOW_UPDATE under Chromium's policy.
++    pub recv_update_due: WindowSize,
++
+     /// Next node in the linked list of streams waiting to send window updates.
+     pub next_window_update: Option<store::Key>,
+ 
+@@ -184,6 +187,7 @@
+             is_pending_accept: false,
+             recv_flow,
+             in_flight_recv_data: 0,
++            recv_update_due: 0,
+             next_window_update: None,
+             is_pending_window_update: false,
+             reset_at: None,
 --- a/src/proto/streams/streams.rs
 +++ b/src/proto/streams/streams.rs
 @@ -103,6 +103,12 @@
@@ -867,7 +1521,7 @@
  }
  
  /// Contains the buffer of frames to be written to the wire.
-@@ -246,15 +252,32 @@
+@@ -246,13 +252,30 @@
  
          me.counts.apply_remote_settings(frame, is_initial);
  
@@ -885,8 +1539,8 @@
 +            me.actions.wake_remote_settings();
 +        }
 +        result
-     }
- 
++    }
++
 +    /// xray-rust: ready once the peer's first SETTINGS frame was applied, or
 +    /// with the connection's error once it failed first.
 +    pub fn poll_remote_settings(&self, cx: &Context) -> Poll<Result<(), proto::Error>> {
@@ -897,11 +1551,9 @@
 +        me.actions.ensure_no_conn_error()?;
 +        me.actions.remote_settings_waker = Some(cx.waker().clone());
 +        Poll::Pending
-+    }
-+
+     }
+ 
      pub fn apply_local_settings(&mut self, frame: &frame::Settings) -> Result<(), Error> {
-         let mut me = self.inner.lock().unwrap();
-         let me = &mut *me;
 @@ -461,6 +484,8 @@
                  send: Send::new(&config),
                  task: None,
@@ -935,27 +1587,28 @@
  
          tracing::trace!("Streams::recv_eof");
  
-@@ -1830,6 +1858,13 @@
-             self.send.ensure_not_idle(id)
-         } else {
-             self.recv.ensure_not_idle(id)
-+        }
-+    }
-+
+@@ -1833,6 +1861,13 @@
+         }
+     }
+ 
 +    /// xray-rust: wakes the task waiting for the peer's first SETTINGS.
 +    fn wake_remote_settings(&mut self) {
 +        if let Some(waker) = self.remote_settings_waker.take() {
 +            waker.wake();
-         }
-     }
- 
++        }
++    }
++
+     fn ensure_no_conn_error(&self) -> Result<(), proto::Error> {
+         if let Some(ref err) = self.conn_error {
+             Err(err.clone())
 --- a/src/server.rs
 +++ b/src/server.rs
-@@ -1535,6 +1535,7 @@
+@@ -1535,6 +1535,8 @@
                                  .local_max_error_reset_streams,
                              settings: self.builder.settings.clone(),
                              data_frame_budget: self.builder.data_frame_budget,
 +                            stream_window_update_threshold: None,
++                            chromium_unread_allowance: None,
                          },
                      );
  

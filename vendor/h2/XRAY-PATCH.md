@@ -1,4 +1,4 @@
-# h2 0.4.20: Go's stream WINDOW_UPDATE policy, Xray's MASQUE client and Go's request headers
+# h2 0.4.20: Go's stream WINDOW_UPDATE policy, Xray's MASQUE client, Go's request headers and Chromium's connection
 
 Source: the complete unchanged-version crates.io `h2` **0.4.20** archive,
 SHA256 `7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118`.
@@ -20,8 +20,7 @@ at a time: 1.4 MB of a 4 MiB window. At an added 113 ms the sender then runs
 short of credit while each update crosses the link, and XHTTP H2 downloads
 measured 28% slower than Go's client (`docs/issue28-client-comparison.md`).
 
-The XHTTP H2 client sets a sixteenth of its opening stream window, at least
-4 KiB: an update for every read cost a fast download 16% of its throughput.
+No client sets it at present: XHTTP did until it took Chromium's profile below.
 Connection-level updates, the server, and every caller that leaves the option
 unset keep upstream behavior. Unit tests in
 `proto/streams/flow_control.rs` cover the threshold, the doubling rule and the
@@ -65,6 +64,32 @@ of the table. With both, the block is the one Go's encoder writes; with a table
 of size zero, as the MASQUE client sets, nothing is indexed either way. Callers
 that leave them unset keep upstream behavior; unit tests in `frame/headers.rs`
 and `hpack/encoder.rs` cover them.
+
+## Chromium's connection and requests
+
+`chromium(unread_allowance)` makes a client connection look like Chromium's on
+the wire; without it nothing changes.
+
+- The preface, SETTINGS and the connection WINDOW_UPDATE are one write, made
+  before the handshake returns. Every later frame is flushed before the next
+  is buffered, so each is a TLS record of its own, as Chromium writes them.
+- Pseudo-headers go `:method`, `:authority`, `:scheme`, `:path`. Of them only
+  `:authority` is indexed; every other field is, each value of a repeated one
+  included. A string is in Huffman code only when that is shorter.
+- A request's HEADERS frame carries the exclusive priority on stream 0 with the
+  weight Chromium derives from the urgency in the `priority` field.
+- A WINDOW_UPDATE, for a stream or the connection, is due once more than
+  31/64 of the window is released. Chromium waits for half, which leaves a fast
+  sender half of the window per round trip. What is released before the update is
+  written waits for the next one, for the same reason.
+- Up to `unread_allowance` unread bytes are returned to the connection window
+  on arrival, so that a few stalled streams do not stop the rest. Past that,
+  upstream's policy applies until the streams are read.
+- User PINGs are numbered from 1, where upstream sends one constant.
+
+Unit tests in `proto/streams/flow_control.rs` and `proto/streams/recv.rs` cover
+the windows; segue-transport's `stream_xhttp_h2_tests/chromium.rs` compares the
+bytes with a capture of Chrome 159.
 
 ## Fuzzing build
 

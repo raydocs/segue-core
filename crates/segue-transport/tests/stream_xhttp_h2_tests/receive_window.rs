@@ -3,7 +3,7 @@ use super::*;
 use h2::SendStream;
 use tokio::time::{sleep_until, Instant};
 
-const STREAM_WINDOW: usize = 4 * 1024 * 1024;
+const STREAM_WINDOW: usize = 6 * 1024 * 1024;
 
 #[tokio::test(start_paused = true)]
 async fn configured_receive_windows_bound_unread_data_and_replenish_only_consumed_bytes() {
@@ -18,10 +18,17 @@ async fn configured_receive_windows_bound_unread_data_and_replenish_only_consume
         let mut bytes = vec![0; count];
         body.read_exact(&mut bytes).await.unwrap();
         assert!(bytes.iter().all(|b| *b == 0xa5));
-        timeout(DEADLINE, send_bytes(&mut send, count))
+        // Up to a 64th of the window waits for the next update.
+        let held = window as usize / 64;
+        timeout(DEADLINE, send_bytes(&mut send, count - held))
             .await
             .unwrap();
-        assert_blocked(&mut send).await;
+        assert!(
+            timeout(DEADLINE, send_bytes(&mut send, held + 1))
+                .await
+                .is_err(),
+            "no more than what was read goes back"
+        );
         drop(body);
         assert_eq!(
             timeout(DEADLINE, poll_fn(|cx| send.poll_reset(cx)))
@@ -51,11 +58,11 @@ async fn invalid_receive_window_is_rejected_before_writing_the_preface() {
 #[tokio::test(start_paused = true)]
 async fn a_larger_stream_override_does_not_raise_shared_connection_credit() {
     let (client, mut server) =
-        pair_with_window(server::Builder::new(), Some(8 * 1024 * 1024)).await;
+        pair_with_window(server::Builder::new(), Some(15 * 1024 * 1024)).await;
     let mut stalled = Vec::new();
     for _ in 0..2 {
         let (body, mut send) = response_pair(&client, &mut server).await;
-        timeout(DEADLINE, send_bytes(&mut send, 8 * 1024 * 1024))
+        timeout(DEADLINE, send_bytes(&mut send, 15 * 1024 * 1024))
             .await
             .unwrap();
         stalled.push((body, send));
@@ -101,44 +108,43 @@ async fn response_pair(
     (pending.open().await.unwrap(), send)
 }
 
-/// Credit for a sixteenth of the window goes back while the window is still
-/// open, not only after a third of it has been read.
+/// Credit goes back once almost half of the window has been read, while the
+/// sender still has some left.
 #[tokio::test(start_paused = true)]
-async fn a_sixteenth_of_the_window_read_returns_its_credit_while_the_window_is_open() {
+async fn half_of_the_window_read_returns_its_credit_while_the_window_is_open() {
     let (client, mut server) = pair().await;
     let (mut body, mut send) = response_pair(&client, &mut server).await;
-    timeout(DEADLINE, send_bytes(&mut send, STREAM_WINDOW / 4))
+    timeout(DEADLINE, send_bytes(&mut send, STREAM_WINDOW * 3 / 4))
         .await
         .unwrap();
 
-    let mut bytes = vec![0; STREAM_WINDOW / 16];
+    let mut bytes = vec![0; STREAM_WINDOW / 2];
     body.read_exact(&mut bytes).await.unwrap();
 
     timeout(
         DEADLINE,
-        send_bytes(&mut send, STREAM_WINDOW * 3 / 4 + bytes.len()),
+        send_bytes(&mut send, STREAM_WINDOW / 4 + STREAM_WINDOW * 31 / 64),
     )
     .await
-    .expect("reading a sixteenth of the window returns its credit");
-    assert_blocked(&mut send).await;
+    .expect("reading half of the window returns its credit");
     drop(body);
     server.close().await;
 }
 
-/// A smaller read keeps its credit while the sender has window left, so a
-/// fast reader does not send a WINDOW_UPDATE for every read.
+/// A smaller read keeps its credit, as in Chromium, so a fast reader does not
+/// send a WINDOW_UPDATE for every read.
 #[tokio::test(start_paused = true)]
-async fn a_smaller_read_keeps_its_credit_while_the_window_is_open() {
+async fn a_smaller_read_keeps_its_credit() {
     let (client, mut server) = pair().await;
     let (mut body, mut send) = response_pair(&client, &mut server).await;
-    timeout(DEADLINE, send_bytes(&mut send, STREAM_WINDOW / 4))
+    timeout(DEADLINE, send_bytes(&mut send, STREAM_WINDOW / 2))
         .await
         .unwrap();
 
-    let mut bytes = vec![0; STREAM_WINDOW / 32];
+    let mut bytes = vec![0; STREAM_WINDOW * 3 / 8];
     body.read_exact(&mut bytes).await.unwrap();
 
-    timeout(DEADLINE, send_bytes(&mut send, STREAM_WINDOW * 3 / 4))
+    timeout(DEADLINE, send_bytes(&mut send, STREAM_WINDOW / 2))
         .await
         .unwrap();
     assert_blocked(&mut send).await;
@@ -192,10 +198,15 @@ async fn unread_response_is_bounded_and_partial_reads_return_credit() {
         assert!(buffer[..n].iter().all(|byte| *byte == 0xa5));
         read += n;
     }
-    timeout(DEADLINE, send_bytes(&mut send, read))
+    timeout(DEADLINE, send_bytes(&mut send, read - STREAM_WINDOW / 64))
         .await
         .expect("consumed bytes must replenish the stream");
-    assert_blocked(&mut send).await;
+    assert!(
+        timeout(DEADLINE, send_bytes(&mut send, STREAM_WINDOW / 64 + 1))
+            .await
+            .is_err(),
+        "no more than what was read goes back"
+    );
     drop(body);
     assert_eq!(
         timeout(DEADLINE, poll_fn(|cx| send.poll_reset(cx)))
@@ -219,7 +230,7 @@ async fn stalled_responses_share_a_bounded_connection_and_cancel_restores_progre
         stalled.push((body, send));
     }
     // Three entirely unread streams must leave room for a fast stream to
-    // recycle credit repeatedly, including beyond the connection's 16 MiB.
+    // recycle credit repeatedly, including beyond the connection's 15 MiB.
     let (mut fast, mut send) = response_pair(&client, &mut server).await;
     let sender = tokio::spawn(async move {
         send_bytes(&mut send, 5 * STREAM_WINDOW + 1).await;
@@ -234,13 +245,16 @@ async fn stalled_responses_share_a_bounded_connection_and_cancel_restores_progre
     assert!(received.iter().all(|byte| *byte == 0xa5));
     sender.await.unwrap();
 
-    // Four unread streams can fill the entire connection. This is an explicit
-    // memory/backpressure boundary, not a promise of unlimited stalled peers.
-    let (body, mut send) = response_pair(&client, &mut server).await;
-    timeout(DEADLINE, send_bytes(&mut send, STREAM_WINDOW))
-        .await
-        .unwrap();
-    stalled.push((body, send));
+    // Five unread streams fill the connection and its allowance. This is an
+    // explicit memory/backpressure boundary, not a promise of unlimited
+    // stalled peers.
+    for _ in 0..2 {
+        let (body, mut send) = response_pair(&client, &mut server).await;
+        timeout(DEADLINE, send_bytes(&mut send, STREAM_WINDOW))
+            .await
+            .unwrap();
+        stalled.push((body, send));
+    }
     let (mut victim, mut send) = response_pair(&client, &mut server).await;
     assert_blocked(&mut send).await;
     let (body, mut cancelled_send) = stalled.remove(0);
@@ -345,9 +359,9 @@ async fn single_download_pipelines_across_a_113ms_path() {
     // handshake, WINDOW_UPDATE batching and the bounded simulated link.
     assert!(
         elapsed < Duration::from_secs(2),
-        "8 MiB took {elapsed:?} at RTT 113 ms"
+        "12 MiB took {elapsed:?} at RTT 113 ms"
     );
-    eprintln!("XHTTP/H2: 8 MiB at simulated RTT 113 ms in {elapsed:?}");
+    eprintln!("XHTTP/H2: 12 MiB at simulated RTT 113 ms in {elapsed:?}");
     drop(body);
     drop(client);
     peer.abort();
@@ -380,7 +394,7 @@ async fn pair_over(
     (client.unwrap(), server)
 }
 
-/// A stalled reader on a constrained host pins the opening window, not Go's.
+/// A stalled reader on a constrained host pins the opening window, not Chromium's.
 #[tokio::test(start_paused = true)]
 async fn an_adaptive_window_holds_a_stalled_reader_to_its_opening_window() {
     let (client_io, server_io) = tokio::io::duplex(1024 * 1024);

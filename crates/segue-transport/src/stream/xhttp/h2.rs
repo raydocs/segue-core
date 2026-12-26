@@ -26,48 +26,50 @@ use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant};
 
 use crate::stream::h2_bdp::{BdpEstimator, BdpPings, BdpSampler};
-use crate::{BoxedTransportStream, MemoryClass};
+use crate::{memory_class, BoxedTransportStream, MemoryClass};
 
 use super::config::{
     h2_stream_receive_window, XhttpConfig, XhttpConfigError, DEFAULT_H2_STREAM_RECEIVE_WINDOW,
     H2_CONNECTION_RECEIVE_WINDOW,
 };
 
-/// Matches x/net/http2's default stream receive credit. The HTTP/2 default
-/// (65,535 bytes) limits a download to about 4.6 Mbit/s at RTT 113 ms even
-/// when the connection window is larger (issue #28). Credit is replenished
-/// only as the caller reads; this does not eagerly allocate a 4 MiB buffer.
+/// Chromium's stream receive credit. The HTTP/2 default (65,535 bytes) limits
+/// a download to about 4.6 Mbit/s at RTT 113 ms even when the connection
+/// window is larger (issue #28). Credit is replenished only as the caller
+/// reads, almost half of the window at a time; this does not eagerly allocate
+/// a 6 MiB buffer.
 const STREAM_WINDOW_SIZE: u32 = DEFAULT_H2_STREAM_RECEIVE_WINDOW;
 
-/// Aggregate unread DATA credit remains bounded at 16 MiB per connection.
-/// At the 4 MiB default, three full unread responses leave a complete stream
-/// window for other traffic. Four can exhaust it until a consumer reads or cancels;
-/// this is not an RSS bound (TLS, framing and application buffers add to it).
+/// The connection window Chromium opens with, 15 MiB. Three unread responses
+/// would exhaust it, which a browser never has and a proxy does, so
+/// [`UNREAD_ALLOWANCE`] of unread DATA goes back to the peer on arrival.
 const CONNECTION_WINDOW_SIZE: u32 = H2_CONNECTION_RECEIVE_WINDOW;
 
-/// Stream credit goes back once a sixteenth of the opening window has been
-/// read, so the sender keeps at least 15/16 of it. h2 alone waits for half the
-/// remaining window, about 1.4 MB of a 4 MiB one, and at 113 ms that left our
-/// downloads 28% behind Go's (`docs/issue28-client-comparison.md`). Go's
-/// client returns credit every 4 KiB, x/net/http2's `inflowMinRefresh` and the
-/// floor here, but a WINDOW_UPDATE for every read cost a fast download 16% of
-/// its throughput.
-const STREAM_WINDOW_UPDATE_FRACTION: u32 = 16;
-const MIN_STREAM_WINDOW_UPDATE: u32 = 4 * 1024;
+/// Unread DATA returned to the connection window on arrival. Unread DATA is
+/// thus bounded at 30 MiB per connection, five full default streams; the
+/// 4 MiB streams and 16 MiB connection before Chromium's profile had room for
+/// four. This is not an RSS bound (TLS, framing and application buffers add
+/// to it).
+const UNREAD_ALLOWANCE: u32 = 15 << 20;
 
-/// The stream window a constrained host opens with: a quarter of Go's, so
-/// that eight stalled downloads pin 8 MiB rather than 32. A reader that keeps
-/// up grows it back to [`STREAM_WINDOW_SIZE`] within two round trips.
+/// [`UNREAD_ALLOWANCE`] on a constrained host: 16 MiB per connection in all.
+const CONSTRAINED_UNREAD_ALLOWANCE: u32 = 1 << 20;
+
+/// The stream window a constrained host opens with, so that eight stalled
+/// downloads pin 8 MiB rather than 48. A reader that keeps up grows it to
+/// [`CONSTRAINED_MAX_STREAM_WINDOW_SIZE`] within two round trips. It is the
+/// one value of the opening that is not Chromium's.
 const CONSTRAINED_STREAM_WINDOW_SIZE: u32 = 1024 * 1024;
+const CONSTRAINED_MAX_STREAM_WINDOW_SIZE: u32 = 4 * 1024 * 1024;
 
-/// Go's client never pings to grow a window, and a CDN sees every PING, so
+/// Chromium never pings to grow a window, and a CDN sees every PING, so
 /// sampling also stops once three samples in a row leave the window alone.
 const BDP_IDLE_SAMPLES: u32 = 3;
 
 /// The stream receive window an XHTTP H2 connection opens with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum H2ReceiveWindow {
-    /// Fixed credit per stream: Go's 4 MiB, or the configured value.
+    /// Fixed credit per stream: Chromium's 6 MiB, or the configured value.
     Fixed(u32),
     /// Opens at `initial` and grows for a reader that keeps up, up to `max`.
     Adaptive { initial: u32, max: u32 },
@@ -81,7 +83,7 @@ impl H2ReceiveWindow {
             MemoryClass::Constrained if !config.h2_stream_receive_window_configured => {
                 Self::Adaptive {
                     initial: CONSTRAINED_STREAM_WINDOW_SIZE.min(config.h2_stream_receive_window),
-                    max: config.h2_stream_receive_window,
+                    max: CONSTRAINED_MAX_STREAM_WINDOW_SIZE,
                 }
             }
             _ => Self::Fixed(config.h2_stream_receive_window),
@@ -89,13 +91,13 @@ impl H2ReceiveWindow {
     }
 
     /// The window of a connection no XHTTP config shapes, opened as XHTTP
-    /// opens one without a configured window: Go's 4 MiB, or a quarter of it
-    /// growing back to 4 MiB on a constrained host.
+    /// opens one without a configured window: Chromium's 6 MiB, or 1 MiB
+    /// growing to 4 MiB on a constrained host.
     pub(crate) fn for_host(class: MemoryClass) -> Self {
         match class {
             MemoryClass::Constrained => Self::Adaptive {
                 initial: CONSTRAINED_STREAM_WINDOW_SIZE,
-                max: STREAM_WINDOW_SIZE,
+                max: CONSTRAINED_MAX_STREAM_WINDOW_SIZE,
             },
             MemoryClass::Standard => Self::Fixed(STREAM_WINDOW_SIZE),
         }
@@ -110,29 +112,32 @@ impl H2ReceiveWindow {
         }
     }
 
-    /// The read credit a stream gathers before it goes back to the peer.
-    fn update_threshold(self) -> u32 {
-        (self.initial() / STREAM_WINDOW_UPDATE_FRACTION).max(MIN_STREAM_WINDOW_UPDATE)
+    /// The unread DATA returned to the connection window on arrival.
+    fn unread_allowance(self) -> u32 {
+        match (self, memory_class()) {
+            (Self::Fixed(_), MemoryClass::Standard) => UNREAD_ALLOWANCE,
+            _ => CONSTRAINED_UNREAD_ALLOWANCE,
+        }
     }
 }
 
-/// x/net/http2's `initialMaxConcurrentStreams`: the streams Go's client assumes
-/// it may open before the server's SETTINGS arrive. Assuming one made the
+/// Chromium's `kInitialMaxConcurrentStreams`, and Go's: the streams a client
+/// assumes it may open before the server's SETTINGS arrive. Assuming one made the
 /// first upload of a packet-up flow dial a second connection, a whole TLS
 /// round trip, while the download held the only stream of a fresh one.
 const INITIAL_MAX_SEND_STREAMS: usize = 100;
 
-/// x/net/http2's `defaultMaxReadFrameSize`, which Xray's `http2.Transport`
-/// (no `MaxReadFrameSize` set, `transport/internet/splithttp/dialer.go`)
-/// advertises as `SETTINGS_MAX_FRAME_SIZE`.
-const GO_MAX_READ_FRAME_SIZE: u32 = 1 << 20;
+/// Chromium's `SETTINGS_HEADER_TABLE_SIZE`, also the most it uses of a
+/// server's.
+const HEADER_TABLE_SIZE: u32 = 64 << 10;
 
-/// x/net/http2's `Transport.maxHeaderListSize` default (10 MiB), advertised as
-/// `SETTINGS_MAX_HEADER_LIST_SIZE`.
-const GO_MAX_HEADER_LIST_SIZE: u32 = 10 << 20;
+/// Chromium's `SETTINGS_MAX_HEADER_LIST_SIZE`.
+const MAX_HEADER_LIST_SIZE: u32 = 256 << 10;
 
-/// Bounds the copy made by one [`AsyncWrite::poll_write`] call.
-const MAX_UPLOAD_DATA_BYTES: usize = 16 * 1024;
+/// The most payload of one DATA frame, also bounding the copy made by one
+/// [`AsyncWrite::poll_write`] call. Chromium sends no more: with the 9-byte
+/// frame header it is exactly one full TLS record.
+const MAX_UPLOAD_DATA_BYTES: usize = 16 * 1024 - 9;
 
 /// x/net/http2's default `Transport.PingTimeout`.
 const PING_TIMEOUT: Duration = Duration::from_secs(15);
@@ -324,7 +329,8 @@ pub async fn connect_h2_with_keepalive(
 }
 
 /// Opens H2 with fixed per-stream receive credit and optional keepalive.
-/// Invalid windows fail before any handshake; connection credit stays 16 MiB.
+/// Invalid windows fail before any handshake; the connection
+/// window stays Chromium's.
 pub async fn connect_h2_with_receive_window(
     io: BoxedTransportStream,
     read_idle: Option<Duration>,
@@ -334,9 +340,11 @@ pub async fn connect_h2_with_receive_window(
     connect_h2_with_window(io, read_idle, H2ReceiveWindow::Fixed(stream_receive_window)).await
 }
 
-/// Opens H2 with `window` and optional keepalive; connection credit stays
-/// 16 MiB. An adaptive window grows as grpc-go's BDP estimator grows one
-/// (see `crate::stream::h2_bdp`).
+/// Opens H2 with `window` and optional keepalive. An adaptive window grows as
+/// grpc-go's BDP estimator grows one (see `crate::stream::h2_bdp`).
+///
+/// The connection opens and behaves as Chromium 159's, checked against a
+/// capture of it: `tests/stream_xhttp_h2_tests/chromium.rs`.
 pub async fn connect_h2_with_window(
     mut io: BoxedTransportStream,
     read_idle: Option<Duration>,
@@ -348,18 +356,18 @@ pub async fn connect_h2_with_window(
 
     let read_idle = read_idle.filter(|duration| !duration.is_zero());
     let (io, last_read) = WatchedIo::new(io, read_idle.is_some());
-    // The opening SETTINGS frame carries what x/net/http2's
-    // `Transport.newClientConn` writes, in the same order: ENABLE_PUSH=0,
-    // INITIAL_WINDOW_SIZE, MAX_FRAME_SIZE, MAX_HEADER_LIST_SIZE. h2 encodes
-    // set values in identifier order, which is Go's order here.
+    // Chromium's SETTINGS: HEADER_TABLE_SIZE, ENABLE_PUSH=0,
+    // INITIAL_WINDOW_SIZE, MAX_HEADER_LIST_SIZE. h2 encodes set values in
+    // identifier order, which is Chromium's order too.
     let mut builder = client::Builder::new();
     builder
+        .chromium(window.unread_allowance())
+        .header_table_size(HEADER_TABLE_SIZE)
+        .send_header_table_size_limit(HEADER_TABLE_SIZE)
         .enable_push(false)
-        .max_frame_size(GO_MAX_READ_FRAME_SIZE)
-        .max_header_list_size(GO_MAX_HEADER_LIST_SIZE)
+        .max_header_list_size(MAX_HEADER_LIST_SIZE)
         .initial_window_size(window.initial())
         .initial_connection_window_size(CONNECTION_WINDOW_SIZE)
-        .stream_window_update_threshold(window.update_threshold())
         .initial_max_send_streams(INITIAL_MAX_SEND_STREAMS);
     let (send_request, mut connection) = builder
         .handshake::<_, Bytes>(io)
@@ -1166,15 +1174,15 @@ mod tests {
     }
 
     #[test]
-    fn a_standard_host_keeps_gos_fixed_window() {
+    fn a_standard_host_keeps_chromiums_fixed_window() {
         assert_eq!(
             H2ReceiveWindow::for_config(&config(None), MemoryClass::Standard),
-            H2ReceiveWindow::Fixed(4 << 20)
+            H2ReceiveWindow::Fixed(6 << 20)
         );
     }
 
     #[test]
-    fn a_constrained_host_opens_smaller_and_grows_to_the_default() {
+    fn a_constrained_host_opens_smaller_and_grows() {
         assert_eq!(
             H2ReceiveWindow::for_config(&config(None), MemoryClass::Constrained),
             H2ReceiveWindow::Adaptive {

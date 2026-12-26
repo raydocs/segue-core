@@ -85,6 +85,9 @@ pub(super) struct Stream {
 
     pub in_flight_recv_data: WindowSize,
 
+    /// xray-rust: the size of the next WINDOW_UPDATE under Chromium's policy.
+    pub recv_update_due: WindowSize,
+
     /// Next node in the linked list of streams waiting to send window updates.
     pub next_window_update: Option<store::Key>,
 
@@ -184,6 +187,7 @@ impl Stream {
             is_pending_accept: false,
             recv_flow,
             in_flight_recv_data: 0,
+            recv_update_due: 0,
             next_window_update: None,
             is_pending_window_update: false,
             reset_at: None,

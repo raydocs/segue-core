@@ -28,6 +28,8 @@ pub struct Encoder {
     /// `net/http` HTTP/2 client: `:authority`, `:method`, `:path`,
     /// `:scheme`.
     go_pseudo_order: bool,
+    /// xray-rust: whether requests are written as Chromium writes them.
+    chromium: bool,
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -48,6 +50,7 @@ impl Encoder {
             authority_first: false,
             go_choices: false,
             go_pseudo_order: false,
+            chromium: false,
         }
     }
 
@@ -92,6 +95,25 @@ impl Encoder {
     pub(crate) fn set_go_choices(&mut self, enabled: bool) {
         self.go_choices = enabled;
         self.table.set_go_indexing(enabled);
+    }
+
+    /// xray-rust: writes requests as Chromium does: `:method`, `:authority`,
+    /// `:scheme`, `:path`, a string in Huffman code only when that is shorter,
+    /// every field but the other pseudo-headers indexed, and the priority of
+    /// the `priority` field in the HEADERS frame.
+    pub(crate) fn set_chromium(&mut self) {
+        self.chromium = true;
+        self.authority_first = true;
+        self.table.set_chromium_indexing(true);
+    }
+
+    /// xray-rust: whether requests are written as Chromium writes them.
+    pub(crate) fn chromium(&self) -> bool {
+        self.chromium
+    }
+
+    fn shortest_strings(&self) -> bool {
+        self.go_choices || self.chromium
     }
 
     /// The static index a name is referenced by: Go's `byName` keeps a
@@ -221,7 +243,7 @@ impl Encoder {
                     self.name_index(idx),
                     header.value_slice(),
                     header.is_sensitive(),
-                    self.go_choices,
+                    self.shortest_strings(),
                     dst,
                 );
             }
@@ -232,8 +254,8 @@ impl Encoder {
 
                 dst.put_u8(0b0100_0000);
 
-                encode_str(header.name().as_slice(), self.go_choices, dst);
-                encode_str(header.value_slice(), self.go_choices, dst);
+                encode_str(header.name().as_slice(), self.shortest_strings(), dst);
+                encode_str(header.value_slice(), self.shortest_strings(), dst);
             }
             Index::InsertedValue(idx, _) => {
                 let header = self.table.resolve(index);
@@ -241,7 +263,7 @@ impl Encoder {
                 assert!(!header.is_sensitive());
 
                 encode_int(self.name_index(idx), 6, 0b0100_0000, dst);
-                encode_str(header.value_slice(), self.go_choices, dst);
+                encode_str(header.value_slice(), self.shortest_strings(), dst);
             }
             Index::NotIndexed(_) => {
                 let header = self.table.resolve(index);
@@ -250,7 +272,7 @@ impl Encoder {
                     header.name().as_slice(),
                     header.value_slice(),
                     header.is_sensitive(),
-                    self.go_choices,
+                    self.shortest_strings(),
                     dst,
                 );
             }
@@ -274,7 +296,7 @@ impl Encoder {
                     self.name_index(idx),
                     value.as_ref(),
                     value.is_sensitive(),
-                    self.go_choices,
+                    self.shortest_strings(),
                     dst,
                 );
             }
@@ -285,7 +307,7 @@ impl Encoder {
                     last.name().as_slice(),
                     value.as_ref(),
                     value.is_sensitive(),
-                    self.go_choices,
+                    self.shortest_strings(),
                     dst,
                 );
             }

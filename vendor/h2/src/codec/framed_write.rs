@@ -52,6 +52,9 @@ struct Encoder<B> {
 
     /// Min buffer required to attempt to write a frame
     min_buffer_capacity: usize,
+
+    /// xray-rust: whether a buffered frame is flushed before the next one.
+    flush_each_frame: bool,
 }
 
 #[derive(Debug)]
@@ -99,6 +102,7 @@ where
                 max_frame_size: frame::DEFAULT_MAX_FRAME_SIZE,
                 chain_threshold,
                 min_buffer_capacity: chain_threshold + frame::HEADER_LEN,
+                flush_each_frame: false,
             },
         }
     }
@@ -308,6 +312,7 @@ where
 
     fn has_capacity(&self) -> bool {
         self.next.is_none()
+            && !(self.flush_each_frame && self.buf.has_remaining())
             && (self.buf.get_ref().capacity() - self.buf.get_ref().len()
                 >= self.min_buffer_capacity)
     }
@@ -361,6 +366,24 @@ impl<T, B> FramedWrite<T, B> {
     /// xray-rust: request pseudo-headers in the order of Go's client.
     pub fn set_go_pseudo_order(&mut self, enabled: bool) {
         self.encoder.hpack.set_go_pseudo_order(enabled);
+    }
+
+    /// xray-rust: writes requests as Chromium does.
+    pub fn set_chromium_requests(&mut self) {
+        self.encoder.hpack.set_chromium();
+    }
+
+    /// xray-rust: puts the client preface ahead of the first frame, so that
+    /// both go out in one write.
+    pub fn buffer_preface(&mut self, preface: &[u8]) {
+        debug_assert!(self.encoder.buf.get_ref().is_empty());
+        self.encoder.buf.get_mut().put_slice(preface);
+    }
+
+    /// xray-rust: has every frame flushed before the next one is buffered, so
+    /// that each is a write, and over TLS a record, of its own.
+    pub fn set_flush_each_frame(&mut self) {
+        self.encoder.flush_each_frame = true;
     }
 
     /// Retrieve the last data frame that has been sent
