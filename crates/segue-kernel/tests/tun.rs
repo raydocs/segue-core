@@ -1625,7 +1625,7 @@ fn default_memory_budget_is_well_under_20_mib() {
     let per_udp = (8 + 1) * mtu + 1024;
     let want = MemoryBudget {
         tcp_pool: cfg.buffer_pool / 4096 * 4096,
-        tcp_flows: 512 * 4096,
+        tcp_flows: 512 * 4352,
         packet_queues: (512 + 2 * 256 + 1) * mtu,
         udp_flows: 256 * per_udp,
         dns: 32 * 2 * mtu,
@@ -1636,7 +1636,7 @@ fn default_memory_budget_is_well_under_20_mib() {
         ..want
     };
     assert_eq!(b, want);
-    assert_eq!(b.total, 13_740_252);
+    assert_eq!(b.total, 13_871_324);
     assert!(b.total < 20 * 1024 * 1024, "{b:?}");
     // The pool, not the flow count, bounds TCP buffering.
     assert!(b.tcp_pool < cfg.max_tcp_flows * (cfg.tcp_rx_buffer + cfg.tcp_tx_buffer) / 4);

@@ -90,10 +90,10 @@
 //! than the MTU are dropped, except DNS answers, which are truncated with TC
 //! set so the client retries over TCP.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -137,10 +137,10 @@ const IPV6_MIN_MTU: usize = 1280;
 const MAX_RING: usize = 512 * 1024;
 const DNS_PORT: u16 = 53;
 /// Budget for one TCP flow's bookkeeping outside the pool: socket struct,
-/// flow-table entries, relay task, two channels (~3.1 KiB measured by the
+/// flow-table entries, relay task, two channels (~4.0 KiB measured by the
 /// unit test `per_flow_overhead_estimate_holds`, plus task header and
 /// allocator slack).
-const TCP_FLOW_OVERHEAD: usize = 4096;
+const TCP_FLOW_OVERHEAD: usize = 4352;
 
 fn blocks_for(bytes: usize) -> usize {
     bytes.div_ceil(BLOCK)
@@ -997,7 +997,17 @@ fn tcp_timestamp() -> u32 {
 
 struct TcpEntry {
     id: FlowId,
+    /// The flow's one socket. smoltcp walks a whole [`SocketSet`] for every
+    /// packet, so each flow has its own: a packet costs the same however
+    /// many other flows are open.
+    sockets: SocketSet<'static>,
     handle: SocketHandle,
+    /// Its entry in [`Netstack::timers`].
+    due: Option<smoltcp::time::Instant>,
+    /// In [`Netstack::touched`].
+    touched: bool,
+    /// In [`Netstack::active`].
+    active: bool,
     /// Covers both rings; never below the 2-block admission minimum.
     charge: Charge,
     rx_cap: usize,
@@ -1054,8 +1064,23 @@ pub enum FlowGone {
 /// UDP sweep are checked at this granularity.
 const TIMER_TICK: Duration = Duration::from_secs(1);
 
+/// Packets taken from the device before the flows run.
+const INPUT_BATCH: usize = 64;
+
 fn ring_blocks(rx: usize, tx: usize) -> usize {
     blocks_for(rx).max(1) + blocks_for(tx).max(1)
+}
+
+/// smoltcp's timeout counts from the last segment received, also on a quiet
+/// flow with nothing in flight: arm it only while data waits for an ACK
+/// (smoltcp restarts the count when data is queued on an empty ring).
+/// Unacked SYN/FIN are covered by the half-close timeout.
+fn arm(entry: &mut TcpEntry, unacked: smoltcp::time::Duration) {
+    let sock = entry.sockets.get_mut::<tcp::Socket>(entry.handle);
+    let armed = sock.send_queue() > 0;
+    if armed != sock.timeout().is_some() {
+        sock.set_timeout(armed.then_some(unacked));
+    }
 }
 
 /// Synchronous userspace TCP/IP endpoint for TUN packets. See module docs.
@@ -1064,8 +1089,13 @@ pub struct Netstack {
     epoch: Instant,
     iface: Interface,
     dev: QueueDevice,
-    sockets: SocketSet<'static>,
     tcp: HashMap<FlowKey, TcpEntry>,
+    /// Flows whose socket the driver changed: [`Self::poll`] runs them.
+    touched: Vec<FlowId>,
+    /// Flows that ran since [`Self::take_active`].
+    active: Vec<FlowId>,
+    /// When each flow's socket has to run next.
+    timers: BTreeSet<(smoltcp::time::Instant, FlowId)>,
     ids: HashMap<FlowId, FlowKey>,
     next_id: u64,
     udp: HashMap<FlowKey, UdpEntry>,
@@ -1074,6 +1104,7 @@ pub struct Netstack {
     out: VecDeque<Bytes>,
     icmp: TokenBucket,
     last_udp_sweep: Instant,
+    last_tcp_sweep: Instant,
     /// Latest time passed to `input` / `poll`.
     now: Instant,
     pool: Arc<BufferPool>,
@@ -1111,8 +1142,10 @@ impl Netstack {
             epoch: now,
             iface,
             dev,
-            sockets: SocketSet::new(Vec::new()),
             tcp: HashMap::new(),
+            touched: Vec::new(),
+            active: Vec::new(),
+            timers: BTreeSet::new(),
             ids: HashMap::new(),
             next_id: 1,
             udp: HashMap::new(),
@@ -1121,6 +1154,7 @@ impl Netstack {
             out: VecDeque::new(),
             icmp,
             last_udp_sweep: now,
+            last_tcp_sweep: now,
             now,
             pool,
             stats: NetstackStats::default(),
@@ -1256,7 +1290,7 @@ impl Netstack {
             let id = entry.id;
             // A ring released while idle comes back before its data.
             self.ensure_rx(id);
-            self.feed(pkt, now);
+            self.feed(id, pkt, now);
             return;
         }
         if meta.rst {
@@ -1326,14 +1360,19 @@ impl Netstack {
             self.stats.dropped_malformed += 1;
             return;
         }
-        let handle = self.sockets.add(sock);
+        let mut sockets = SocketSet::new(Vec::with_capacity(1));
+        let handle = sockets.add(sock);
         let id = FlowId(self.next_id);
         self.next_id += 1;
         self.tcp.insert(
             *key,
             TcpEntry {
                 id,
+                sockets,
                 handle,
+                due: None,
+                touched: false,
+                active: false,
                 charge,
                 rx_cap,
                 tx_cap: 0,
@@ -1342,8 +1381,11 @@ impl Netstack {
             },
         );
         self.ids.insert(id, *key);
-        self.feed(pkt, now);
-        if self.sockets.get::<tcp::Socket>(handle).state() == State::Listen {
+        self.feed(id, pkt, now);
+        if self
+            .socket(id)
+            .is_ok_and(|sock| sock.state() == State::Listen)
+        {
             // smoltcp did not take the SYN; drop the listener again.
             self.remove_tcp(key);
             self.stats.dropped_malformed += 1;
@@ -1482,22 +1524,100 @@ impl Netstack {
         self.udp_rx.push_back(d);
     }
 
-    fn feed(&mut self, pkt: &[u8], now: Instant) {
+    fn feed(&mut self, id: FlowId, pkt: &[u8], now: Instant) {
         self.dev.rx = Some(pkt.to_vec());
-        self.poll(now);
+        self.run_flow(id, now);
+        self.dev.rx = None;
     }
 
-    /// Run the TCP stack's timers and transmit whatever is due; reap dead
-    /// flows. Call after socket reads/writes and when [`Self::poll_delay`]
-    /// expires.
+    /// Run the flows the driver touched and those whose timer is due, and
+    /// transmit what they have; reap dead flows. Call after socket
+    /// reads/writes and when [`Self::poll_delay`] expires.
     pub fn poll(&mut self, now: Instant) {
         self.now = now;
-        // Before the interface runs, so the RSTs of flows reset here go out
-        // now and the flows are reaped below.
-        self.expire_tcp(now);
+        // Before the flows run, so the RSTs of flows reset here go out now.
+        if now.saturating_duration_since(self.last_tcp_sweep) >= TIMER_TICK {
+            self.expire_tcp(now);
+        }
         let ts = self.ts(now);
-        self.iface.poll(ts, &mut self.dev, &mut self.sockets);
-        self.dev.rx = None;
+        while let Some(&(at, id)) = self.timers.first() {
+            if at > ts {
+                break;
+            }
+            self.timers.pop_first();
+            if let Ok(entry) = self.entry(id) {
+                entry.due = None;
+            }
+            self.touch(id);
+        }
+        for id in std::mem::take(&mut self.touched) {
+            if let Ok(entry) = self.entry(id) {
+                entry.touched = false;
+                self.run_flow(id, now);
+            }
+        }
+        if now.saturating_duration_since(self.last_udp_sweep) >= Duration::from_secs(1) {
+            self.sweep_udp(now);
+        }
+    }
+
+    /// The flow's socket changed: [`Self::poll`] has to run it.
+    fn touch(&mut self, id: FlowId) {
+        if let Ok(entry) = self.entry(id) {
+            if !std::mem::replace(&mut entry.touched, true) {
+                self.touched.push(id);
+            }
+        }
+    }
+
+    /// Flows that took a packet, sent one or ran a timer since the last
+    /// call: only these can have news for their relay.
+    fn take_active(&mut self) -> Vec<FlowId> {
+        let ids = std::mem::take(&mut self.active);
+        for &id in &ids {
+            if let Ok(entry) = self.entry(id) {
+                entry.active = false;
+            }
+        }
+        ids
+    }
+
+    /// One flow's socket: the packet in the device if there is one, its
+    /// timers, and whatever it can transmit.
+    fn run_flow(&mut self, id: FlowId, now: Instant) {
+        let ts = self.ts(now);
+        let unacked: smoltcp::time::Duration = self.cfg.tcp_timeout.into();
+        let Some(key) = self.ids.get(&id).copied() else {
+            return;
+        };
+        let Some(entry) = self.tcp.get_mut(&key) else {
+            return;
+        };
+        arm(entry, unacked);
+        self.iface.poll(ts, &mut self.dev, &mut entry.sockets);
+        arm(entry, unacked);
+        if !std::mem::replace(&mut entry.active, true) {
+            self.active.push(id);
+        }
+        // Short TIME_WAIT (§4.2): a flow is gone once both sides finished.
+        let dead = matches!(
+            entry.sockets.get::<tcp::Socket>(entry.handle).state(),
+            State::Closed | State::TimeWait
+        );
+        let due = if dead {
+            None
+        } else {
+            self.iface.poll_at(ts, &entry.sockets)
+        };
+        if due != entry.due {
+            if let Some(at) = entry.due {
+                self.timers.remove(&(at, id));
+            }
+            if let Some(at) = due {
+                self.timers.insert((at, id));
+            }
+            entry.due = due;
+        }
         while let Some(pkt) = self.dev.tx.pop_front() {
             if pkt.len() > self.cfg.mtu {
                 self.stats.dropped_oversize += 1;
@@ -1510,45 +1630,22 @@ impl Netstack {
             self.stats.packets_out += 1;
             self.out.push_back(pkt);
         }
-        // Short TIME_WAIT (§4.2): a flow is gone once both sides finished.
-        let dead: Vec<FlowKey> = self
-            .tcp
-            .iter()
-            .filter(|(_, e)| {
-                matches!(
-                    self.sockets.get::<tcp::Socket>(e.handle).state(),
-                    State::Closed | State::TimeWait
-                )
-            })
-            .map(|(k, _)| *k)
-            .collect();
-        for key in dead {
+        if dead {
             self.remove_tcp(&key);
-        }
-        if now.saturating_duration_since(self.last_udp_sweep) >= Duration::from_secs(1) {
-            self.sweep_udp(now);
         }
     }
 
     /// Idle and half-close timeouts, and releasing idle buffers.
     fn expire_tcp(&mut self, now: Instant) {
+        self.last_tcp_sweep = now;
+        let mut aborted = Vec::new();
         let (idle, half, release) = (
             self.cfg.tcp_idle_timeout,
             self.cfg.tcp_half_close_timeout,
             self.cfg.buffer_idle,
         );
-        let unacked: smoltcp::time::Duration = self.cfg.tcp_timeout.into();
         for entry in self.tcp.values_mut() {
-            let sock = self.sockets.get_mut::<tcp::Socket>(entry.handle);
-            // smoltcp's timeout counts from the last segment received, also
-            // on a quiet flow with nothing in flight: arm it only while data
-            // waits for an ACK (smoltcp restarts the count when data is
-            // queued on an empty ring). Unacked SYN/FIN are covered by the
-            // half-close timeout below.
-            let armed = sock.send_queue() > 0;
-            if armed != sock.timeout().is_some() {
-                sock.set_timeout(armed.then_some(unacked));
-            }
+            let sock = entry.sockets.get_mut::<tcp::Socket>(entry.handle);
             let quiet = now.saturating_duration_since(entry.last_activity);
             if quiet < release.min(half).min(idle) {
                 continue;
@@ -1563,11 +1660,13 @@ impl Netstack {
                     if quiet >= half =>
                 {
                     sock.abort();
+                    aborted.push(entry.id);
                     self.stats.tcp_half_close_timeouts += 1;
                     continue;
                 }
                 State::Established if quiet >= idle => {
                     sock.abort();
+                    aborted.push(entry.id);
                     self.stats.tcp_idle_timeouts += 1;
                     continue;
                 }
@@ -1586,11 +1685,16 @@ impl Netstack {
                 self.stats.buffers_released += 1;
             }
         }
+        for id in aborted {
+            self.touch(id);
+        }
     }
 
     fn remove_tcp(&mut self, key: &FlowKey) {
         if let Some(entry) = self.tcp.remove(key) {
-            self.sockets.remove(entry.handle);
+            if let Some(at) = entry.due {
+                self.timers.remove(&(at, entry.id));
+            }
             self.ids.remove(&entry.id);
             self.events.push_back(Event::TcpClosed {
                 id: entry.id,
@@ -1619,11 +1723,20 @@ impl Netstack {
     /// UDP timeouts; with none, nothing is due, so an idle tunnel does not
     /// wake every second.
     pub fn poll_delay(&mut self, now: Instant) -> Option<Duration> {
-        let ts = self.ts(now);
-        let due = self.iface.poll_delay(ts, &self.sockets).map(Duration::from);
         if self.tcp.is_empty() && self.udp.is_empty() {
-            return due;
+            return None;
         }
+        if !self.touched.is_empty() {
+            return Some(Duration::ZERO);
+        }
+        let ts = self.ts(now);
+        let due = self.timers.first().map(|&(at, _)| {
+            if at > ts {
+                Duration::from(at - ts)
+            } else {
+                Duration::ZERO
+            }
+        });
         Some(due.map_or(TIMER_TICK, |d| d.min(TIMER_TICK)))
     }
 
@@ -1653,8 +1766,8 @@ impl Netstack {
     }
 
     fn socket(&mut self, id: FlowId) -> Result<&mut tcp::Socket<'static>, FlowGone> {
-        let handle = self.entry(id)?.handle;
-        Ok(self.sockets.get_mut::<tcp::Socket>(handle))
+        let entry = self.entry(id)?;
+        Ok(entry.sockets.get_mut::<tcp::Socket>(entry.handle))
     }
 
     /// Resize one flow's rings, charging the pool. Growth beyond the
@@ -1670,7 +1783,8 @@ impl Netstack {
         if !entry.charge.grow_to(need) {
             return false;
         }
-        let sock = self.sockets.get_mut::<tcp::Socket>(entry.handle);
+        let grew = rx > entry.rx_cap;
+        let sock = entry.sockets.get_mut::<tcp::Socket>(entry.handle);
         let ok = (rx == entry.rx_cap || sock.resize_recv_buffer(rx))
             && (tx == entry.tx_cap || sock.resize_send_buffer(tx));
         entry.rx_cap = sock.recv_capacity();
@@ -1678,6 +1792,10 @@ impl Netstack {
         entry
             .charge
             .shrink_to(ring_blocks(entry.rx_cap, entry.tx_cap));
+        if grew {
+            // A larger window to announce.
+            self.touch(id);
+        }
         ok
     }
 
@@ -1725,6 +1843,7 @@ impl Netstack {
             let e = self.entry(id)?;
             e.last_activity = now;
             e.rx_moved += n;
+            self.touch(id);
         }
         Ok(n)
     }
@@ -1764,6 +1883,7 @@ impl Netstack {
             let e = self.entry(id)?;
             e.last_activity = now;
             e.rx_moved += done;
+            self.touch(id);
         }
         Ok(done)
     }
@@ -1836,6 +1956,7 @@ impl Netstack {
             .map_err(|_| FlowGone::Gone)?;
         if n > 0 {
             self.entry(id)?.last_activity = self.now;
+            self.touch(id);
         }
         Ok(n)
     }
@@ -1853,6 +1974,7 @@ impl Netstack {
     pub fn tcp_close(&mut self, id: FlowId) -> Result<(), FlowGone> {
         self.ensure_rx(id);
         self.socket(id)?.close();
+        self.touch(id);
         Ok(())
     }
 
@@ -1860,6 +1982,7 @@ impl Netstack {
     /// The RST goes out on the next [`Self::poll`].
     pub fn tcp_abort(&mut self, id: FlowId) -> Result<(), FlowGone> {
         self.socket(id)?.abort();
+        self.touch(id);
         self.stats.tcp_aborted += 1;
         Ok(())
     }
@@ -2245,8 +2368,10 @@ enum Up {
 /// Relay chunks are therefore never held while waiting for the network or
 /// the application, and the pool's relay region always comes back: a full
 /// pool still moves every flow.
-#[derive(Default)]
 struct Link {
+    id: FlowId,
+    /// In [`Ctx::woken`].
+    queued: AtomicBool,
     state: std::sync::Mutex<LinkState>,
     /// Ring room was published.
     room_ready: Notify,
@@ -2262,6 +2387,15 @@ struct LinkState {
 }
 
 impl Link {
+    fn new(id: FlowId) -> Self {
+        Self {
+            id,
+            queued: AtomicBool::new(false),
+            state: Default::default(),
+            room_ready: Notify::new(),
+        }
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, LinkState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -2303,8 +2437,36 @@ struct Ctx {
     router: Arc<dyn TunRouter>,
     dns: Option<Arc<SmartDns>>,
     pool: Arc<BufferPool>,
-    notify: Arc<Notify>,
+    notify: Notify,
+    /// Flows whose relay has something for the stack.
+    woken: std::sync::Mutex<Vec<FlowId>>,
     dial_timeout: Duration,
+}
+
+impl Ctx {
+    /// Have the driver look at this flow.
+    fn wake(&self, link: &Link) {
+        if !link.queued.swap(true, Ordering::AcqRel) {
+            self.woken
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(link.id);
+            self.notify.notify_one();
+        }
+    }
+
+    fn take_woken(&self) -> Vec<FlowId> {
+        std::mem::take(&mut *self.woken.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// Wakes the driver when the relay task ends, however it ends.
+struct Ended(Arc<Ctx>, Arc<Link>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.wake(&self.1);
+    }
 }
 
 /// Worst-case memory of one [`TunStack`], in bytes. Outbound transport
@@ -2407,7 +2569,8 @@ impl TunStack {
             router: self.router.clone(),
             dns: self.dns.clone(),
             pool: stack.pool().clone(),
-            notify: Arc::new(Notify::new()),
+            notify: Notify::new(),
+            woken: Default::default(),
             dial_timeout: self.dial_timeout,
         });
         let mut pipes: HashMap<FlowId, Pipe> = HashMap::new();
@@ -2418,10 +2581,14 @@ impl TunStack {
         let dns_slots = Arc::new(Semaphore::new(self.max_dns_in_flight));
         let has_dns = self.dns.is_some();
         let router = self.router.clone();
+        let mut starved: Vec<FlowId> = Vec::new();
         loop {
             let now = Instant::now();
             stack.poll(now);
-            let mut starved = false;
+            // Flows to look at: those that ran, those their relay woke, and
+            // those that waited for pool blocks.
+            let mut work = ctx.take_woken();
+            work.append(&mut starved);
             loop {
                 while let Some(event) = stack.pop_event() {
                     match event {
@@ -2432,7 +2599,7 @@ impl TunStack {
                             };
                             let (down_tx, down_rx) = mpsc::channel(1);
                             let (up_tx, up_rx) = mpsc::channel(RELAY_CHUNKS);
-                            let link = Arc::new(Link::default());
+                            let link = Arc::new(Link::new(id));
                             pipes.insert(
                                 id,
                                 Pipe {
@@ -2444,7 +2611,12 @@ impl TunStack {
                                     closed: false,
                                 },
                             );
-                            tokio::spawn(relay(ctx.clone(), plan, key, link, down_rx, up_tx));
+                            let ended = Ended(ctx.clone(), link.clone());
+                            let task = relay(ctx.clone(), plan, key, link, down_rx, up_tx);
+                            tokio::spawn(async move {
+                                let _ended = ended;
+                                task.await;
+                            });
                         }
                         Event::TcpClosed { id, .. } => {
                             pipes.remove(&id);
@@ -2455,14 +2627,24 @@ impl TunStack {
                         }
                     }
                 }
-                let mut progressed = false;
-                for (id, pipe) in pipes.iter_mut() {
-                    let (p, s) = pump(&mut stack, &ctx.pool, *id, pipe);
-                    progressed |= p;
-                    starved |= s;
-                }
-                if !progressed {
+                work.append(&mut stack.take_active());
+                if work.is_empty() {
                     break;
+                }
+                for id in work.drain(..) {
+                    let Some(pipe) = pipes.get_mut(&id) else {
+                        continue;
+                    };
+                    // Cleared first: a wake from here on asks again.
+                    pipe.link.queued.store(false, Ordering::Release);
+                    let (p, s) = pump(&mut stack, &ctx.pool, id, pipe);
+                    if s && !starved.contains(&id) {
+                        starved.push(id);
+                    }
+                    if p {
+                        // It may move more once the stack ran it.
+                        stack.touch(id);
+                    }
                 }
                 stack.poll(now);
             }
@@ -2519,16 +2701,30 @@ impl TunStack {
             let delay = stack.poll_delay(now);
             tokio::select! {
                 pkt = io.recv() => {
-                    let pkt = pkt?;
-                    let mut asked = None;
-                    stack.input_with(&pkt, Instant::now(), &mut |key: &FlowKey, first: &[u8]| {
-                        asked = Some(*key);
-                        policy(&*router, has_dns, &mut tcp_plans, &mut udp_plans, key, first)
-                    });
-                    // Admission can still fail after the router said yes.
-                    if let Some(key) = asked.filter(|k| !stack.has_flow(k)) {
-                        tcp_plans.remove(&key);
-                        udp_plans.remove(&key);
+                    let mut pkt = pkt?;
+                    let now = Instant::now();
+                    let mut taken = 1;
+                    loop {
+                        let mut asked = None;
+                        stack.input_with(&pkt, now, &mut |key: &FlowKey, first: &[u8]| {
+                            asked = Some(*key);
+                            policy(&*router, has_dns, &mut tcp_plans, &mut udp_plans, key, first)
+                        });
+                        // Admission can still fail after the router said yes.
+                        if let Some(key) = asked.filter(|k| !stack.has_flow(k)) {
+                            tcp_plans.remove(&key);
+                            udp_plans.remove(&key);
+                        }
+                        // What the device already holds goes in one round,
+                        // while the replies still fit the outbound queue.
+                        if taken >= INPUT_BATCH || stack.out.len() * 4 >= self.config.out_queue {
+                            break;
+                        }
+                        match ready_now(io.recv()) {
+                            Some(next) => pkt = next?,
+                            None => break,
+                        }
+                        taken += 1;
                     }
                 }
                 Some(msg) = msg_rx.recv() => {
@@ -2553,10 +2749,19 @@ impl TunStack {
                     }
                 }
                 _ = ctx.notify.notified() => {}
-                _ = ctx.pool.freed(), if starved => {}
+                _ = ctx.pool.freed(), if !starved.is_empty() => {}
                 _ = sleep_or_pending(delay) => {}
             }
         }
+    }
+}
+
+/// The result of `f` if it needs no waiting.
+fn ready_now<F: std::future::Future>(f: F) -> Option<F::Output> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match std::pin::pin!(f).poll(&mut cx) {
+        std::task::Poll::Ready(out) => Some(out),
+        std::task::Poll::Pending => None,
     }
 }
 
@@ -2760,9 +2965,9 @@ fn pump(stack: &mut Netstack, pool: &Arc<BufferPool>, id: FlowId, pipe: &mut Pip
     (progressed, starved)
 }
 
-async fn send_up(ctx: &Ctx, up: &mpsc::Sender<Up>, msg: Up) -> bool {
+async fn send_up(ctx: &Ctx, link: &Link, up: &mpsc::Sender<Up>, msg: Up) -> bool {
     let ok = up.send(msg).await.is_ok();
-    ctx.notify.notify_one();
+    ctx.wake(link);
     ok
 }
 
@@ -2777,7 +2982,7 @@ async fn request(
     max: usize,
 ) -> Option<Chunk> {
     link.state().want = Some((min.max(1), max));
-    ctx.notify.notify_one();
+    ctx.wake(link);
     down.recv().await
 }
 
@@ -2793,7 +2998,7 @@ fn withdraw(link: &Link, down: &mut mpsc::Receiver<Chunk>) {
 fn wrote(ctx: &Ctx, link: &Link, n: usize) {
     if n > 0 {
         link.state().written += n;
-        ctx.notify.notify_one();
+        ctx.wake(link);
     }
 }
 
@@ -2813,7 +3018,7 @@ async fn wait_room(ctx: &Ctx, link: &Link, up: &mpsc::Sender<Up>, want: usize) -
             }
             l.room_wanted = true;
         }
-        ctx.notify.notify_one();
+        ctx.wake(link);
         tokio::select! {
             _ = &mut ready => {}
             _ = up.closed() => return None,
@@ -2842,7 +3047,7 @@ async fn send_to_app(ctx: &Ctx, link: &Link, up: &mpsc::Sender<Up>, mut data: &[
         give_room(link, room - n);
         let chunk = Chunk::new(Bytes::copy_from_slice(&data[..n]), charge);
         data = &data[n..];
-        if !send_up(ctx, up, Up::Data(chunk)).await {
+        if !send_up(ctx, link, up, Up::Data(chunk)).await {
             return false;
         }
     }
@@ -2941,7 +3146,7 @@ async fn relay(
         }
         TcpPlan::Hold(d, guard) => {
             let Some((d, p)) = hold_dial(&ctx, d, guard, &up).await else {
-                send_up(&ctx, &up, Up::Abort).await;
+                send_up(&ctx, &link, &up, Up::Abort).await;
                 return;
             };
             pilot = p;
@@ -2977,20 +3182,20 @@ async fn relay(
             let dial = match ctx.router.sniffed(&key, &found) {
                 Some(d) => d,
                 None => {
-                    send_up(&ctx, &up, Up::Abort).await;
+                    send_up(&ctx, &link, &up, Up::Abort).await;
                     return;
                 }
             };
             match ctx.router.prepare_dial(&dial) {
                 PrepareDial::Now(d) => d,
                 PrepareDial::Refuse => {
-                    send_up(&ctx, &up, Up::Abort).await;
+                    send_up(&ctx, &link, &up, Up::Abort).await;
                     return;
                 }
                 PrepareDial::Hold(d, guard) => {
                     first_data = Vec::new();
                     let Some((d, p)) = hold_dial(&ctx, d, guard, &up).await else {
-                        send_up(&ctx, &up, Up::Abort).await;
+                        send_up(&ctx, &link, &up, Up::Abort).await;
                         return;
                     };
                     pilot = p;
@@ -3012,7 +3217,7 @@ async fn relay(
     drop(first_data);
     drop(pilot);
     let Ok(Ok((stream, consumed))) = dialed else {
-        send_up(&ctx, &up, Up::Abort).await;
+        send_up(&ctx, &link, &up, Up::Abort).await;
         return;
     };
     wrote(&ctx, &link, consumed);
@@ -3054,7 +3259,7 @@ async fn relay(
                 Err(_) => Up::Abort,
             };
             let last = !matches!(msg, Up::Data(_));
-            if !send_up(&ctx, &up, msg).await || last {
+            if !send_up(&ctx, &link, &up, msg).await || last {
                 return;
             }
         }
@@ -3069,7 +3274,7 @@ async fn relay(
                 match try_write(&mut w, &c.data[off..]) {
                     Some(Ok(n)) if n > 0 => off += n,
                     Some(_) => {
-                        send_up(&ctx, &abort, Up::Abort).await;
+                        send_up(&ctx, &link, &abort, Up::Abort).await;
                         return;
                     }
                     None => {
@@ -3083,7 +3288,7 @@ async fn relay(
             wrote(&ctx, &link, off);
             if let Some(b) = next {
                 if w.write_all(&[b]).await.is_err() {
-                    send_up(&ctx, &abort, Up::Abort).await;
+                    send_up(&ctx, &link, &abort, Up::Abort).await;
                     return;
                 }
                 wrote(&ctx, &link, 1);
@@ -3119,7 +3324,7 @@ async fn read_ready<R: tokio::io::AsyncRead + Unpin>(
 async fn dns_tcp(ctx: &Ctx, link: &Link, mut down: mpsc::Receiver<Chunk>, up: mpsc::Sender<Up>) {
     const IDLE: Duration = Duration::from_secs(10);
     let Some(dns) = ctx.dns.clone() else {
-        send_up(ctx, &up, Up::Abort).await;
+        send_up(ctx, link, &up, Up::Abort).await;
         return;
     };
     let mut min = 2;
@@ -3154,7 +3359,7 @@ async fn dns_tcp(ctx: &Ctx, link: &Link, mut down: mpsc::Receiver<Chunk>, up: mp
         min = 2;
         let Some(_held) = ctx.pool.charge(blocks_for(len).max(1)) else {
             // No room to hold the query: refuse the flow.
-            send_up(ctx, &up, Up::Abort).await;
+            send_up(ctx, link, &up, Up::Abort).await;
             return;
         };
         let query = data[2..2 + len].to_vec();
@@ -3173,7 +3378,7 @@ async fn dns_tcp(ctx: &Ctx, link: &Link, mut down: mpsc::Receiver<Chunk>, up: mp
             return;
         }
     }
-    send_up(ctx, &up, Up::Fin).await;
+    send_up(ctx, link, &up, Up::Fin).await;
     // Keep the receiver until the stack drops us, so a late query is not
     // mistaken for undeliverable upload.
     while down.recv().await.is_some() {}
@@ -3250,6 +3455,59 @@ mod tests {
         }
     }
 
+    fn syn(src: SocketAddr, dst: SocketAddr) -> Vec<u8> {
+        let (IpAddr::V4(s), IpAddr::V4(d)) = (src.ip(), dst.ip()) else {
+            unreachable!()
+        };
+        let tcp = TcpRepr {
+            src_port: src.port(),
+            dst_port: dst.port(),
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(1000),
+            ack_number: None,
+            window_len: 65535,
+            window_scale: None,
+            max_seg_size: Some(1460),
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            timestamp: None,
+            payload: &[],
+        };
+        let ip = Ipv4Repr {
+            src_addr: s,
+            dst_addr: d,
+            next_header: IpProtocol::Tcp,
+            payload_len: tcp.buffer_len(),
+            hop_limit: 64,
+        };
+        let mut pkt = vec![0u8; IPV4_HEADER_LEN + tcp.buffer_len()];
+        let mut p = Ipv4Packet::new_unchecked(&mut pkt[..]);
+        ip.emit(&mut p, &checksums());
+        let mut t = TcpPacket::new_unchecked(p.payload_mut());
+        tcp.emit(&mut t, &s.into(), &d.into(), &checksums());
+        pkt
+    }
+
+    /// One flow's packet runs that flow only, and a stack with nothing due
+    /// runs none: the cost of a packet does not grow with the open flows.
+    #[test]
+    fn a_packet_runs_only_its_own_flow() {
+        let now = Instant::now();
+        let mut stack = Netstack::new(NetstackConfig::default(), now);
+        let site: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        for port in 0..200 {
+            let pkt = syn(SocketAddr::from(([172, 19, 0, 2], 20_000 + port)), site);
+            stack.input(&pkt, now, &mut |_| Verdict::Accept(None));
+        }
+        assert_eq!(stack.take_active().len(), 200);
+        stack.poll(now);
+        assert!(stack.take_active().is_empty(), "nothing was due");
+        let again = syn("172.19.0.2:20007".parse().unwrap(), site);
+        stack.input(&again, now, &mut |_| Verdict::Refuse);
+        stack.poll(now);
+        assert_eq!(stack.take_active().len(), 1);
+    }
+
     /// `TCP_FLOW_OVERHEAD` must cover what one flow holds outside the pool.
     #[test]
     fn per_flow_overhead_estimate_holds() {
@@ -3260,7 +3518,8 @@ mod tests {
             router: Arc::new(RefuseAll),
             dns: None,
             pool: BufferPool::new(BLOCK * 4),
-            notify: Arc::new(Notify::new()),
+            notify: Notify::new(),
+            woken: Default::default(),
             dial_timeout: Duration::from_secs(1),
         });
         let key = FlowKey {
@@ -3273,7 +3532,14 @@ mod tests {
             target: TargetAddr::Ip(key.dst.ip()),
             ai_reason: None,
         });
-        let task = relay(ctx, plan, key, Arc::new(Link::default()), down_rx, up_tx);
+        let task = relay(
+            ctx,
+            plan,
+            key,
+            Arc::new(Link::new(FlowId(1))),
+            down_rx,
+            up_tx,
+        );
         // Socket (storage is pooled), table entries (key → entry, id → key,
         // pipes), the relay task and its two channel headers.
         // Channel headers and the tokio task header.
