@@ -238,9 +238,11 @@ pub struct Limits {
     pub initial_credit: usize,
     /// Receive credit floor.
     pub min_credit: usize,
-    /// Receive window cap.
+    /// Receive window cap: one flow moves at most this much per round trip.
+    /// The pool shares growth between flows (`flow::GROWTH_TAKE`).
     pub window_cap: usize,
-    /// Replay buffer cap (spec: ≤ 2 × cap).
+    /// Replay buffer cap (spec: ≤ 2 × cap). What one flow can send per round
+    /// trip is bounded by it too.
     pub replay_cap: usize,
 }
 
@@ -252,7 +254,7 @@ impl Default for Limits {
         Self {
             initial_credit: INITIAL_CREDIT,
             min_credit: pool::BLOCK,
-            window_cap: 1024 * 1024,
+            window_cap: 4 * 1024 * 1024,
             replay_cap: 2 * 1024 * 1024,
         }
     }

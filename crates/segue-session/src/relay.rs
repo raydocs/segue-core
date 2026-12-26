@@ -234,6 +234,18 @@ struct Session {
 }
 
 impl Session {
+    /// Site data is read only this far ahead: twice the credit the client has
+    /// given, so there is always a full window ready when the credit grows.
+    /// A client that reads slowly keeps a small window (rule 8) and then
+    /// holds little of the pool the other sessions need. AI sessions go by
+    /// the replay cap alone: what a carrier outage finds buffered is what
+    /// the client gets after it.
+    fn read_ahead_full(&self) -> bool {
+        let credit = self.send.peer_max().saturating_sub(self.send.acked()) as usize;
+        self.exit_class != crate::EXIT_CLASS_AI
+            && self.send.buffered() >= credit.saturating_mul(2).max(MIN_READ_AHEAD)
+    }
+
     /// The UDP path still answers while the reliable carrier has stopped
     /// moving or is gone. The peer accepts datagrams right through a
     /// re-attach, so there is no reason to hold tokens back until then.
@@ -339,6 +351,9 @@ pub const MAX_CTRL_PER_DEVICE: usize = 32;
 pub fn ctrl_quiet(t: &crate::Timing) -> std::time::Duration {
     t.t_ctrl_idle / 3
 }
+/// Site data buffered for a client whatever its credit (see
+/// [`Session::read_ahead_full`]).
+const MIN_READ_AHEAD: usize = 64 * 1024;
 /// STALL entries per frame (20 bytes each, under MAX_PAYLOAD).
 const STALL_BATCH: usize = 512;
 
@@ -1758,7 +1773,7 @@ impl RelayTable {
             return 0;
         }
         let ai_detached = s.exit_class == crate::EXIT_CLASS_AI && s.state == SessionState::Detached;
-        if s.state == SessionState::Active || ai_detached {
+        if (s.state == SessionState::Active && !s.read_ahead_full()) || ai_detached {
             s.send.write_capacity()
         } else {
             0
@@ -1772,6 +1787,7 @@ impl RelayTable {
             s.connected
                 && (s.state == SessionState::Active
                     || (s.exit_class == crate::EXIT_CLASS_AI && s.state == SessionState::Detached))
+                && !s.read_ahead_full()
                 && s.send.pool_starved()
         })
     }
@@ -2450,5 +2466,46 @@ mod tests {
         table.handle_timeout(t0 + Duration::from_secs(5));
         assert!(table.tombs.is_empty());
         assert!(table.tombs_exp.is_empty());
+    }
+
+    #[test]
+    fn site_is_read_only_as_far_ahead_as_the_client_gives_credit() {
+        let t0 = Instant::now();
+        let fill = |class: u8, credit: u64| {
+            let mut t = RelayTable::new(
+                Config::default(),
+                Pool::new(64 << 20),
+                Box::new(DeviceAuth(7)),
+                1,
+            );
+            let sid = [3; 16];
+            let Frame::Open(mut open) = make_open(sid, 1) else {
+                unreachable!()
+            };
+            open.exit_class = class;
+            t.add_carrier(1);
+            t.on_frame(1, Frame::Open(open), t0);
+            t.connect_done(&sid, Ok(()), t0);
+            let ack = Frame::Ack {
+                recv_offset: 0,
+                max_offset: credit,
+            };
+            t.on_frame(1, ack, t0);
+            loop {
+                let n = t.site_read_capacity(&sid).min(16 << 10);
+                if n == 0 {
+                    break;
+                }
+                assert_eq!(t.site_data(&sid, &vec![0; n]), n);
+            }
+            // Waiting for the client, not for the pool.
+            assert!(!t.site_read_starved(&sid));
+            t.send_half(&sid).unwrap().buffered()
+        };
+        let cap = Config::default().limits.replay_cap;
+        assert_eq!(fill(0, 16 << 10), MIN_READ_AHEAD);
+        assert_eq!(fill(0, 512 << 10), 1 << 20);
+        assert_eq!(fill(0, 4 << 20), cap);
+        assert_eq!(fill(crate::EXIT_CLASS_AI, 16 << 10), cap);
     }
 }
