@@ -118,6 +118,9 @@ fn sign(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn run_kernel(args: &RunArgs) -> Result<Code, RunFailure> {
+    // launchd starts daemons with 256 open files; every flow takes one.
+    #[cfg(unix)]
+    let _ = segue_engine::raise_nofile_limit();
     if let Some(dir) = &args.state_dir {
         process::create_state_dir(dir)
             .map_err(|e| RunFailure::config(format!("state dir {}: {e}", dir.display())))?;

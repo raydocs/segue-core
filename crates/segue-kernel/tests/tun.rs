@@ -840,6 +840,9 @@ impl UdpSession for EchoSession {
             .recv()
             .await
             .ok_or(DialError("closed".into()))?;
+        if v == b"echo:die" {
+            return Err(DialError("carrier lost".into()));
+        }
         buf.clear();
         buf.extend_from_slice(&v);
         Ok(self.from.clone())
@@ -2018,6 +2021,35 @@ async fn udp_goes_through_the_kernel_dialer_and_replies_return() {
         e.dialer.udp_dials.lock().unwrap().clone(),
         vec![(Some("p1".to_string()), TargetAddr::Ip(dst.ip()), 3478)]
     );
+}
+
+/// The relay of a flow breaks while the application keeps sending from the
+/// same port (a call): the flow is dialled again, by its rule, at most once a
+/// second, and replies return.
+#[tokio::test]
+async fn a_broken_udp_relay_is_dialled_again_while_the_app_keeps_sending() {
+    let mut e = kernel_env(inline(), false, true, false, false);
+    let dst: SocketAddr = "8.8.8.8:3478".parse().unwrap();
+    e.h.send(udp(CLIENT4, dst, b"one")).await;
+    e.h.next().await;
+    e.h.send(udp(CLIENT4, dst, b"die")).await;
+    let started = std::time::Instant::now();
+    let mut back = None;
+    while back.is_none() && started.elapsed() < Duration::from_secs(5) {
+        e.h.send(udp(CLIENT4, dst, b"more")).await;
+        back = tokio::time::timeout(Duration::from_millis(100), e.h.from_stack.recv())
+            .await
+            .ok()
+            .flatten()
+            .filter(|p| out(p).l4.ends_with(b"echo:more"))
+            // A reply of the first relay may still be on its way.
+            .filter(|_| e.dialer.udp_dials.lock().unwrap().len() > 1);
+    }
+    let o = out(&back.expect("no reply after the relay broke"));
+    assert_eq!(o.proto, IpProtocol::Udp);
+    let dials = e.dialer.udp_dials.lock().unwrap().clone();
+    assert_eq!(dials.len(), 2, "{dials:?}");
+    assert_eq!(dials[0], dials[1], "routed the same way");
 }
 
 #[tokio::test]

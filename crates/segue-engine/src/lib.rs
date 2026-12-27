@@ -33,6 +33,8 @@ mod health;
 mod http;
 mod http_forward;
 mod memory_watch;
+#[cfg(unix)]
+mod nofile;
 mod outbound;
 mod policy;
 mod reverse;
@@ -62,6 +64,8 @@ pub use dns_outbound::{
     build_refused_response, build_return_response, parse_dns_query, CompiledDnsOutboundPolicy,
     DnsHijackUnsafe, DnsOutboundDecision, DnsOutboundQuery, DnsQueryParseError,
 };
+#[cfg(unix)]
+pub use nofile::{nofile_limits, raise_nofile_limit, NofileLimits};
 pub use outbound::{
     open_tcp_stream_with_resolver_and_dialer, open_vless_tcp_stream,
     open_vless_tcp_stream_with_resolver, open_vless_tcp_stream_with_resolver_and_dialer,
