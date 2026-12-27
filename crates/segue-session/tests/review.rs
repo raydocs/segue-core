@@ -51,7 +51,7 @@ fn debug_output_never_contains_secrets() {
     assert!(!o.contains("84, 73, 67"), "ticket leaked: {o}");
     let pool = Pool::new(1 << 20);
     let params = OpenParams {
-        ticket: b"TICKET-SECRET".to_vec(),
+        ticket: b"TICKET-SECRET".to_vec().into(),
         kind: Kind::Tcp,
         target: Target::Domain("example.com".into(), 443),
         exit_class: 0,
@@ -241,7 +241,7 @@ fn v4_frames_to_a_v5_relay_are_rejected_with_version() {
 #[test]
 fn v5_client_to_a_v4_relay_fails_the_version_gate_and_resets() {
     let params = OpenParams {
-        ticket: b"t".to_vec(),
+        ticket: b"t".to_vec().into(),
         kind: Kind::Tcp,
         target: Target::Domain("example.com".into(), 443),
         exit_class: 0,

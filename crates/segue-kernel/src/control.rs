@@ -24,6 +24,12 @@
 //! | `POST /v1/disconnect` | | status |
 //! | `POST /v1/exit` | `{"exit": "auto" \| "la" \| "ny" ...}` | status |
 //! | `POST /v1/wake` | | status |
+//! | `POST /v1/ticket` | | status |
+//!
+//! `POST /v1/ticket` reads the configured `ticket_file` again and presents
+//! that ticket from now on. Nothing is closed: live sessions send it on their
+//! next resume. `409` leaves the old ticket in place (the file is unreadable
+//! or names another device); the helper then restarts the kernel instead.
 //!
 //! `POST /v1/wake` is the app's helper saying the system just woke from
 //! sleep: the kernel re-reads routes and replaces carriers now, as it does
@@ -51,7 +57,7 @@
 //! otherwise (no tun mode, or not up yet).
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -74,6 +80,7 @@ pub struct Control {
     token: String,
     tun: Mutex<TunSnapshot>,
     wake: Arc<tokio::sync::Notify>,
+    ticket_file: Option<PathBuf>,
 }
 
 /// What `GET /v1/status` reports about the utun.
@@ -115,7 +122,24 @@ impl Control {
             token,
             tun: Mutex::new(TunSnapshot::absent()),
             wake: Arc::new(tokio::sync::Notify::new()),
+            ticket_file: None,
         }
+    }
+
+    /// The file `POST /v1/ticket` reads.
+    pub fn with_ticket_file(mut self, path: Option<PathBuf>) -> Self {
+        self.ticket_file = path;
+        self
+    }
+
+    /// Read the ticket file again and present that ticket from now on.
+    fn renew_ticket(&self) -> Result<(), String> {
+        let path = self.ticket_file.as_ref().ok_or("no ticket file")?;
+        let ticket = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read ticket_file ({})", e.kind()))?;
+        self.dialer
+            .renew_ticket(ticket.trim().as_bytes().to_vec())
+            .map_err(|e| e.0)
     }
 
     /// Notified once per `POST /v1/wake`; a wake that arrives while
@@ -217,6 +241,20 @@ impl Control {
                 self.wake.notify_one();
                 (200, self.status())
             }
+            ("POST", "/v1/ticket") => {
+                if let Err(e) = self.renew_ticket() {
+                    return (409, json!({"error": e}));
+                }
+                // An expired ticket may have taken the exit down. Prove it
+                // again in the background: the helper needs this answer now.
+                if self.dialer.posture() != Posture::Connected {
+                    let dialer = self.dialer.clone();
+                    tokio::spawn(async move {
+                        let _ = dialer.probe().await;
+                    });
+                }
+                (200, self.status())
+            }
             ("POST", "/v1/exit") => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -235,9 +273,11 @@ impl Control {
                 }
                 (200, self.status())
             }
-            (_, "/v1/status" | "/v1/connect" | "/v1/disconnect" | "/v1/exit" | "/v1/wake") => {
-                (405, json!({"error": "method not allowed"}))
-            }
+            (
+                _,
+                "/v1/status" | "/v1/connect" | "/v1/disconnect" | "/v1/exit" | "/v1/wake"
+                | "/v1/ticket",
+            ) => (405, json!({"error": "method not allowed"})),
             _ => (404, json!({"error": "not found"})),
         }
     }
@@ -401,6 +441,7 @@ async fn conn_once(mut conn: TcpStream, c: &Control) -> std::io::Result<()> {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         413 => "Payload Too Large",
@@ -522,6 +563,40 @@ mod tests {
     async fn authed(api: &Api, method: &str, path: &str, body: &str) -> (u16, Value) {
         let h = format!("Authorization: Bearer {}\r\n", api.token);
         call(api, method, path, &h, body).await
+    }
+
+    /// The path comes from the config, never from the request, and a refused
+    /// file leaves the old ticket in place.
+    #[tokio::test]
+    async fn the_ticket_file_is_read_again_on_request() {
+        use crate::session::device_ticket;
+        let path = std::env::temp_dir().join(format!("segue-renew-{}", std::process::id()));
+        let routes = SegueRoutes::new(device_ticket(7, 1), [("ai".into(), EXIT_AI)]);
+        let shared = routes["ai"].ticket.clone();
+        let engine = Arc::new(Engine {
+            up: AtomicBool::new(false),
+            sink: "127.0.0.1:1".parse().unwrap(),
+        });
+        let dialer = KernelDialer::new(engine, Vec::new(), routes, ["ai".to_string()].into());
+        let policy = PolicyStore::inline(Policy::inline(
+            RuleSet::new(Vec::new(), Action::Reject),
+            CidrTable::default(),
+        ));
+        let ctl =
+            Control::new(Arc::new(dialer), policy, "t".into()).with_ticket_file(Some(path.clone()));
+        let renew = || ctl.handle("POST", "/v1/ticket", b"");
+
+        assert_eq!(renew().await.0, 409, "no file");
+        std::fs::write(&path, device_ticket(8, 2)).unwrap();
+        assert_eq!(renew().await.0, 409, "another device");
+        assert_eq!(*shared.get(), *device_ticket(7, 1));
+        let mut text = device_ticket(7, 2);
+        text.push(b'\n');
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(renew().await.0, 200);
+        assert_eq!(*shared.get(), *device_ticket(7, 2));
+        assert_eq!(ctl.handle("GET", "/v1/ticket", b"").await.0, 405);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[tokio::test]

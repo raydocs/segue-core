@@ -18,7 +18,7 @@ const SECRET: [u8; 32] = [9; 32];
 
 fn params() -> OpenParams {
     OpenParams {
-        ticket: b"ticket".to_vec(),
+        ticket: b"ticket".to_vec().into(),
         kind: Kind::Tcp,
         target: Target::Domain("example.com".into(), 443),
         exit_class: 1,

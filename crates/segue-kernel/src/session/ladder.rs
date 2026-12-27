@@ -26,13 +26,13 @@ use std::time::Duration;
 
 use segue_session::codec::{code, ty, CtrlHello, CtrlHelloReply, Frame, FrameDecoder};
 use segue_session::driver::control_reject_is_terminal;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
 
 /// One bounded exchange on the candidate, without opening a site or
 /// reconnecting. Only terminal refusals carry a code back to the dialer.
 pub(super) async fn check_relay(
-    mut stream: crate::dial::Stream,
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
     hello: &CtrlHello,
 ) -> Option<Result<(), u8>> {
     stream.write_all(&hello.to_frame().to_bytes()).await.ok()?;
