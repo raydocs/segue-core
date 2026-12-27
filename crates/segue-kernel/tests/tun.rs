@@ -1628,7 +1628,7 @@ fn default_memory_budget_is_well_under_20_mib() {
         tcp_flows: 512 * 4096,
         packet_queues: (512 + 2 * 256 + 1) * mtu,
         udp_flows: 256 * per_udp,
-        dns: 32 * 2 * mtu,
+        dns: 128 * 2 * mtu,
         total: 0,
     };
     let want = MemoryBudget {
@@ -1636,7 +1636,7 @@ fn default_memory_budget_is_well_under_20_mib() {
         ..want
     };
     assert_eq!(b, want);
-    assert_eq!(b.total, 13_740_252);
+    assert_eq!(b.total, 14_028_252);
     assert!(b.total < 20 * 1024 * 1024, "{b:?}");
     // The pool, not the flow count, bounds TCP buffering.
     assert!(b.tcp_pool < cfg.max_tcp_flows * (cfg.tcp_rx_buffer + cfg.tcp_tx_buffer) / 4);
@@ -1722,6 +1722,19 @@ fn kernel_env(policy: Policy, sniff: bool, udp: bool, fail: bool, dns: bool) -> 
 }
 
 fn kernel_env_with(policy: Policy, sniff: bool, udp: bool, dns: bool, dialer: FakeDialer) -> Env {
+    // Never reached: every name asked there has a rule.
+    let resolver = ("127.0.0.1:9".parse().unwrap(), Duration::from_millis(200));
+    kernel_env_at(policy, sniff, udp, dns.then_some(resolver), dialer)
+}
+
+/// `dns`: the domestic resolver and how long it is waited for.
+fn kernel_env_at(
+    policy: Policy,
+    sniff: bool,
+    udp: bool,
+    dns: Option<(SocketAddr, Duration)>,
+    dialer: FakeDialer,
+) -> Env {
     let dialer = Arc::new(dialer);
     let pool = fake_pool();
     let policy = PolicyStore::inline(policy);
@@ -1742,14 +1755,13 @@ fn kernel_env_with(policy: Policy, sniff: bool, udp: bool, dns: bool, dialer: Fa
         hidden: Default::default(),
         flows: None,
     });
-    let smart = dns.then(|| {
+    let smart = dns.map(|(resolver, query_timeout)| {
         Arc::new(SmartDns::new(
             policy,
             pool.clone(),
             DnsSettings {
-                // Never reached: every name asked here has a rule.
-                domestic: vec!["127.0.0.1:9".parse().unwrap()],
-                query_timeout: Duration::from_millis(200),
+                domestic: vec![resolver],
+                query_timeout,
                 cache_size: 64,
             },
         ))
@@ -1981,6 +1993,31 @@ async fn dns_over_udp_is_hijacked_to_the_smart_dns() {
     let entry = e.pool.lookup(ips[0]).expect("fake-IP answer");
     assert_eq!(entry.domain, "chat.openai.com");
     assert!(e.dialer.udp_dials.lock().unwrap().is_empty());
+}
+
+/// A resolver that does not answer holds every slot: names that need none
+/// are still answered.
+#[tokio::test]
+async fn known_dns_answers_do_not_wait_behind_a_silent_resolver() {
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let at = (silent.local_addr().unwrap(), Duration::from_secs(30));
+    let mut e = kernel_env_at(inline(), false, false, Some(at), FakeDialer::default());
+    let resolver: SocketAddr = "192.168.1.1:53".parse().unwrap();
+    let ask = |id: u16, name: &str| udp(CLIENT4, resolver, &query_for_test(id, name, TYPE_A));
+    e.h.send(ask(1, "chat.openai.com")).await;
+    e.h.next().await;
+    for i in 0..200u16 {
+        e.h.send(ask(100 + i, &format!("n{i}.unmatched.example")))
+            .await;
+    }
+    e.h.send(ask(2, "chat.openai.com")).await;
+    let reply = tokio::time::timeout(Duration::from_secs(5), e.h.next())
+        .await
+        .expect("dropped");
+    let o = out(&reply);
+    let u = UdpPacket::new_checked(&o.l4[..]).unwrap();
+    let (id, rcode, ips) = answers_for_test(u.payload()).unwrap();
+    assert_eq!((id, rcode, ips.len()), (2, 0, 1));
 }
 
 #[tokio::test]
