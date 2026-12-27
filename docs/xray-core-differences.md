@@ -1460,23 +1460,40 @@ Differences: probes still speak HTTP/1.1 over a TLS handshake without ALPN,
 where Go's transport offers `h2, http/1.1` for an `https` probe URL, and they
 stop reading after the status line.
 
-## XHTTP HTTP/2 connection preface
+## XHTTP HTTP/2 connection
 
-Xray's XHTTP client dials HTTP/2 with a bare `golang.org/x/net/http2`
-`Transport` (`transport/internet/splithttp/dialer.go`, only `IdleConnTimeout`
-and `ReadIdleTimeout` set). With x/net v0.62.0, the version v26.11.9 pins
-(its `http2` package is the one v0.61.0 shipped),
-its first SETTINGS frame is ENABLE_PUSH=0, INITIAL_WINDOW_SIZE=4 MiB,
-MAX_FRAME_SIZE=1 MiB, MAX_HEADER_LIST_SIZE=10 MiB, in that order
-(`http2/transport.go` `newClientConn`). xray-rust's XHTTP HTTP/2 client sends
-the same four settings in the same order (INITIAL_WINDOW_SIZE follows
-`xhttpSettings` when a smaller stream window is configured).
+XHTTP over HTTP/2, the HTTP outbound's HTTP/2 CONNECT and DNS over HTTPS open
+their connection as Chrome 159 does. The reference is a capture of Chrome 159
+itself (`tests/fixtures/http2/chromium_159.json`), not Xray-core's reading of
+Chromium; `tests/stream_xhttp_h2_tests/chromium.rs` replays it and compares
+bytes:
 
-Differences: the connection WINDOW_UPDATE that follows opens 16 MiB of credit
-where Go opens 1 GiB, a deliberate memory bound; h2 writes the client preface
-in its own write where Go buffers it together with SETTINGS and
-WINDOW_UPDATE; and h2 sends that WINDOW_UPDATE once the read side goes idle,
-so a server SETTINGS that is already buffered is acknowledged first.
+- the preface, SETTINGS (HEADER_TABLE_SIZE=65536, ENABLE_PUSH=0,
+  INITIAL_WINDOW_SIZE=6 MiB, MAX_HEADER_LIST_SIZE=256 KiB) and the connection's
+  WINDOW_UPDATE to 15 MiB, in one write;
+- each request's HEADERS: pseudo-header order, HPACK representations and the
+  priority that goes with the `priority` field;
+- DATA frames of at most 16,375 bytes, one full TLS record each.
+
+Fields are in the order of a Chrome `fetch()`, credit returns once almost half
+of a window has been read, a PING carries its number, and each frame is a write
+of its own. Xray-core v26.11.9 opens all of these with Go's HTTP/2; its main
+branch has a Chromium profile since #7674, which has the same SETTINGS, window
+and order but not the PING payload.
+
+Differences from Chrome:
+
+- A constrained host (`MemoryClass::Constrained`, the mobile extensions) opens
+  its streams at 1 MiB and grows them to 4 MiB, a deliberate memory bound, and
+  `h2StreamReceiveWindow` changes the value for any host.
+- Up to 15 MiB of unread DATA (1 MiB on a constrained host) goes back to the
+  connection window on arrival. Chrome reads everything at once; without this
+  three stalled flows would stop every other flow of the connection. Xray-core
+  main returns all of it, without a bound.
+- `accept-encoding` is `gzip`, as in Xray-core, where Chrome also offers
+  `deflate`, `br` and `zstd`: the client cannot decode those here.
+- `proxy-authorization` is never indexed.
+- XDRIVE's storages, MASQUE and gRPC keep the HTTP/2 of Go's clients.
 
 ## XHTTP HTTP/3 control stream
 

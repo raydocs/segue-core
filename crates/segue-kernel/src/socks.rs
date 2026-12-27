@@ -142,9 +142,20 @@ impl Default for SniffSettings {
     }
 }
 
+/// Pause after a failed accept, which would fail again at once.
+const ACCEPT_RETRY: Duration = Duration::from_millis(50);
+
 pub async fn serve(listener: TcpListener, kernel: Arc<Kernel>) -> std::io::Result<()> {
     loop {
-        let (conn, _) = listener.accept().await?;
+        let conn = match listener.accept().await {
+            Ok((conn, _)) => conn,
+            // Out of descriptors or an aborted handshake: keep serving.
+            // Returning stops the kernel, and every flow with it.
+            Err(_) => {
+                tokio::time::sleep(ACCEPT_RETRY).await;
+                continue;
+            }
+        };
         let kernel = kernel.clone();
         tokio::spawn(async move {
             let _ = handle(conn, &kernel).await;

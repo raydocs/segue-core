@@ -85,6 +85,10 @@ pub struct Config {
     /// Released stream capacity that triggers a WINDOW_UPDATE, or `None` to
     /// wait for half of the remaining window.
     pub local_stream_window_update_threshold: Option<WindowSize>,
+
+    /// xray-rust: returns receive credit as Chromium does, and up to this many
+    /// unread bytes of the connection window as soon as they arrive.
+    pub local_chromium_unread_allowance: Option<WindowSize>,
 }
 
 trait DebugStructExt<'a, 'b> {

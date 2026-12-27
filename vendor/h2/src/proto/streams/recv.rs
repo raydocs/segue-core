@@ -19,6 +19,20 @@ pub(super) struct Recv {
     /// wait for half of the remaining window.
     stream_window_update_threshold: Option<WindowSize>,
 
+    /// xray-rust: set for Chromium's receive windows; the most unread bytes of
+    /// the connection window returned to the peer as they arrive.
+    chromium_unread_allowance: Option<WindowSize>,
+
+    /// xray-rust: the unread bytes returned that way and not read yet.
+    returned_unread: WindowSize,
+
+    /// xray-rust: the connection window the peer is brought back up to.
+    connection_window: WindowSize,
+
+    /// xray-rust: the size of the connection's next WINDOW_UPDATE under
+    /// Chromium's policy.
+    connection_update_due: WindowSize,
+
     /// Connection level flow control governing received data
     flow: FlowControl,
 
@@ -103,6 +117,10 @@ impl Recv {
         Recv {
             init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
             stream_window_update_threshold: config.local_stream_window_update_threshold,
+            chromium_unread_allowance: config.local_chromium_unread_allowance,
+            returned_unread: 0,
+            connection_window: DEFAULT_INITIAL_WINDOW_SIZE,
+            connection_update_due: 0,
             flow,
             in_flight_data: 0 as WindowSize,
             next_stream_id: Ok(next_stream_id.into()),
@@ -443,8 +461,38 @@ impl Recv {
         Ok(())
     }
 
+    /// xray-rust: the WINDOW_UPDATE due for the connection, if any.
+    fn connection_update(&self) -> Option<WindowSize> {
+        // Chromium always reads. Here stalled streams may keep more than the
+        // allowance, and credit held back could be all that is left.
+        if self.chromium_unread_allowance.is_none() || self.in_flight_data > 0 {
+            self.flow.unclaimed_capacity()
+        } else {
+            Some(self.connection_update_due).filter(|due| *due > 0)
+        }
+    }
+
+    /// xray-rust: the WINDOW_UPDATE due for a stream, if any.
+    fn stream_update(&self, stream: &Stream) -> Option<WindowSize> {
+        if self.chromium_unread_allowance.is_some() {
+            Some(stream.recv_update_due).filter(|due| *due > 0)
+        } else {
+            stream
+                .recv_flow
+                .unclaimed_capacity_at(self.stream_window_update_threshold)
+        }
+    }
+
     /// Releases capacity of the connection
     pub fn release_connection_capacity(&mut self, capacity: WindowSize, task: &mut Option<Waker>) {
+        // xray-rust: what went back on arrival is not returned a second time.
+        // What did not comes first: the peer may be waiting for it.
+        let returned = capacity.saturating_sub(self.in_flight_data);
+        self.returned_unread -= returned;
+        self.return_connection_capacity(capacity - returned, task);
+    }
+
+    fn return_connection_capacity(&mut self, capacity: WindowSize, task: &mut Option<Waker>) {
         tracing::trace!(
             "release_connection_capacity; size={}, connection in_flight_data={}",
             capacity,
@@ -458,8 +506,11 @@ impl Recv {
         // TODO: proper error handling
         let _res = self.flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
+        self.connection_update_due = self
+            .flow
+            .chromium_due(self.connection_window, self.connection_update_due);
 
-        if self.flow.unclaimed_capacity().is_some() {
+        if self.connection_update().is_some() {
             if let Some(task) = task.take() {
                 task.wake();
             }
@@ -488,12 +539,13 @@ impl Recv {
         // TODO: proper error handling
         let _res = stream.recv_flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
+        if self.chromium_unread_allowance.is_some() {
+            stream.recv_update_due = stream
+                .recv_flow
+                .chromium_due(self.init_window_sz, stream.recv_update_due);
+        }
 
-        if stream
-            .recv_flow
-            .unclaimed_capacity_at(self.stream_window_update_threshold)
-            .is_some()
-        {
+        if self.stream_update(stream).is_some() {
             // Queue the stream for sending the WINDOW_UPDATE frame.
             self.pending_window_updates.push(stream);
 
@@ -552,6 +604,8 @@ impl Recv {
             self.in_flight_data,
         );
 
+        self.connection_window = target;
+
         // The current target connection window is our `available` plus any
         // in-flight data reserved by streams.
         //
@@ -567,11 +621,17 @@ impl Recv {
         } else {
             self.flow.claim_capacity(current - target)?;
         }
+        // A new target is announced whole.
+        self.connection_update_due = self
+            .flow
+            .available()
+            .as_size()
+            .saturating_sub(self.flow.window_size());
 
         // If changing the target capacity means we gained a bunch of capacity,
         // enough that we went over the update threshold, then schedule sending
         // a connection WINDOW_UPDATE.
-        if self.flow.unclaimed_capacity().is_some() {
+        if self.connection_update().is_some() {
             if let Some(task) = task.take() {
                 task.wake();
             }
@@ -820,6 +880,14 @@ impl Recv {
 
         // Track the data as in-flight
         self.in_flight_data += sz;
+
+        // xray-rust: a stream nobody reads must not close the connection
+        // window for the others, so a bounded amount goes back on arrival.
+        if let Some(allowance) = self.chromium_unread_allowance {
+            let returned = sz.min(allowance.saturating_sub(self.returned_unread));
+            self.returned_unread += returned;
+            self.return_connection_capacity(returned, &mut None);
+        }
         Ok(())
     }
 
@@ -1136,7 +1204,7 @@ impl Recv {
         T: AsyncWrite + Unpin,
         B: Buf,
     {
-        if let Some(incr) = self.flow.unclaimed_capacity() {
+        if let Some(incr) = self.connection_update() {
             let frame = frame::WindowUpdate::new(StreamId::zero(), incr);
 
             // Ensure the codec has capacity
@@ -1152,6 +1220,7 @@ impl Recv {
             self.flow
                 .inc_window(incr)
                 .expect("unexpected flow control state");
+            self.connection_update_due = 0;
         }
 
         Ok(BufferStatus::Complete)
@@ -1168,7 +1237,6 @@ impl Recv {
         T: AsyncWrite + Unpin,
         B: Buf,
     {
-        let threshold = self.stream_window_update_threshold;
         loop {
             // Ensure the codec has capacity
             if !dst.has_send_capacity() {
@@ -1181,6 +1249,7 @@ impl Recv {
                 None => return Ok(BufferStatus::Complete),
             };
 
+            let this = &*self;
             counts.transition(stream, |_, stream| {
                 tracing::trace!("pending_window_updates -- pop; stream={:?}", stream.id);
                 debug_assert!(!stream.is_pending_window_update);
@@ -1196,7 +1265,7 @@ impl Recv {
                 }
 
                 // TODO: de-dup
-                if let Some(incr) = stream.recv_flow.unclaimed_capacity_at(threshold) {
+                if let Some(incr) = this.stream_update(stream) {
                     // Create the WINDOW_UPDATE frame
                     let frame = frame::WindowUpdate::new(stream.id, incr);
 
@@ -1209,6 +1278,7 @@ impl Recv {
                         .recv_flow
                         .inc_window(incr)
                         .expect("unexpected flow control state");
+                    stream.recv_update_due = 0;
                 }
             })
         }
@@ -1283,6 +1353,66 @@ impl Recv {
 mod tests {
     use super::*;
 
+    fn chromium_recv(allowance: WindowSize, window: WindowSize) -> Recv {
+        let config = Config {
+            initial_max_send_streams: 0,
+            local_max_buffer_size: 0,
+            local_next_stream_id: 1.into(),
+            local_push_enabled: false,
+            extended_connect_protocol_enabled: false,
+            local_reset_duration: Duration::ZERO,
+            local_reset_max: 0,
+            remote_reset_max: 0,
+            remote_init_window_sz: DEFAULT_INITIAL_WINDOW_SIZE,
+            remote_max_initiated: None,
+            local_max_error_reset_streams: None,
+            data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
+            local_stream_window_update_threshold: None,
+            local_chromium_unread_allowance: Some(allowance),
+        };
+        let mut recv = Recv::new(peer::Dyn::Client, &config);
+        recv.set_target_connection_window(window, &mut None)
+            .unwrap();
+        let update = recv.connection_update().expect("the opening update");
+        assert_eq!(update, window - DEFAULT_INITIAL_WINDOW_SIZE);
+        recv.flow.inc_window(update).unwrap();
+        recv.connection_update_due = 0;
+        recv
+    }
+
+    #[test]
+    fn unread_data_returns_connection_credit_only_up_to_the_allowance() {
+        const WINDOW: WindowSize = 1 << 20;
+        const ALLOWANCE: WindowSize = 1 << 20;
+        let mut recv = chromium_recv(ALLOWANCE, WINDOW);
+
+        // Nobody reads. The peer may send the window and the allowance, and
+        // not a byte more.
+        let mut received = 0;
+        while recv.flow.window_size() > 0 {
+            let sz = recv.flow.window_size().min(16_384);
+            recv.consume_connection_window(sz).unwrap();
+            received += sz;
+            if let Some(incr) = recv.connection_update() {
+                recv.flow.inc_window(incr).unwrap();
+                recv.connection_update_due = 0;
+            }
+        }
+        assert_eq!(received, WINDOW + ALLOWANCE);
+
+        // The first bytes read reopen the closed window.
+        recv.release_connection_capacity(1, &mut None);
+        assert_eq!(recv.connection_update(), Some(1));
+
+        // Reading everything gives the whole window back, once.
+        recv.release_connection_capacity(received - 1, &mut None);
+        let incr = recv.connection_update().expect("credit returns");
+        recv.flow.inc_window(incr).unwrap();
+        assert_eq!(recv.returned_unread, 0);
+        assert_eq!(recv.in_flight_data, 0);
+        assert_eq!(recv.flow.window_size(), WINDOW);
+    }
+
     #[test]
     fn clear_recv_buffer_caps_capacity_before_overflow() {
         const FRAME_LEN: usize = 1 << 20;
@@ -1302,6 +1432,7 @@ mod tests {
             local_max_error_reset_streams: None,
             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
             local_stream_window_update_threshold: None,
+            local_chromium_unread_allowance: None,
         };
         let mut recv = Recv::new(peer::Dyn::Server, &config);
         let mut store = Store::new();

@@ -3,10 +3,9 @@
 //! Xray-core's HTTP outbound (`proxy/http/client.go`) opens its tunnel as an
 //! HTTP/2 stream when the proxy's TLS negotiated `h2`, with Go's
 //! `http2.Transport{}`, and keeps that connection for the tunnels that follow
-//! while it can take new requests. This is that client, on the XHTTP HTTP/2
-//! engine: its opening SETTINGS are Go's (`ENABLE_PUSH=0`, a 4 MiB stream
-//! window, a 1 MiB frame and a 10 MiB header list), and the connection's
-//! receive credit stays at the engine's 16 MiB, where Go grants 1 GiB.
+//! while it can take new requests. This is that client on the XHTTP HTTP/2
+//! engine, whose connection opens as Chromium's, as Xray-core's does since
+//! #7674, after v26.11.9.
 //!
 //! The caller builds the request fields; this module only sends them.
 

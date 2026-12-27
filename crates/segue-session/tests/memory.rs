@@ -178,7 +178,7 @@ fn client_memory_is_bounded_by_the_pool_and_released_when_idle() {
         let mut drivers = Vec::new();
         for i in 0..SESSIONS {
             let params = OpenParams {
-                ticket: b"t".to_vec(),
+                ticket: b"t".to_vec().into(),
                 kind: Kind::Tcp,
                 target: Target::Domain(format!("site{i}.example"), 443),
                 exit_class: 0,

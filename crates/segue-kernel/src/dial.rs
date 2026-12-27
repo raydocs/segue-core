@@ -342,15 +342,19 @@ impl UdpSession for DirectUdp {
         // recv_buf fills spare capacity without zeroing it, so the 64 KiB
         // reserve is allocated once per flow and only touched pages count.
         // A caller that sized the buffer itself (the TUN, to its MTU) keeps
-        // that size; a longer datagram is truncated to it.
-        buf.clear();
-        if buf.capacity() == 0 {
-            buf.reserve(MAX_UDP_PAYLOAD);
+        // that size; a longer datagram is truncated to it, or skipped on
+        // Windows, where reading one fails.
+        loop {
+            buf.clear();
+            if buf.capacity() == 0 {
+                buf.reserve(MAX_UDP_PAYLOAD);
+            }
+            match self.socket.recv_buf(buf).await {
+                Ok(_) => break,
+                Err(e) if segue_transport::is_oversized_datagram(&e) => {}
+                Err(e) => return Err(DialError(format!("direct udp: {e}"))),
+            }
         }
-        self.socket
-            .recv_buf(buf)
-            .await
-            .map_err(|e| DialError(format!("direct udp: {e}")))?;
         Ok((TargetAddr::Ip(self.peer.ip()), self.peer.port()))
     }
 }
@@ -361,6 +365,7 @@ mod tests {
     use crate::session::{Exit, KernelDialer};
     use segue_transport::{SocketHandle, SocketProtector};
     use std::sync::Mutex;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[derive(Default)]
@@ -466,5 +471,33 @@ mod tests {
         udp.recv(&mut buf).await.unwrap();
         assert_eq!(&buf, b"ping");
         assert_eq!(protector.sockets().len(), 2);
+    }
+
+    /// Reading a datagram larger than the caller's buffer fails on Windows
+    /// alone, which must not end the flow.
+    #[tokio::test]
+    async fn a_direct_udp_flow_outlives_a_reply_over_its_buffer() {
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let dialer = EngineDialer::with_transport_dialer(
+            &BTreeMap::new(),
+            protected_dialer(Arc::new(RecordingProtector::default())),
+        )
+        .unwrap();
+        let target = TargetAddr::Ip(Ipv4Addr::LOCALHOST.into());
+        let port = udp.local_addr().unwrap().port();
+        let flow = dialer.dial_udp(None, &target, port).await.unwrap();
+        flow.send(&target, port, b"ping").await.unwrap();
+        let mut ping = [0u8; 4];
+        let (_, client) = udp.recv_from(&mut ping).await.unwrap();
+        udp.send_to(&[0; 3000], client).await.unwrap();
+        udp.send_to(b"pong", client).await.unwrap();
+        let mut buf = Vec::with_capacity(1473);
+        // The long reply comes cut short, or on Windows not at all.
+        while buf != b"pong" {
+            tokio::time::timeout(Duration::from_secs(5), flow.recv(&mut buf))
+                .await
+                .expect("the next reply arrives")
+                .unwrap();
+        }
     }
 }

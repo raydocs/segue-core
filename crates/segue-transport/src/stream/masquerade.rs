@@ -20,8 +20,8 @@
 //! Xray derives every browser version from the calendar and then subtracts a
 //! random number of days drawn from a PRNG seeded with the host CPU's identity
 //! (`GetRandomizer`, `ChromeVersion` in `browser.go`). So two Xray installs on
-//! different CPUs disagree about today's Chrome version — on 2026-08-07,
-//! roughly 55% of machines said 148 and the rest 145 to 147.
+//! different CPUs disagree about today's Chrome version — on 2026-12-25 they
+//! say 156 to 159, the release of the day being 159.
 //!
 //! [`VersionOffsets::drawn`] reproduces that spread from the OS CSPRNG instead,
 //! because the seed is the one part of Xray's model that buys nothing to copy:
@@ -34,7 +34,7 @@
 //! machine, so an install reports the same version until its hardware changes;
 //! ours is redrawn on every start. An observer watching one client across
 //! restarts therefore sees the version move. That is the better half of the
-//! trade — a real Chrome ships a new major every 35 days, so a version that
+//! trade — a real Chrome ships a new major every two weeks, so a version that
 //! moves across restarts is ordinary where a whole user base sharing one
 //! version is not — but it is a divergence, not a match.
 //!
@@ -60,9 +60,9 @@ use super::HeaderMap;
 /// which is what lets them assert the block byte-for-byte.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserVersions {
-    /// Chrome and Edge major, e.g. `148`.
+    /// Chrome and Edge major, e.g. `159`.
     pub chrome: u32,
-    /// Firefox major, e.g. `151`.
+    /// Firefox major, e.g. `161`.
     pub firefox: u32,
     /// Safari `major.minor`, e.g. `"26.6"`.
     pub safari: String,
@@ -94,13 +94,13 @@ impl BrowserVersions {
 /// Xray gives each of its four generators its own draw over its own curve, so
 /// this is four numbers rather than one: `floor(U^power * span)` days for `U`
 /// uniform on `[0, 1)`, which crowds installs towards the current release and
-/// leaves a thin tail on the old ones. Chrome spans 105 days squared, Firefox
-/// 50 squared, curl 165 squared, and Safari 75 cubed.
+/// leaves a thin tail on the old ones. Chrome and Firefox span 42 days squared,
+/// curl 165 squared, and Safari 75 cubed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VersionOffsets {
-    /// Days subtracted before Chrome's and Edge's 35-day release cadence.
+    /// Days subtracted before Chrome's and Edge's two-week release cadence.
     pub chrome_days: i64,
-    /// Days subtracted before Firefox's 30-day cadence.
+    /// Days subtracted before Firefox's two-week cadence.
     pub firefox_days: i64,
     /// Days subtracted before curl's 57-day cadence.
     pub curl_days: i64,
@@ -114,7 +114,7 @@ impl VersionOffsets {
     ///
     /// This is what tests pin the calendar arithmetic against, and the fallback
     /// when the OS RNG refuses. It is also the single likeliest draw — about
-    /// 10% of Chrome installs, against 1% for any other one value.
+    /// 15% of Chrome installs.
     pub const NONE: Self = Self {
         chrome_days: 0,
         firefox_days: 0,
@@ -144,8 +144,8 @@ impl VersionOffsets {
     /// distribution without spawning processes.
     pub fn from_entropy(entropy: [u64; 4]) -> Self {
         Self {
-            chrome_days: scaled_offset(entropy[0], 2, 105),
-            firefox_days: scaled_offset(entropy[1], 2, 50),
+            chrome_days: scaled_offset(entropy[0], 2, 42),
+            firefox_days: scaled_offset(entropy[1], 2, 42),
             curl_days: scaled_offset(entropy[2], 2, 165),
             safari_days: scaled_offset(entropy[3], 3, 75),
         }
@@ -347,8 +347,7 @@ pub(crate) fn anchored_chrome_user_agent() -> String {
     chromium_user_agent(Profile::Chrome, BrowserVersions::anchored().chrome)
 }
 
-/// `utils.MSEdgeUA` (`browser.go:125`), missing space and all — see
-/// [`chromium_user_agent`].
+/// `utils.MSEdgeUA` (`browser.go:125`).
 pub(crate) fn anchored_edge_user_agent() -> String {
     chromium_user_agent(Profile::Edge, BrowserVersions::anchored().chrome)
 }
@@ -374,10 +373,9 @@ fn chromium_user_agent(profile: Profile, chrome: u32) -> String {
          Chrome/{chrome}.0.0.0 Safari/537.36"
     );
     match profile {
-        // Xray builds MSEdgeUA by concatenation and forgets the separating
-        // space, so the real Edge UA ends `Safari/537.36Edg/148.0.0.0`. Fixing
-        // it here would make us the only "Edge" on the internet with the space.
-        Profile::Edge => format!("{chrome_ua}Edg/{chrome}.0.0.0"),
+        // Xray-core up to v26.11.9 left out the space before `Edg/`, which no
+        // real Edge does.
+        Profile::Edge => format!("{chrome_ua} Edg/{chrome}.0.0.0"),
         _ => chrome_ua,
     }
 }
@@ -441,13 +439,14 @@ fn greased_ch_ua(major: u32, brand: &str) -> String {
 
 // ---- Version derivation ---------------------------------------------------
 
-/// Chrome 144 was released on 2026-01-13, one release every 35 days.
-const CHROME_ANCHOR_VERSION: i64 = 144;
-const CHROME_ANCHOR_DAY: i64 = days_from_civil(2026, 1, 13);
+/// Chrome 153 was released on 2026-09-08, the first of the releases every two
+/// weeks.
+const CHROME_ANCHOR_VERSION: i64 = 153;
+const CHROME_ANCHOR_DAY: i64 = days_from_civil(2026, 9, 8);
 
-/// Firefox 128 ESR, one release every 30 days.
-const FIREFOX_ANCHOR_VERSION: i64 = 128;
-const FIREFOX_ANCHOR_DAY: i64 = days_from_civil(2024, 7, 29);
+/// Firefox 155 was released on 2026-09-01, also every two weeks since.
+const FIREFOX_ANCHOR_VERSION: i64 = 155;
+const FIREFOX_ANCHOR_DAY: i64 = days_from_civil(2026, 9, 1);
 
 /// curl 8.0.0 was released on 2023-03-20; the cadence is 56.67 days, which Xray
 /// rounds to 57.
@@ -461,13 +460,29 @@ const SAFARI_MINOR_MAP: [u32; 25] = [
 const SAFARI_ANCHOR_MAJOR: i64 = 26;
 
 fn chrome_version_at(unix_seconds: i64, offset_days: i64) -> u32 {
-    let elapsed = whole_days(unix_seconds) - CHROME_ANCHOR_DAY - 35 - offset_days;
-    (CHROME_ANCHOR_VERSION + elapsed / 35).max(CHROME_ANCHOR_VERSION) as u32
+    two_week_version(
+        CHROME_ANCHOR_VERSION,
+        CHROME_ANCHOR_DAY,
+        unix_seconds,
+        offset_days,
+    )
+}
+
+/// `utils.twoWeekVersion`: 16 days a version rather than 14, for the longer
+/// pause at the end of the year, and a week for the rollout, so that no
+/// version is claimed before it is out.
+fn two_week_version(version: i64, released: i64, unix_seconds: i64, offset_days: i64) -> u32 {
+    let days = whole_days(unix_seconds) - released - 7 - offset_days;
+    (version + days.max(0) / 16) as u32
 }
 
 fn firefox_version_at(unix_seconds: i64, offset_days: i64) -> u32 {
-    let elapsed = whole_days(unix_seconds) - FIREFOX_ANCHOR_DAY - 25 - offset_days;
-    (FIREFOX_ANCHOR_VERSION + elapsed / 30).max(FIREFOX_ANCHOR_VERSION) as u32
+    two_week_version(
+        FIREFOX_ANCHOR_VERSION,
+        FIREFOX_ANCHOR_DAY,
+        unix_seconds,
+        offset_days,
+    )
 }
 
 fn curl_version_at(unix_seconds: i64, offset_days: i64) -> String {

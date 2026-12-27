@@ -24,7 +24,7 @@ use std::time::Duration;
 use async_compression::tokio::bufread::GzipDecoder;
 use bytes::Bytes;
 use futures_util::task::AtomicWaker;
-use http::{header, HeaderName, HeaderValue, Method, Request, Version};
+use http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, Version};
 use rand::{rngs::OsRng, RngCore};
 use segue_routing::Target;
 use thiserror::Error;
@@ -1886,7 +1886,52 @@ fn h2_request(
         Version::HTTP_2,
         "Go-http-client/2.0",
     )
+    .map(|mut request| {
+        *request.headers_mut() = in_chromium_order(request.headers());
+        request
+    })
     .map_err(XhttpTransportError::InvalidHttp2Request)
+}
+
+/// The order in which Chromium 159 sends the fields of a `fetch()`, as in a
+/// capture of it. The empty name stands for every field not listed.
+const CHROMIUM_FIELD_ORDER: [&str; 20] = [
+    "content-length",
+    "pragma",
+    "cache-control",
+    "",
+    "sec-ch-ua-platform",
+    "user-agent",
+    "sec-ch-ua",
+    "dnt",
+    "content-type",
+    "sec-ch-ua-mobile",
+    "accept",
+    "origin",
+    "sec-fetch-site",
+    "sec-fetch-mode",
+    "sec-fetch-dest",
+    "referer",
+    "accept-encoding",
+    "accept-language",
+    "cookie",
+    "priority",
+];
+
+/// Puts `headers` in Chromium's order; fields it does not send keep theirs.
+fn in_chromium_order(headers: &HeaderMap) -> HeaderMap {
+    let place = |name: &str| CHROMIUM_FIELD_ORDER.iter().position(|known| *known == name);
+    let other = place("");
+    let mut names: Vec<_> = headers.keys().collect();
+    names.sort_by_key(|name| place(name.as_str()).or(other));
+
+    let mut ordered = HeaderMap::with_capacity(headers.len());
+    for name in names {
+        for value in headers.get_all(name) {
+            ordered.append(name.clone(), value.clone());
+        }
+    }
+    ordered
 }
 
 fn h3_request(
@@ -3293,6 +3338,52 @@ mod request_sanitizer_tests {
             headers,
             body: XhttpRequestBody::None,
         }
+    }
+
+    /// The order is that of a captured `fetch()`; Chrome sent `x-custom` in
+    /// the same place.
+    #[test]
+    fn h2_fields_are_in_chromes_order() {
+        let mut headers = XhttpHeaderMap::new();
+        crate::stream::apply_masquerade(&mut headers, "fetch");
+        headers.set("X-Custom", "1");
+        headers.set("Referer", "https://example.com/?x_padding=XX");
+        headers.set("Cookie", "a=1; bb=22");
+        headers.set("Content-Type", "application/grpc");
+        let mut request = request("POST", headers);
+        assert!(prepare_auto_gzip(&mut request, true));
+
+        let request = h2_request(&request, &endpoint(), Some(7)).unwrap();
+        let names: Vec<_> = request
+            .headers()
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "content-length",
+                "pragma",
+                "cache-control",
+                "x-custom",
+                "sec-ch-ua-platform",
+                "user-agent",
+                "sec-ch-ua",
+                "dnt",
+                "content-type",
+                "sec-ch-ua-mobile",
+                "accept",
+                "sec-fetch-site",
+                "sec-fetch-mode",
+                "sec-fetch-dest",
+                "referer",
+                "accept-encoding",
+                "accept-language",
+                "cookie",
+                "cookie",
+                "priority",
+            ]
+        );
     }
 
     fn endpoint() -> XhttpEndpoint {

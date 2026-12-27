@@ -110,6 +110,21 @@ impl<T, B> Codec<T, B> {
         self.framed_write().set_go_hpack_choices(enabled)
     }
 
+    /// xray-rust: writes requests as Chromium does.
+    pub fn set_chromium_requests(&mut self) {
+        self.framed_write().set_chromium_requests()
+    }
+
+    /// xray-rust: puts the client preface ahead of the first frame.
+    pub fn buffer_preface(&mut self, preface: &[u8]) {
+        self.framed_write().buffer_preface(preface)
+    }
+
+    /// xray-rust: writes every frame on its own from here on.
+    pub fn set_flush_each_frame(&mut self) {
+        self.framed_write().set_flush_each_frame()
+    }
+
     /// xray-rust: request pseudo-headers in the order of Go's client.
     pub fn set_go_pseudo_order(&mut self, enabled: bool) {
         self.framed_write().set_go_pseudo_order(enabled)

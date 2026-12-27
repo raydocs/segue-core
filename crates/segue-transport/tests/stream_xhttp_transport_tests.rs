@@ -836,7 +836,8 @@ async fn h1_pooled_packet_partial_write_is_not_replayed_on_a_fresh_connection() 
 
 #[tokio::test]
 async fn h2_packet_up_ends_the_fixed_post_on_its_final_data_frame() {
-    const MAX_PACKET: usize = 16 * 1024;
+    // One DATA frame, which is at most this long.
+    const MAX_PACKET: usize = 16 * 1024 - 9;
 
     let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
     let (client_io, settings_ack, _ping_ack, first_data_end_stream) =

@@ -840,6 +840,9 @@ impl UdpSession for EchoSession {
             .recv()
             .await
             .ok_or(DialError("closed".into()))?;
+        if v == b"echo:die" {
+            return Err(DialError("carrier lost".into()));
+        }
         buf.clear();
         buf.extend_from_slice(&v);
         Ok(self.from.clone())
@@ -1625,10 +1628,10 @@ fn default_memory_budget_is_well_under_20_mib() {
     let per_udp = (8 + 1) * mtu + 1024;
     let want = MemoryBudget {
         tcp_pool: cfg.buffer_pool / 4096 * 4096,
-        tcp_flows: 512 * 4096,
+        tcp_flows: 512 * 4352,
         packet_queues: (512 + 2 * 256 + 1) * mtu,
         udp_flows: 256 * per_udp,
-        dns: 32 * 2 * mtu,
+        dns: 128 * 2 * mtu,
         total: 0,
     };
     let want = MemoryBudget {
@@ -1636,7 +1639,7 @@ fn default_memory_budget_is_well_under_20_mib() {
         ..want
     };
     assert_eq!(b, want);
-    assert_eq!(b.total, 13_740_252);
+    assert_eq!(b.total, 14_159_324);
     assert!(b.total < 20 * 1024 * 1024, "{b:?}");
     // The pool, not the flow count, bounds TCP buffering.
     assert!(b.tcp_pool < cfg.max_tcp_flows * (cfg.tcp_rx_buffer + cfg.tcp_tx_buffer) / 4);
@@ -1722,6 +1725,19 @@ fn kernel_env(policy: Policy, sniff: bool, udp: bool, fail: bool, dns: bool) -> 
 }
 
 fn kernel_env_with(policy: Policy, sniff: bool, udp: bool, dns: bool, dialer: FakeDialer) -> Env {
+    // Never reached: every name asked there has a rule.
+    let resolver = ("127.0.0.1:9".parse().unwrap(), Duration::from_millis(200));
+    kernel_env_at(policy, sniff, udp, dns.then_some(resolver), dialer)
+}
+
+/// `dns`: the domestic resolver and how long it is waited for.
+fn kernel_env_at(
+    policy: Policy,
+    sniff: bool,
+    udp: bool,
+    dns: Option<(SocketAddr, Duration)>,
+    dialer: FakeDialer,
+) -> Env {
     let dialer = Arc::new(dialer);
     let pool = fake_pool();
     let policy = PolicyStore::inline(policy);
@@ -1742,14 +1758,13 @@ fn kernel_env_with(policy: Policy, sniff: bool, udp: bool, dns: bool, dialer: Fa
         hidden: Default::default(),
         flows: None,
     });
-    let smart = dns.then(|| {
+    let smart = dns.map(|(resolver, query_timeout)| {
         Arc::new(SmartDns::new(
             policy,
             pool.clone(),
             DnsSettings {
-                // Never reached: every name asked here has a rule.
-                domestic: vec!["127.0.0.1:9".parse().unwrap()],
-                query_timeout: Duration::from_millis(200),
+                domestic: vec![resolver],
+                query_timeout,
                 cache_size: 64,
             },
         ))
@@ -1983,6 +1998,31 @@ async fn dns_over_udp_is_hijacked_to_the_smart_dns() {
     assert!(e.dialer.udp_dials.lock().unwrap().is_empty());
 }
 
+/// A resolver that does not answer holds every slot: names that need none
+/// are still answered.
+#[tokio::test]
+async fn known_dns_answers_do_not_wait_behind_a_silent_resolver() {
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let at = (silent.local_addr().unwrap(), Duration::from_secs(30));
+    let mut e = kernel_env_at(inline(), false, false, Some(at), FakeDialer::default());
+    let resolver: SocketAddr = "192.168.1.1:53".parse().unwrap();
+    let ask = |id: u16, name: &str| udp(CLIENT4, resolver, &query_for_test(id, name, TYPE_A));
+    e.h.send(ask(1, "chat.openai.com")).await;
+    e.h.next().await;
+    for i in 0..200u16 {
+        e.h.send(ask(100 + i, &format!("n{i}.unmatched.example")))
+            .await;
+    }
+    e.h.send(ask(2, "chat.openai.com")).await;
+    let reply = tokio::time::timeout(Duration::from_secs(5), e.h.next())
+        .await
+        .expect("dropped");
+    let o = out(&reply);
+    let u = UdpPacket::new_checked(&o.l4[..]).unwrap();
+    let (id, rcode, ips) = answers_for_test(u.payload()).unwrap();
+    assert_eq!((id, rcode, ips.len()), (2, 0, 1));
+}
+
 #[tokio::test]
 async fn dns_over_tcp_is_hijacked_to_the_smart_dns() {
     let mut e = kernel_env(inline(), false, false, false, true);
@@ -2018,6 +2058,35 @@ async fn udp_goes_through_the_kernel_dialer_and_replies_return() {
         e.dialer.udp_dials.lock().unwrap().clone(),
         vec![(Some("p1".to_string()), TargetAddr::Ip(dst.ip()), 3478)]
     );
+}
+
+/// The relay of a flow breaks while the application keeps sending from the
+/// same port (a call): the flow is dialled again, by its rule, at most once a
+/// second, and replies return.
+#[tokio::test]
+async fn a_broken_udp_relay_is_dialled_again_while_the_app_keeps_sending() {
+    let mut e = kernel_env(inline(), false, true, false, false);
+    let dst: SocketAddr = "8.8.8.8:3478".parse().unwrap();
+    e.h.send(udp(CLIENT4, dst, b"one")).await;
+    e.h.next().await;
+    e.h.send(udp(CLIENT4, dst, b"die")).await;
+    let started = std::time::Instant::now();
+    let mut back = None;
+    while back.is_none() && started.elapsed() < Duration::from_secs(5) {
+        e.h.send(udp(CLIENT4, dst, b"more")).await;
+        back = tokio::time::timeout(Duration::from_millis(100), e.h.from_stack.recv())
+            .await
+            .ok()
+            .flatten()
+            .filter(|p| out(p).l4.ends_with(b"echo:more"))
+            // A reply of the first relay may still be on its way.
+            .filter(|_| e.dialer.udp_dials.lock().unwrap().len() > 1);
+    }
+    let o = out(&back.expect("no reply after the relay broke"));
+    assert_eq!(o.proto, IpProtocol::Udp);
+    let dials = e.dialer.udp_dials.lock().unwrap().clone();
+    assert_eq!(dials.len(), 2, "{dials:?}");
+    assert_eq!(dials[0], dials[1], "routed the same way");
 }
 
 #[tokio::test]
@@ -2951,7 +3020,7 @@ async fn slow_carriers_and_a_healthy_tun_flow_share_the_pool() {
     let mut slow = Vec::new();
     for i in 0..SLOW {
         let params = OpenParams {
-            ticket: b"ticket".to_vec(),
+            ticket: b"ticket".to_vec().into(),
             kind: Kind::Tcp,
             target: Target::Domain(format!("slow{i}.example"), 443),
             exit_class: 0,
@@ -3570,7 +3639,7 @@ async fn slow_tcp_carriers_full_pool_and_a_healthy_tun_flow_over_loopback() {
     let mut slow = Vec::new();
     for i in 0..SLOW {
         let params = OpenParams {
-            ticket: b"ticket".to_vec(),
+            ticket: b"ticket".to_vec().into(),
             kind: Kind::Tcp,
             target: Target::Domain(format!("slow{i}.example"), 443),
             exit_class: 0,

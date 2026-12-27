@@ -335,11 +335,12 @@ Threading follows the existing contract (`docs/ffi.md` §Threading):
   holds the same protector `Arc`, so a kernel-mode handle must keep the same
   lifetime rule.
 * **Tickets**: `KernelConfig` reads one `ticket_file` per dialer at parse time.
-  `SegueRoutes` shares that immutable snapshot across all session routes.
+  `SegueRoutes` shares that one ticket across all session routes.
   To migrate, point both `segue.ai.ticket_file` and `segue.ov.ticket_file` at
   `device.ticket` instead of separate files, even for identical copies. Use
-  separate dialers for separate credentials. Replace the whole dialer on
-  rotation. The relay checks the signed device identity, so revocation applies
+  separate dialers for separate credentials. A renewed ticket for the same
+  device goes in with `KernelDialer::renew_ticket` and closes nothing; another
+  device needs a new dialer. The relay checks the signed device identity, so revocation applies
   to all tickets for that device, including renewals. The route's `Debug`
   output redacts the ticket. The FFI must never put a ticket in an error string,
   never log the kernel JSON, and zeroise the buffer it copies the JSON into

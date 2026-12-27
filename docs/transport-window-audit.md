@@ -1,5 +1,10 @@
 # Transport window audit — issue #28
 
+> Since 2026-12-25 XHTTP/H2 uses Chrome's windows, 6 MiB a stream and 15 MiB a
+> connection, with a bound of 30 MiB of unread data; see
+> [XHTTP HTTP/2 connection](xray-core-differences.md#xhttp-http2-connection).
+> The audit below describes the 4 MiB and 16 MiB windows before that.
+
 Source baseline: `8a86a7f` (v0.6.0), reviewed 2026-09-09 UTC.
 Report: [issue #28](https://github.com/aimalygin/xray-rust/issues/28).
 

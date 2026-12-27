@@ -173,6 +173,14 @@ impl SendHalf {
         cap
     }
 
+    /// The buffer has room under its own cap but the pool granted none of it:
+    /// memory another session gives back lets this one go on.
+    pub(crate) fn pool_starved(&self) -> bool {
+        self.fin.is_none()
+            && self.buf.len() < self.replay_cap
+            && self.grant.bytes() <= self.buf.len()
+    }
+
     /// Queue application bytes. Returns how many were accepted (backpressure:
     /// bounded by the replay cap and the pool). Grows the grant only for
     /// `data` (and what is still promised), no read-ahead.
@@ -365,6 +373,16 @@ impl SendHalf {
                 Some(SentFrame::Fin(offset))
             }
         }
+    }
+
+    /// Move the cursor past the next frame, of at most `max_bytes`, without
+    /// sending it: something other than a carrier carries it. It is replayed
+    /// like any other unacknowledged byte.
+    pub(crate) fn skip_frame(&mut self, max_bytes: usize) -> Option<SentFrame> {
+        Some(match self.poll_next(max_bytes)? {
+            Next::Data { offset, n, .. } => SentFrame::Data { offset, len: n },
+            Next::Fin(offset) => SentFrame::Fin(offset),
+        })
     }
 
     fn dup_slice_bounds(&self, offset: u64, len: usize) -> Option<(u64, usize, usize)> {
@@ -817,6 +835,14 @@ impl RateRtt {
 /// fresh sessions.
 pub const GROWTH_SHARE_DIV: usize = 2;
 
+/// One session takes at most this part (numerator, denominator) of the
+/// growth budget the others left. So some is always free for the next
+/// session, and as that one grows the parts of the others shrink with the
+/// bytes they receive, until all are equal: `n` busy sessions hold
+/// `4 / (1 + 4n)` of the budget each. Without it the first bulk download
+/// took everything and later ones stayed at the initial credit.
+pub const GROWTH_TAKE: (usize, usize) = (4, 5);
+
 #[derive(Debug)]
 pub struct RecvHalf {
     consumed: u64,
@@ -1064,6 +1090,11 @@ impl RecvHalf {
         added
     }
 
+    /// Whether data past a missing byte is waiting.
+    pub(crate) fn has_gap(&self) -> bool {
+        !self.ooo.is_empty()
+    }
+
     /// Populate `out` with up to `max` buffered out-of-order segment offsets.
     pub(crate) fn ooo_offsets(&self, max: usize, out: &mut Vec<u64>) {
         out.clear();
@@ -1162,6 +1193,11 @@ impl RecvHalf {
         if pool.under_pressure() {
             desired = desired.min(pool.fair_share_bytes());
         }
+        // Growth budget (GROWTH_SHARE_DIV) and this session's part of it.
+        let budget = pool.limit(Tier::Elastic) * BLOCK / GROWTH_SHARE_DIV;
+        let others = pool.grown_bytes().saturating_sub(self.grown);
+        let share = budget.saturating_sub(others) / GROWTH_TAKE.1 * GROWTH_TAKE.0;
+        desired = desired.min(self.grow_base + share);
         let base = self.grow_base.max(outstanding);
         let mut need = desired.max(self.min_credit).max(outstanding);
         if need > base && need > self.grant.bytes() {
@@ -1174,7 +1210,6 @@ impl RecvHalf {
             // grant actually taken by `sync_grown` below.
             // In whole blocks, as the grant is taken: the reservation is
             // never smaller than what `sync_grown` settles.
-            let budget = pool.limit(Tier::Elastic) * BLOCK / GROWTH_SHARE_DIV;
             let want = need.div_ceil(BLOCK) * BLOCK - self.grow_base;
             self.grown = pool.reserve_grown(self.grown, want, budget, BLOCK);
             need = need.min(base.max(self.grow_base + self.grown));

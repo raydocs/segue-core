@@ -21,6 +21,8 @@ pub struct Table {
     /// xray-rust: index as Go's `hpack.Encoder` does, every field that fits
     /// the table.
     go_indexing: bool,
+    /// xray-rust: indexes as Chromium's encoder does.
+    chromium_indexing: bool,
 }
 
 #[derive(Debug)]
@@ -85,6 +87,7 @@ impl Table {
                 size: 0,
                 max_size,
                 go_indexing: false,
+                chromium_indexing: false,
             }
         } else {
             let capacity = cmp::max(to_raw_capacity(capacity).next_power_of_two(), 8);
@@ -97,6 +100,7 @@ impl Table {
                 size: 0,
                 max_size,
                 go_indexing: false,
+                chromium_indexing: false,
             }
         }
     }
@@ -107,6 +111,14 @@ impl Table {
     /// than three quarters of the table.
     pub(crate) fn set_go_indexing(&mut self, enabled: bool) {
         self.go_indexing = enabled;
+    }
+
+    /// xray-rust: indexes as Chromium's encoder does: every field goes into
+    /// the table whenever it fits, and of the pseudo-headers only
+    /// `:authority`.
+    pub(crate) fn set_chromium_indexing(&mut self, enabled: bool) {
+        self.go_indexing = enabled;
+        self.chromium_indexing = enabled;
     }
 
     #[inline]
@@ -160,6 +172,15 @@ impl Table {
         // If the header is already indexed by the static table, return that
         if let Some((n, true)) = statik {
             return Index::Indexed(n, header);
+        }
+
+        if self.chromium_indexing
+            && matches!(
+                header,
+                Header::Method(..) | Header::Scheme(..) | Header::Path(..) | Header::Protocol(..)
+            )
+        {
+            return Index::new(statik, header);
         }
 
         // Don't index large headers

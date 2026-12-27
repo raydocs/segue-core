@@ -731,6 +731,7 @@ impl Driver {
                 received = self.socket.recv_from(&mut buf), if self.receiving => {
                     match received {
                         Ok((length, from)) => self.receive(&mut buf[..length], from),
+                        Err(error) if crate::is_lost_datagram(&error) => {}
                         Err(_) => self.receiving = false,
                     }
                 }
@@ -886,6 +887,7 @@ impl Driver {
                             self.receive(&mut buf[..length], from);
                             return Awaited::Received;
                         }
+                        Err(error) if crate::is_lost_datagram(&error) => {}
                         Err(_) => self.receiving = false,
                     }
                 }

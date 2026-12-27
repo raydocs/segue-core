@@ -17,7 +17,7 @@ const SECRET: [u8; 32] = [9; 32];
 
 fn params() -> OpenParams {
     OpenParams {
-        ticket: b"ticket".to_vec(),
+        ticket: b"ticket".to_vec().into(),
         kind: Kind::Tcp,
         target: Target::Domain("example.com".into(), 443),
         exit_class: 1,
@@ -1249,7 +1249,7 @@ fn ai_idle_keepalive_fires_on_primary_and_standby_at_20s() {
     let cp = Pool::new(1 << 20);
     let rp = Pool::new(1 << 20);
     let params = OpenParams {
-        ticket: vec![1],
+        ticket: vec![1].into(),
         kind: Kind::Tcp,
         target: Target::Domain("ai.example".into(), 443),
         exit_class: EXIT_CLASS_AI,
@@ -1321,7 +1321,7 @@ fn post_swap_stall_hint_honored_with_nothing_unacked() {
         cfg.clone(),
         &cp,
         OpenParams {
-            ticket: vec![1],
+            ticket: vec![1].into(),
             kind: Kind::Tcp,
             target: Target::Domain("ai.example".into(), 443),
             exit_class: EXIT_CLASS_AI,

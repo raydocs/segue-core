@@ -103,7 +103,7 @@ impl Sim {
         let client_pool = Pool::new(8 << 20);
         let relay_pool = Pool::new(8 << 20);
         let params = OpenParams {
-            ticket: b"ticket".to_vec(),
+            ticket: b"ticket".to_vec().into(),
             kind: Kind::Tcp,
             target: Target::Domain("example.com".into(), 443),
             exit_class: 1,
@@ -1347,7 +1347,7 @@ fn open_ai_with_bound_spare() -> (ClientSession, RelayTable, u64, u64, Instant) 
     let cpool = Pool::new(8 << 20);
     let rpool = Pool::new(8 << 20);
     let params = OpenParams {
-        ticket: b"ticket".to_vec(),
+        ticket: b"ticket".to_vec().into(),
         kind: Kind::Tcp,
         target: Target::Domain("example.com".into(), 443),
         exit_class: 1,
@@ -1573,7 +1573,7 @@ fn stage2_late_bind_and_drop_due_still_protect_streaming_tokens() {
     let cpool = Pool::new(8 << 20);
     let rpool = Pool::new(8 << 20);
     let params = OpenParams {
-        ticket: b"ticket".to_vec(),
+        ticket: b"ticket".to_vec().into(),
         kind: Kind::Tcp,
         target: Target::Domain("example.com".into(), 443),
         exit_class: 1,

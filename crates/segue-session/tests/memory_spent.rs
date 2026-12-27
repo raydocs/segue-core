@@ -147,7 +147,11 @@ fn start_relay() -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
             });
             let table = RelayTable::new(
                 Config::default(),
-                Pool::new(64 << 20),
+                // Room for every site's bytes at once and for the sessions still
+                // opening: a relay whose pool the first downloads filled
+                // refuses the next OPEN (CAPACITY). Only the client's memory is
+                // tested here.
+                Pool::new(128 << 20),
                 Box::new(AllowAll),
                 1,
             );
@@ -182,7 +186,7 @@ fn a_spent_pool_bounds_real_client_memory() {
         let mut apps = Vec::new();
         for i in 0..SESSIONS {
             let params = OpenParams {
-                ticket: b"t".to_vec(),
+                ticket: b"t".to_vec().into(),
                 kind: Kind::Tcp,
                 target: Target::Domain(format!("s{i}.example"), 443),
                 exit_class: 0,

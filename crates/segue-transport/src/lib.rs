@@ -716,6 +716,25 @@ pub fn protect_std_udp_socket(
     Ok(())
 }
 
+/// Whether a UDP read failed because its datagram was larger than the buffer.
+/// Windows drops the rest and reports `WSAEMSGSIZE`; other systems cut the
+/// datagram short without an error. The socket is still good.
+pub fn is_oversized_datagram(error: &io::Error) -> bool {
+    /// From winsock2.h.
+    const WSAEMSGSIZE: i32 = 10040;
+    cfg!(windows) && error.raw_os_error() == Some(WSAEMSGSIZE)
+}
+
+/// Whether a failed read on an unconnected UDP socket cost one datagram and
+/// not the socket: one larger than the buffer, or, on Windows only, an ICMP
+/// error an earlier send drew (`WSAENETRESET`, `WSAECONNRESET`).
+pub fn is_lost_datagram(error: &io::Error) -> bool {
+    const WSAENETRESET: i32 = 10052;
+    const WSAECONNRESET: i32 = 10054;
+    is_oversized_datagram(error)
+        || (cfg!(windows) && matches!(error.raw_os_error(), Some(WSAENETRESET | WSAECONNRESET)))
+}
+
 pub fn protect_udp_socket(
     socket: &UdpSocket,
     socket_protector: Option<&dyn SocketProtector>,

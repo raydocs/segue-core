@@ -16,6 +16,9 @@ pub(crate) struct PingPong {
     pending_ping: Option<PendingPing>,
     pending_pong: Option<PingPayload>,
     user_pings: Option<UserPingsRx>,
+    /// xray-rust: the last user PING's number, which is its payload as in
+    /// Chromium, where upstream sends the same eight bytes every time.
+    numbered: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -61,11 +64,12 @@ const USER_STATE_CLOSED: usize = 4;
 // ===== impl PingPong =====
 
 impl PingPong {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(numbered: bool) -> Self {
         PingPong {
             pending_ping: None,
             pending_pong: None,
             user_pings: None,
+            numbered: numbered.then_some(0),
         }
     }
 
@@ -116,7 +120,7 @@ impl PingPong {
             }
 
             if let Some(ref users) = self.user_pings {
-                if ping.payload() == &Ping::USER && users.receive_pong() {
+                if ping.payload() == &self.user_payload() && users.receive_pong() {
                     tracing::trace!("recv PING USER ack");
                     return ReceivedPing::Unknown;
                 }
@@ -132,6 +136,10 @@ impl PingPong {
             self.pending_pong = Some(ping.into_payload());
             ReceivedPing::MustAck
         }
+    }
+
+    fn user_payload(&self) -> PingPayload {
+        self.numbered.map_or(Ping::USER, u64::to_be_bytes)
     }
 
     /// Send any pending pongs.
@@ -183,7 +191,8 @@ impl PingPong {
                     return Poll::Pending;
                 }
 
-                dst.buffer(Ping::new(Ping::USER).into())
+                self.numbered = self.numbered.map(|number| number.wrapping_add(1));
+                dst.buffer(Ping::new(self.numbered.map_or(Ping::USER, u64::to_be_bytes)).into())
                     .expect("invalid ping frame");
                 users
                     .0

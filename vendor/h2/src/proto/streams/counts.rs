@@ -391,6 +391,7 @@ mod tests {
             local_max_error_reset_streams: None,
             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
             local_stream_window_update_threshold: None,
+            local_chromium_unread_allowance: None,
         }
     }
 

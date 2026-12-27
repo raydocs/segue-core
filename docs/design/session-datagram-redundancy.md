@@ -135,6 +135,13 @@ carrier carries `session_id`, `attach_gen` and a nonce. Datagrams echo the
 nonce. A generation mismatch drops that datagram only. No version bump if
 the frame is `FLAG_IGNORABLE`, same idea as §2.7.
 
+As built, a re-attach does not stop the datagrams. The binding of the old
+generation stays valid on both sides until the client has the new one confirmed
+and the relay sees it used; datagrams under the binding before the current one
+are still accepted after that. Both nonces only ever travelled on authenticated
+carriers of this session. With no carrier at all the relay sends new tokens over
+UDP alone (at most 8 KiB unacknowledged), and the next carrier replays them.
+
 ## 5. Frames
 
 Datagram payload budget ≤ 1200 B (the brief's cap; quinn only promises a
@@ -174,6 +181,10 @@ datagram flow as well as on the reliable carrier. RST stays on the reliable
 carrier only, so a reordered datagram cannot reset a live session.
 OPEN, RESUME and bulk DATA are not duplicated.
 
+As built, a frame over 1 KiB counts as bulk only when more than 8 KiB would be
+unacknowledged with it. Below that it is a token backlog and goes out in 1 KiB
+slices, under the same rate cap.
+
 ## 6. When, and the cap
 
 On for `EXIT_AI` only, frames ≤ 1 KiB, downlink tokens first (S2), uplink
@@ -200,6 +211,20 @@ bulk window. On a Hy2/TUIC connection that also carries other traffic, a
 datagram recovered by the other flow is still a loss for the flow that
 dropped it.
 
+As built, the defaults send less than the `dup/K=2/N=2` row, which is still
+available (`mirror`, `piggyback_k2 = 2`, `on_demand = 0`) and still gated by its
+S2/S3 tests:
+
+- `on_demand` (30 s): no DATA over UDP while the reliable carrier acknowledges
+  in time. A frame that is one retransmit timeout late arms it, and so does the
+  receiver reporting (`FLAG_AHEAD` on its ACK) that UDP delivers 80 ms or more
+  ahead of the reliable carrier. The first loss after a quiet spell costs that
+  timeout, about 1.25 RTT.
+- New frames take turns on the two flows, N=3. Retransmissions use both.
+- ACKs wait up to 30 ms unless a frame is missing.
+- The client sends a bare ACK on each flow after 20 s without a datagram, to
+  keep the NAT mapping for when it is needed.
+
 ## 7. UDP blackout
 
 The brief records minutes-long UDP blackouts on this carrier (measured
@@ -210,6 +235,12 @@ across a few retx intervals while the reliable offset is still moving.
 The timeout length is an assumption (§8); the blackout duration is not.
 A later probe may turn the accelerator back on. Nothing in §2.7's stall
 swap changes.
+
+The reverse case, TCP silent and UDP alive: the relay's `t_live` still marks the
+session DETACHED and still tells the client, but while the old carrier is open
+and UDP answers, new bytes keep going out on both. With no reliable progress to
+compare with, UDP counts as dead after 1 s of silence or the retransmit
+intervals above, whichever is longer.
 
 ## 8. Stages
 

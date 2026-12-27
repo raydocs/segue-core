@@ -88,6 +88,7 @@ pub(crate) struct Config {
     pub settings: frame::Settings,
     pub data_frame_budget: DataFrameBudget,
     pub stream_window_update_threshold: Option<WindowSize>,
+    pub chromium_unread_allowance: Option<WindowSize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -154,6 +155,7 @@ where
                 local_max_error_reset_streams: config.local_error_reset_streams_max,
                 data_frame_budget: config.data_frame_budget,
                 local_stream_window_update_threshold: config.stream_window_update_threshold,
+                local_chromium_unread_allowance: config.chromium_unread_allowance,
             }
         }
         let streams = Streams::new(streams_config(&config));
@@ -166,7 +168,7 @@ where
                 error: None,
                 go_away: GoAway::new(),
                 pending_refusal: None,
-                ping_pong: PingPong::new(),
+                ping_pong: PingPong::new(config.chromium_unread_allowance.is_some()),
                 settings: Settings::new(config.settings),
                 streams,
                 span,
@@ -180,6 +182,17 @@ where
         let _res = self.inner.streams.set_target_connection_window_size(size);
         // TODO: proper error handling
         debug_assert!(_res.is_ok());
+    }
+
+    /// xray-rust: writes what is buffered, the connection's WINDOW_UPDATE
+    /// included, before any stream can be opened.
+    pub(crate) fn poll_flush_opening(&mut self, cx: &mut Context) -> Poll<std::io::Result<()>> {
+        self.inner.streams.poll_complete(cx, &mut self.codec)
+    }
+
+    /// xray-rust: writes every frame on its own from here on.
+    pub(crate) fn set_flush_each_frame(&mut self) {
+        self.codec.set_flush_each_frame();
     }
 
     /// Send a new SETTINGS frame with an updated initial window size.

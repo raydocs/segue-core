@@ -18,7 +18,7 @@ const SECRET: [u8; 32] = [9; 32];
 
 fn params() -> OpenParams {
     OpenParams {
-        ticket: b"ticket".to_vec(),
+        ticket: b"ticket".to_vec().into(),
         kind: Kind::Tcp,
         target: Target::Domain("example.com".into(), 443),
         exit_class: 1,
@@ -638,4 +638,24 @@ async fn a_resume_redials_the_spare_without_waiting_out_the_backoff() {
         "spare was not redialled within 800 ms of the RESUME (backoff is 1 s), dials {dials} now {}",
         standby_dials.load(Ordering::Relaxed)
     );
+}
+
+#[test]
+fn a_copy_past_a_gap_on_the_current_carrier_does_not_end_the_session() {
+    let now = Instant::now();
+    let mut c = active(now);
+    bind_spare(&mut c, now);
+    // The relay promoted the spare and copies small frames to carrier 1, which
+    // is still current here.
+    let data = |offset, data: &[u8]| Frame::Data {
+        offset,
+        data: data.to_vec(),
+        pad: 0,
+    };
+    c.on_frame(1, data(5, b"world"), now).unwrap();
+    assert_eq!(c.state(), State::Active);
+    c.on_frame(2, data(0, b"hello"), now).unwrap();
+    let mut buf = [0u8; 16];
+    assert_eq!(c.read(&mut buf, now), 10);
+    assert_eq!(&buf[..10], b"helloworld");
 }

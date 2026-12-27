@@ -58,6 +58,8 @@ struct RawDgram {
     ai_only: bool,
     max_frame_bytes: usize,
     flows: u8,
+    mirror: bool,
+    on_demand_secs: u64,
     piggyback_k2: usize,
     piggyback_k1: usize,
     max_bytes_per_sec: u32,
@@ -72,6 +74,8 @@ impl Default for RawDgram {
             ai_only: d.ai_only,
             max_frame_bytes: d.max_frame_bytes,
             flows: d.flows,
+            mirror: d.mirror,
+            on_demand_secs: d.on_demand.as_secs(),
             piggyback_k2: d.piggyback_k2,
             piggyback_k1: d.piggyback_k1,
             max_bytes_per_sec: d.max_bytes_per_sec,
@@ -237,8 +241,10 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             pool_bytes: 256 << 20,
-            window_cap: 1024 * 1024,
-            replay_cap: 2 * 1024 * 1024,
+            // An upload never moves more per round trip than the client's
+            // replay cap (2 MiB); a download no more than its window (4 MiB).
+            window_cap: 2 * 1024 * 1024,
+            replay_cap: 4 * 1024 * 1024,
             max_carriers: 4096,
             max_sessions_per_device: 256,
             first_frame_timeout: Duration::from_secs(10),
@@ -515,6 +521,8 @@ impl Config {
             ai_only: raw.dgram.ai_only,
             max_frame_bytes: raw.dgram.max_frame_bytes,
             flows: raw.dgram.flows,
+            mirror: raw.dgram.mirror,
+            on_demand: std::time::Duration::from_secs(raw.dgram.on_demand_secs.min(3600)),
             piggyback_k2: raw.dgram.piggyback_k2.max(1),
             piggyback_k1: raw.dgram.piggyback_k1.max(1),
             max_bytes_per_sec: raw.dgram.max_bytes_per_sec.max(1200),
