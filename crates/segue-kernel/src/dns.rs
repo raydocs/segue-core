@@ -513,6 +513,10 @@ fn bind_upstream(fd: std::os::fd::RawFd, bind_if: u32, server: SocketAddr) -> st
     crate::tun_setup::bind_fd_to_interface(fd, bind_if)
 }
 
+/// When a query without an answer is sent again: one lost datagram used to
+/// cost the whole query timeout.
+const RESEND_AFTER: [Duration; 2] = [Duration::from_millis(400), Duration::from_millis(1000)];
+
 /// One UDP exchange. Replies with the wrong ID or question are ignored
 /// (spoofed or late), not treated as the answer.
 async fn exchange(server: SocketAddr, packet: &[u8], bind_if: u32) -> std::io::Result<Vec<u8>> {
@@ -541,12 +545,23 @@ async fn exchange(server: SocketAddr, packet: &[u8], bind_if: u32) -> std::io::R
     sock.connect(server).await?;
     sock.send(packet).await?;
     question_bytes(packet).ok_or(std::io::ErrorKind::InvalidInput)?;
+    let sent = tokio::time::Instant::now();
+    let mut resend = RESEND_AFTER.iter().map(|d| sent + *d);
+    let mut next = resend.next();
     let mut buf = Vec::with_capacity(65535);
     loop {
         buf.clear();
-        sock.recv_buf(&mut buf).await?;
-        if answers_query(packet, &buf) {
-            return Ok(buf);
+        tokio::select! {
+            r = sock.recv_buf(&mut buf) => {
+                r?;
+                if answers_query(packet, &buf) {
+                    return Ok(buf);
+                }
+            }
+            _ = tokio::time::sleep_until(next.unwrap_or(sent)), if next.is_some() => {
+                sock.send(packet).await?;
+                next = resend.next();
+            }
         }
     }
 }
@@ -2261,6 +2276,32 @@ mod tests {
     /// r11 R2: an upstream TC reply whose TCP retry fails in any way is
     /// not an answer: SERVFAIL (over UDP and TCP, TC clear), nothing
     /// cached, and the upstream credit is back.
+    /// One lost datagram costs a resend, not the query timeout.
+    #[tokio::test]
+    async fn a_lost_upstream_query_is_sent_again() {
+        let up = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns = dns_multi(vec![up.local_addr().unwrap()], Duration::from_secs(5));
+        let server = tokio::spawn(async move {
+            let mut b = [0u8; 1500];
+            let (n, _) = up.recv_from(&mut b).await.unwrap();
+            let first = b[..n].to_vec();
+            let (n, from) = up.recv_from(&mut b).await.unwrap();
+            assert_eq!(b[..n], first, "the same query, from the same socket");
+            let q = parse_question(&first).ok().unwrap();
+            let r = respond(&q, RCODE_OK, &["9.9.9.9".parse().unwrap()], 300);
+            up.send_to(&r, from).await.unwrap();
+        });
+        let start = Instant::now();
+        let got = dns.resolve("lost.example", TYPE_A).await.expect("answer");
+        assert_eq!(got.0.ips, vec!["9.9.9.9".parse::<IpAddr>().unwrap()]);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn truncated_upstream_without_tcp_answer_is_servfail() {
         for side in [
