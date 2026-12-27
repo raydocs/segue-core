@@ -3274,7 +3274,7 @@ async fn many_sessions_share_a_tight_relay_pool() {
     let mut all = Vec::new();
     for n in 0..SESSIONS {
         let params = OpenParams {
-            ticket: b"t".to_vec(),
+            ticket: b"t".to_vec().into(),
             kind: Kind::Tcp,
             target: Target::Domain("example.com".into(), n as u16),
             exit_class: 0,
