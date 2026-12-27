@@ -3503,6 +3503,17 @@ pub async fn run_control(
     timing: ControlTiming,
     hints: mpsc::UnboundedSender<ControlHint>,
 ) {
+    run_control_with(connect, move || hello.clone(), timing, hints).await
+}
+
+/// [`run_control`], building the hello anew for every connection, so a
+/// reconnect presents the ticket in force then.
+pub async fn run_control_with(
+    connect: Connector,
+    hello: impl Fn() -> CtrlHello,
+    timing: ControlTiming,
+    hints: mpsc::UnboundedSender<ControlHint>,
+) {
     use tokio::time::{sleep, Instant};
     let mut nonce = 0u64;
     let mut first = true;
@@ -3520,7 +3531,7 @@ pub async fn run_control(
         };
         let Ok(c) = c else { continue };
         let (mut r, mut w) = tokio::io::split(c);
-        if !write_within(&mut w, hello.to_frame(), timing.dead_after).await {
+        if !write_within(&mut w, hello().to_frame(), timing.dead_after).await {
             continue;
         }
         let mut dec = FrameDecoder::new();

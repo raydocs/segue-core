@@ -186,7 +186,7 @@ fn a_spent_pool_bounds_real_client_memory() {
         let mut apps = Vec::new();
         for i in 0..SESSIONS {
             let params = OpenParams {
-                ticket: b"t".to_vec(),
+                ticket: b"t".to_vec().into(),
                 kind: Kind::Tcp,
                 target: Target::Domain(format!("s{i}.example"), 443),
                 exit_class: 0,

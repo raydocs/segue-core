@@ -358,7 +358,7 @@ impl SimPair {
         let cpool = Pool::new(8 << 20);
         let rpool = Pool::new(8 << 20);
         let params = OpenParams {
-            ticket: b"t".to_vec(),
+            ticket: b"t".to_vec().into(),
             kind: Kind::Tcp,
             target: Target::Domain("api.openai.com".into(), 443),
             exit_class,
@@ -1786,7 +1786,7 @@ mod s4_e2e {
 
         let pool = Pool::new(8 << 20);
         let params = OpenParams {
-            ticket: b"loopback-s4".to_vec(),
+            ticket: b"loopback-s4".to_vec().into(),
             kind: Kind::Tcp,
             target: Target::Domain("api.anthropic.com".into(), 443),
             exit_class: EXIT_CLASS_AI,

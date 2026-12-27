@@ -82,7 +82,7 @@ async fn transfer(up: Vec<u8>, down: Vec<u8>, budgets: Vec<usize>, buffered: boo
     let client_pool = Pool::new(8 << 20);
     let relay_pool = Pool::new(8 << 20);
     let params = OpenParams {
-        ticket: b"t".to_vec(),
+        ticket: b"t".to_vec().into(),
         kind: Kind::Tcp,
         target: Target::Domain("example.com".into(), 443),
         exit_class: 0,
@@ -371,7 +371,7 @@ fn thread_cpu() -> Duration {
 
 fn params() -> OpenParams {
     OpenParams {
-        ticket: b"t".to_vec(),
+        ticket: b"t".to_vec().into(),
         kind: Kind::Tcp,
         target: Target::Domain("example.com".into(), 443),
         exit_class: 0,

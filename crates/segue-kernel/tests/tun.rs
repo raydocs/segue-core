@@ -3020,7 +3020,7 @@ async fn slow_carriers_and_a_healthy_tun_flow_share_the_pool() {
     let mut slow = Vec::new();
     for i in 0..SLOW {
         let params = OpenParams {
-            ticket: b"ticket".to_vec(),
+            ticket: b"ticket".to_vec().into(),
             kind: Kind::Tcp,
             target: Target::Domain(format!("slow{i}.example"), 443),
             exit_class: 0,
@@ -3639,7 +3639,7 @@ async fn slow_tcp_carriers_full_pool_and_a_healthy_tun_flow_over_loopback() {
     let mut slow = Vec::new();
     for i in 0..SLOW {
         let params = OpenParams {
-            ticket: b"ticket".to_vec(),
+            ticket: b"ticket".to_vec().into(),
             kind: Kind::Tcp,
             target: Target::Domain(format!("slow{i}.example"), 443),
             exit_class: 0,

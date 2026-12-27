@@ -54,8 +54,9 @@
 //! All `segue` routes must use the same `ticket_file` after resolving relative
 //! paths against the config directory. Replace per-route copies or aliases with
 //! one path as above, even when the contents match. Different devices require
-//! separate dialers. Rotate by atomically replacing the file and reloading the
-//! whole dialer; changing networks does not reload credentials.
+//! separate dialers. Renew by atomically replacing the file and calling
+//! `POST /v1/ticket` ([`crate::control`]); a ticket for another device needs a
+//! new dialer. Nothing else reads the file again.
 //!
 //! `tun` absent: SOCKS and DNS only. `tun` present (macOS): open a utun,
 //! install split default routes and exclude exit addresses. An empty `tun`
@@ -355,6 +356,8 @@ pub struct KernelConfig {
     pub udp: Option<UdpSettings>,
     /// Session-layer routes (`segue` section), by tag.
     pub segue: SegueRoutes,
+    /// The file `segue`'s ticket came from.
+    pub ticket_file: Option<PathBuf>,
     /// Session exits in preference order (Auto picks the first healthy).
     pub exits: Vec<Exit>,
     /// Home-role tags (outbounds and session routes): never carry UDP.
@@ -576,7 +579,7 @@ impl KernelConfig {
             source.get_or_insert(path);
             classes.push((tag.clone(), exit_class));
         }
-        let segue = if let Some(path) = source {
+        let segue = if let Some(path) = &source {
             let ticket = std::fs::read_to_string(path)
                 .map_err(|e| format!("segue: cannot read ticket_file ({})", e.kind()))?;
             let ticket = ticket.trim().as_bytes().to_vec();
@@ -738,6 +741,7 @@ impl KernelConfig {
             dns,
             udp,
             segue,
+            ticket_file: source,
             exits,
             home,
             control,
