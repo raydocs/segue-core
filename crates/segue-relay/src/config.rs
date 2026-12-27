@@ -237,8 +237,10 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             pool_bytes: 256 << 20,
-            window_cap: 1024 * 1024,
-            replay_cap: 2 * 1024 * 1024,
+            // An upload never moves more per round trip than the client's
+            // replay cap (2 MiB); a download no more than its window (4 MiB).
+            window_cap: 2 * 1024 * 1024,
+            replay_cap: 4 * 1024 * 1024,
             max_carriers: 4096,
             max_sessions_per_device: 256,
             first_frame_timeout: Duration::from_secs(10),
