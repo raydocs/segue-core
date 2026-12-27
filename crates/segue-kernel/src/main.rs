@@ -203,7 +203,10 @@ async fn run_session(config: &KernelConfig, log: &Arc<Log>) -> Result<Code, RunF
             "control on {addr} (token in {})",
             c.token_file.display()
         ));
-        let ctl = Arc::new(Control::new(dialer.clone(), config.policy.clone(), token));
+        let ctl = Arc::new(
+            Control::new(dialer.clone(), config.policy.clone(), token)
+                .with_ticket_file(config.ticket_file.clone()),
+        );
         if let Some(name) = tun.name() {
             ctl.set_tun(
                 Some(name.to_string()),

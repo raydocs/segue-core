@@ -57,12 +57,14 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use segue_routing::TargetAddr;
-use segue_session::client::{ClientSession, CloseReason, Health as SessionHealth, OpenParams};
+use segue_session::client::{
+    ClientSession, CloseReason, DeviceTicket, Health as SessionHealth, OpenParams,
+};
 use segue_session::codec::{code, CtrlHello, Kind, SessionId, Target, VERSION};
 use segue_session::dgram::DGRAM_MAX_BYTES;
 use segue_session::driver::{
-    run_client_ctl, run_client_standby, run_control, BoxCarrier, ClientCtl, Connector, ControlHint,
-    ControlTiming, DgramCtl, DgramFlow, MoveHook, StandbyCtl, StandbyEvent,
+    run_client_ctl, run_client_standby, run_control_with, BoxCarrier, ClientCtl, Connector,
+    ControlHint, ControlTiming, DgramCtl, DgramFlow, MoveHook, StandbyCtl, StandbyEvent,
 };
 use segue_session::pool::Pool;
 use segue_session::quality::{Quality, QualityEvent, QualityTracker};
@@ -166,12 +168,13 @@ impl Exit {
 
 #[derive(Clone)]
 pub struct SegueRoute {
-    pub ticket: Arc<[u8]>,
+    pub ticket: DeviceTicket,
     pub exit_class: u8,
 }
 
-/// One credential snapshot per dialer. Rotate by replacing the entire dialer,
-/// including its control streams and revocation state.
+/// One device credential per dialer. [`KernelDialer::renew_ticket`] swaps in
+/// a renewed ticket for the same device; another device needs another dialer,
+/// with its own control streams and revocation state.
 ///
 /// Instead of a mutable map of `SegueRoute` values, pass `config.segue` from
 /// `KernelConfig` directly, or construct the routes from one device ticket:
@@ -182,7 +185,7 @@ pub struct SegueRoute {
 /// let routes = SegueRoutes::new(ticket, [
 ///     ("ai".into(), EXIT_AI), ("ov".into(), EXIT_OVERSEAS),
 /// ]);
-/// # assert!(std::sync::Arc::ptr_eq(&routes["ai"].ticket, &routes["ov"].ticket));
+/// # assert!(routes["ai"].ticket.ptr_eq(&routes["ov"].ticket));
 /// ```
 /// Pass `routes` as the third argument to [`KernelDialer::new`]. For a dialer
 /// without session routes use `SegueRoutes::default()`.
@@ -191,7 +194,7 @@ pub struct SegueRoutes(BTreeMap<String, SegueRoute>);
 
 impl SegueRoutes {
     pub fn new(ticket: Vec<u8>, classes: impl IntoIterator<Item = (String, u8)>) -> Self {
-        let ticket: Arc<[u8]> = ticket.into();
+        let ticket = DeviceTicket::from(ticket);
         Self(
             classes
                 .into_iter()
@@ -256,8 +259,8 @@ struct Health {
     unproven: bool,
     /// The last word on this exit was a refusal ([`refusal_fails_exit`]):
     /// the relay answers, but does not serve this device's sessions, so
-    /// its answer to a CTRL_HELLO clears nothing.
-    refused: bool,
+    /// its answer to a CTRL_HELLO clears nothing. The refusal's code.
+    refused: Option<u8>,
     /// Every live session on this exit, by reporter id: its own health,
     /// apart from its recovery budget (r10 N6).
     sessions: HashMap<u64, SessionMark>,
@@ -304,7 +307,7 @@ impl Health {
             network: 0,
             last_fail: None,
             unproven: false,
-            refused: false,
+            refused: None,
             sessions: HashMap::new(),
             quality: QualityTracker::new(),
             ladder: ladder::Ladder::new(1),
@@ -331,7 +334,7 @@ impl Health {
     /// Unproven by sessions that are gone, not by a refusal: nothing left
     /// here will prove it (a live failing session redials and does).
     fn orphaned(&self) -> bool {
-        self.unproven && !self.refused && self.failing() == 0
+        self.unproven && self.refused.is_none() && self.failing() == 0
     }
 
     /// A live session, not failing, proved the path or showed it alive
@@ -847,7 +850,7 @@ impl KernelDialer {
     fn ensure_channel(
         &self,
         i: usize,
-        ticket: &[u8],
+        ticket: &DeviceTicket,
         off: &watch::Receiver<bool>,
     ) -> Result<(), DialError> {
         let st = self.state.lock().unwrap();
@@ -859,10 +862,12 @@ impl KernelDialer {
         {
             return Ok(());
         }
-        let hello = CtrlHello {
+        let ticket = ticket.clone();
+        let node_id = self.exits[i].node_id;
+        let hello = move || CtrlHello {
             version: VERSION,
-            ticket: ticket.to_vec(),
-            held_anchors: vec![self.exits[i].node_id],
+            ticket: ticket.get().to_vec(),
+            held_anchors: vec![node_id],
         };
         let connect = self.connector(i);
         let timing = self.control.clone();
@@ -950,7 +955,7 @@ impl KernelDialer {
             tokio::select! {
                 biased;
                 _ = cancelled.changed() => {}
-                _ = async { tokio::join!(run_control(connect, hello, timing, tx), hints) } => {}
+                _ = async { tokio::join!(run_control_with(connect, hello, timing, tx), hints) } => {}
                 // No sessions on this exit: no control stream (no idle wake-ups).
                 _ = idle => {}
             }
@@ -1060,9 +1065,63 @@ impl KernelDialer {
             h.ks_event(Event::UserConnect);
             h.last_fail = None;
             h.unproven = false;
-            h.refused = false;
+            h.refused = None;
         }
         self.off.send_replace(false);
+    }
+
+    /// Present `ticket` from now on, without closing anything: live sessions
+    /// and control streams keep running and send it on their next RESUME or
+    /// CTRL_HELLO. Refused unless both tickets name the same device, since a
+    /// session belongs to the device that opened it.
+    ///
+    /// What the old ticket got refused for is forgotten, so the next probe
+    /// can prove the exit again. A revoked device stays revoked.
+    pub fn renew_ticket(&self, ticket: Vec<u8>) -> Result<(), DialError> {
+        let Some(route) = self.routes.values().next() else {
+            return Err(DialError("no session routes".into()));
+        };
+        let current = route.ticket.get();
+        if *current == *ticket {
+            return Ok(());
+        }
+        let same_device =
+            ticket_device(&ticket).is_some_and(|d| ticket_device(&current) == Some(d));
+        if !same_device {
+            return Err(DialError("the ticket is not for this device".into()));
+        }
+        let mut st = self.state.lock().unwrap();
+        route.ticket.set(ticket);
+        for h in &mut st.health {
+            if h.refused.is_some_and(ticket_refusal) {
+                h.refused = None;
+            }
+        }
+        for c in &self.channels {
+            let mut rejected = c.rejected.lock().unwrap();
+            if rejected.is_some_and(ticket_refusal) {
+                *rejected = None;
+            }
+        }
+        drop(st);
+        self.reopen_channels(&self.off.subscribe());
+        Ok(())
+    }
+
+    /// Start the control stream of every exit that has sessions and no
+    /// running stream.
+    fn reopen_channels(&self, off: &watch::Receiver<bool>) {
+        let Some(route) = self.routes.values().next() else {
+            return;
+        };
+        for (i, ch) in self.channels.iter().enumerate() {
+            if ch.sessions.lock().unwrap().is_empty() {
+                continue;
+            }
+            if self.ensure_channel(i, &route.ticket, off).is_err() {
+                return;
+            }
+        }
     }
 
     /// User turned Segue off (L5): new proxied flows are refused and live
@@ -1127,23 +1186,13 @@ impl KernelDialer {
                 h.ladder.on_probe(None);
                 h.last_fail = None;
                 h.unproven = false;
-                h.refused = false;
+                h.refused = None;
                 for m in h.sessions.values_mut() {
                     m.failing = false;
                 }
             }
         }
-        let Some(route) = self.routes.values().next() else {
-            return;
-        };
-        for (i, ch) in self.channels.iter().enumerate() {
-            if ch.sessions.lock().unwrap().is_empty() {
-                continue;
-            }
-            if self.ensure_channel(i, &route.ticket, &off).is_err() {
-                return;
-            }
-        }
+        self.reopen_channels(&off);
     }
 
     /// Try a carrier to the current exit now, so the posture reflects
@@ -1229,7 +1278,7 @@ impl KernelDialer {
         let network = self.state.lock().unwrap().health[i].network;
         let hello = CtrlHello {
             version: VERSION,
-            ticket: route.ticket.to_vec(),
+            ticket: route.ticket.get().to_vec(),
             held_anchors: vec![self.exits[i].node_id],
         };
         let mut disconnect = off.clone();
@@ -1610,7 +1659,7 @@ impl KernelDialer {
         let Some(route) = self.routes.values().next() else {
             return Arc::new(|| {});
         };
-        if self.exits[i].fallbacks.is_empty() || route.ticket.is_empty() {
+        if self.exits[i].fallbacks.is_empty() || route.ticket.get().is_empty() {
             return Arc::new(|| {});
         }
         let ticket = route.ticket.clone();
@@ -1644,11 +1693,7 @@ impl KernelDialer {
             let revoke = revoke.clone();
             let rejected = rejected.clone();
             let warm = warm.clone();
-            let hello = CtrlHello {
-                version: VERSION,
-                ticket: ticket.to_vec(),
-                held_anchors: vec![node_id],
-            };
+            let ticket = ticket.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -1669,6 +1714,11 @@ impl KernelDialer {
                             return;
                         }
                         (l.current(), st.health[i].network)
+                    };
+                    let hello = CtrlHello {
+                        version: VERSION,
+                        ticket: ticket.get().to_vec(),
+                        held_anchors: vec![node_id],
                     };
                     let mut best = None;
                     let target = TargetAddr::Ip(relay.ip());
@@ -1881,7 +1931,7 @@ impl KernelDialer {
             TargetAddr::Domain(d) => Target::Domain(d.clone(), port),
         };
         let params = OpenParams {
-            ticket: r.ticket.to_vec(),
+            ticket: r.ticket.clone(),
             kind: Kind::Tcp,
             target,
             exit_class: r.exit_class,
@@ -2003,7 +2053,7 @@ impl KernelDialer {
             let h = &mut st.health[i];
             if !h.proven(Instant::now()) {
                 h.unproven = true;
-                h.refused = true;
+                h.refused = c;
                 mark_failed(h);
             }
         }
@@ -2025,6 +2075,29 @@ fn refusal_fails_exit(c: u8) -> bool {
             | code::EXIT_DENIED
             | code::HOME_UNAVAILABLE
     )
+}
+
+/// A refusal the ticket itself caused, so a renewed one may lift it.
+fn ticket_refusal(c: u8) -> bool {
+    matches!(c, code::AUTH | code::EXPIRED | code::EXIT_DENIED)
+}
+
+/// The device a ticket names (`SGT1.` base64url(claims) `.` signature). Only
+/// for comparing two tickets this machine holds: the relay verifies them.
+fn ticket_device(ticket: &[u8]) -> Option<u64> {
+    use base64::Engine as _;
+    #[derive(serde::Deserialize)]
+    struct Claims {
+        device_id: u64,
+    }
+    let text = std::str::from_utf8(ticket).ok()?;
+    let (payload, _) = text.strip_prefix("SGT1.")?.split_once('.')?;
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    serde_json::from_slice::<Claims>(&payload)
+        .ok()
+        .map(|c| c.device_id)
 }
 
 /// A session's health report (r9 F5) into its exit's health (r10 N6).
@@ -2054,7 +2127,7 @@ fn session_health(h: &mut Health, id: u64, r: SessionHealth, now: Instant) {
             m.failing = false;
             m.ok_at = Some(now);
             h.unproven = false;
-            h.refused = false;
+            h.refused = None;
             h.last_fail = None;
             h.ks_event(Event::ChannelUp);
         }
@@ -2271,3 +2344,5 @@ impl FlowPosture for KernelDialer {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::device_ticket;

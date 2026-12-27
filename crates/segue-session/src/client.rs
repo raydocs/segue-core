@@ -11,7 +11,7 @@
 //! the previous carrier is frozen (no DATA, no ACK) and every non-DATA event
 //! from it is ignored. DATA from it is still deduplicated by offset.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use rand::RngCore;
@@ -29,10 +29,45 @@ use crate::{Config, MoveReason, MoveStats, ProtoError};
 
 pub type CarrierId = u64;
 
+/// The device ticket, shared by every session, control stream and probe
+/// that presents it: after [`set`](Self::set) each of them sends the new one
+/// on its next OPEN, RESUME or CTRL_HELLO, and nothing already open is
+/// touched.
+#[derive(Clone)]
+pub struct DeviceTicket(Arc<RwLock<Arc<[u8]>>>);
+
+impl DeviceTicket {
+    pub fn get(&self) -> Arc<[u8]> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set(&self, ticket: Vec<u8>) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = ticket.into();
+    }
+
+    /// Whether both are the same shared ticket.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl From<Vec<u8>> for DeviceTicket {
+    fn from(ticket: Vec<u8>) -> Self {
+        Self(Arc::new(RwLock::new(ticket.into())))
+    }
+}
+
+// A bearer secret: never printed.
+impl std::fmt::Debug for DeviceTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 /// What the client asks the relay to open.
 #[derive(Clone)]
 pub struct OpenParams {
-    pub ticket: Vec<u8>,
+    pub ticket: DeviceTicket,
     pub kind: Kind,
     pub target: Target,
     pub exit_class: u8,
@@ -250,6 +285,9 @@ pub struct ClientSession {
     session_id: SessionId,
     secret: Secret,
     params: OpenParams,
+    /// The ticket of the first OPEN, kept for its retries: `first_len` was
+    /// sized for it, and a longer one could overflow the frame.
+    open_ticket: Arc<[u8]>,
     state: State,
     gen: u32,
     attached_once: bool,
@@ -384,6 +422,7 @@ impl ClientSession {
             cfg,
             session_id,
             secret,
+            open_ticket: params.ticket.get(),
             params,
             state: State::Opening,
             gen: 0,
@@ -871,6 +910,7 @@ impl ClientSession {
             let retry = self.attached_once;
             if !retry {
                 self.open_started = Some(now);
+                self.open_ticket = self.params.ticket.get();
                 let limit = MAX_PAYLOAD - self.open_header_len();
                 self.first_len = self.send.take_first_len(limit);
                 self.hello_first = self.first_len;
@@ -902,7 +942,7 @@ impl ClientSession {
             }
             Frame::Resume(Resume {
                 version: VERSION,
-                ticket: self.params.ticket.clone(),
+                ticket: self.params.ticket.get().to_vec(),
                 anchor_node_id: self.params.anchor_node_id,
                 anchor_instance_id: self.instance_id,
                 session_id: self.session_id,
@@ -920,7 +960,7 @@ impl ClientSession {
     fn open_frame(&self, retry: bool, first_data: Vec<u8>) -> Open {
         Open {
             version: VERSION,
-            ticket: self.params.ticket.clone(),
+            ticket: self.open_ticket.to_vec(),
             session_id: self.session_id,
             resume_secret: self.secret,
             attach_gen: self.gen,

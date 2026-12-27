@@ -995,7 +995,7 @@ async fn client(
     up: &[u8],
 ) -> (Vec<u8>, CloseReason) {
     let params = OpenParams {
-        ticket,
+        ticket: ticket.into(),
         kind: Kind::Tcp,
         target,
         exit_class: hint,
@@ -1182,7 +1182,7 @@ async fn revocation_resets_live_sessions() {
     let (ra, stop, h) = start(&e).await;
     let t = e.signer.sign(&claims(8, vec![ExitClass::Overseas]));
     let params = OpenParams {
-        ticket: t,
+        ticket: t.into(),
         kind: Kind::Tcp,
         target: Target::Domain("echo.test".into(), port),
         exit_class: 0,
@@ -1248,7 +1248,7 @@ async fn cancelling_serve_stops_its_tasks() {
     });
     let (ra, _stop, h) = start(&e).await;
     let params = OpenParams {
-        ticket: e.signer.sign(&claims(5, vec![ExitClass::Overseas])),
+        ticket: e.signer.sign(&claims(5, vec![ExitClass::Overseas])).into(),
         kind: Kind::Tcp,
         target: Target::Domain("echo.test".into(), site_port),
         exit_class: 0,

@@ -3656,6 +3656,109 @@ fn ladder_with(l: Lab) -> (Lab, Arc<LadderEngine>, KernelDialer) {
     (l, engine, d)
 }
 
+/// A relay that takes one ticket and calls every other one expired.
+struct Only(Arc<Mutex<Vec<u8>>>);
+impl Authorizer for Only {
+    fn open(&self, t: &[u8], _: &Target, _: Kind) -> Result<segue_session::relay::Grant, u8> {
+        self.resume(t).map(segue_session::relay::Grant::all)
+    }
+    fn resume(&self, t: &[u8]) -> Result<u64, u8> {
+        (*self.0.lock().unwrap() == t)
+            .then_some(0)
+            .ok_or(code::EXPIRED)
+    }
+}
+
+/// An unsigned `SGT1.` ticket; `serial` tells renewals apart.
+pub(crate) fn device_ticket(device: u64, serial: u64) -> Vec<u8> {
+    use base64::Engine as _;
+    let claims = serde_json::json!({"device_id": device, "not_after": serial}).to_string();
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
+    format!("SGT1.{claims}.c2ln").into_bytes()
+}
+
+/// A dialer on `accepted`'s first ticket, and the relay's idea of the valid one.
+fn ticket_lab() -> (Lab, KernelDialer, Arc<Mutex<Vec<u8>>>) {
+    let accepted = Arc::new(Mutex::new(device_ticket(7, 1)));
+    let l = lab_with(Box::new(Only(accepted.clone())));
+    let exit = Exit {
+        name: "la".into(),
+        carrier: "reality-la".into(),
+        redundant_carrier: None,
+        dgram_carriers: Vec::new(),
+        dgram_relay: None,
+        fallbacks: Vec::new(),
+        relay: "127.0.0.1:7443".parse().unwrap(),
+        node_id: 1,
+        egress_group: String::new(),
+    };
+    let routes = SegueRoutes::new(
+        device_ticket(7, 1),
+        [("ai".into(), EXIT_AI), ("overseas".into(), EXIT_OVERSEAS)],
+    );
+    let d = KernelDialer::new(l.engine.clone(), vec![exit], routes, ["ai".into()].into())
+        .with_control_timing(quick_control())
+        .with_standby_ai(false);
+    (l, d, accepted)
+}
+
+/// A renewed ticket goes in under a live session: nothing is closed, the
+/// session resumes with the new ticket once the relay takes only that one,
+/// and new sessions open with it.
+#[tokio::test]
+async fn a_renewed_ticket_keeps_live_sessions() {
+    let (l, d, accepted) = ticket_lab();
+    let mut live = d.dial(Some("ai"), &site(), 443).await.unwrap();
+    live.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    live.read_exact(&mut buf).await.unwrap();
+    let dials = l.la_dials.load(Ordering::SeqCst);
+
+    d.renew_ticket(device_ticket(7, 2)).unwrap();
+    assert_eq!(d.posture(), Posture::Connected);
+    live.write_all(b"ping").await.unwrap();
+    live.read_exact(&mut buf).await.unwrap();
+    assert_eq!(l.la_dials.load(Ordering::SeqCst), dials, "nothing redialed");
+
+    // The old one is worth nothing now, and the session has to resume.
+    *accepted.lock().unwrap() = device_ticket(7, 2);
+    d.on_network_change();
+    roundtrip(live).await;
+    roundtrip(d.dial(Some("ai"), &site(), 443).await.unwrap()).await;
+    assert!(d.status().control_refused.is_empty());
+}
+
+/// The ticket ran out: the relay refuses new sessions and the exit is down.
+/// A renewed ticket and a probe bring it back without a restart.
+#[tokio::test]
+async fn a_renewed_ticket_recovers_an_exit_refused_as_expired() {
+    let (_l, d, accepted) = ticket_lab();
+    roundtrip(d.dial(Some("ai"), &site(), 443).await.unwrap()).await;
+    *accepted.lock().unwrap() = device_ticket(7, 2);
+    assert!(d.dial(Some("overseas"), &site(), 443).await.is_err());
+    // Its last proof has to age out before a refusal counts.
+    tokio::time::sleep(PROOF_FRESH + Duration::from_millis(100)).await;
+    assert!(d.dial(Some("overseas"), &site(), 443).await.is_err());
+    let _ = d.probe().await;
+    assert_ne!(d.posture(), Posture::Connected, "still the old ticket");
+
+    d.renew_ticket(device_ticket(7, 2)).unwrap();
+    d.probe().await.unwrap();
+    assert_eq!(d.posture(), Posture::Connected);
+    roundtrip(d.dial(Some("ai"), &site(), 443).await.unwrap()).await;
+}
+
+/// Sessions belong to the device that opened them, so another device's
+/// ticket, or one that names no device, is refused and the old one stays.
+#[tokio::test]
+async fn a_ticket_for_another_device_is_not_swapped_in() {
+    let (_l, d, _) = ticket_lab();
+    for other in [device_ticket(8, 2), b"SGT1.junk.c2ln".to_vec(), Vec::new()] {
+        assert!(d.renew_ticket(other).is_err());
+    }
+    roundtrip(d.dial(Some("ai"), &site(), 443).await.unwrap()).await;
+}
+
 // Run the rebind in the same poll as a real hint, before it can take
 // the state lock. Aborting the control task cannot preempt this poll.
 type HintHook = Box<dyn FnMut(&ControlHint)>;
@@ -3694,10 +3797,7 @@ async fn single_source_rejects_mixed_paths_before_dial_and_rotates_as_a_unit() {
                      "overseas":{"exit_class":"overseas","ticket_file":ov}}
         });
         KernelConfig::parse_in(&doc.to_string(), &dir).map(|c| {
-            assert!(Arc::ptr_eq(
-                &c.segue["ai"].ticket,
-                &c.segue["overseas"].ticket
-            ));
+            assert!(c.segue["ai"].ticket.ptr_eq(&c.segue["overseas"].ticket));
             KernelDialer::new(l.engine.clone(), c.exits, c.segue, c.home).with_standby_ai(false)
         })
     };
@@ -3913,7 +4013,7 @@ async fn recovery_retries_when_a_control_slot_opens() {
             ticket: b"ticket".to_vec(),
             held_anchors: vec![1],
         };
-        tokio::spawn(run_control(
+        tokio::spawn(segue_session::driver::run_control(
             l.d.connector(0),
             hello,
             ControlTiming::default(),
