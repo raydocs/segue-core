@@ -1899,6 +1899,14 @@ impl Netstack {
         }
     }
 
+    /// The relay of a UDP flow ended while the application may still send:
+    /// forget the flow, so its next datagram is routed afresh.
+    pub fn udp_forget(&mut self, key: &FlowKey) {
+        if self.udp.get(key).is_some_and(|e| e.refused.is_none()) {
+            self.udp.remove(key);
+        }
+    }
+
     /// Largest payload the relay of a UDP flow carries; bigger datagrams get
     /// a packet-too-big error.
     pub fn udp_set_limit(&mut self, key: &FlowKey, max_payload: usize) {
@@ -2291,9 +2299,18 @@ struct UdpLive {
 }
 
 enum UdpMsg {
-    Reply { key: FlowKey, payload: Bytes },
-    Dns { key: FlowKey, payload: Vec<u8> },
+    Reply {
+        key: FlowKey,
+        payload: Bytes,
+    },
+    Dns {
+        key: FlowKey,
+        payload: Vec<u8>,
+    },
     Refused(FlowKey),
+    /// The relay carried the flow and then broke: the next datagram is a new
+    /// flow, routed and dialled again.
+    Broken(FlowKey),
     Limit(FlowKey, usize),
 }
 
@@ -2546,6 +2563,11 @@ impl TunStack {
                             UdpMsg::Refused(key) => {
                                 udp_flows.remove(&key);
                                 stack.udp_refuse(&key);
+                            }
+                            UdpMsg::Broken(key) => {
+                                udp_flows.remove(&key);
+                                udp_plans.remove(&key);
+                                stack.udp_forget(&key);
                             }
                             UdpMsg::Limit(key, limit) => stack.udp_set_limit(&key, limit),
                         }
@@ -3179,8 +3201,14 @@ async fn dns_tcp(ctx: &Ctx, link: &Link, mut down: mpsc::Receiver<Chunk>, up: mp
     while down.recv().await.is_some() {}
 }
 
-/// Per-flow UDP relay through [`Dialer::dial_udp`]. A failed dial or send
-/// marks the flow refused (ICMP from then on); never retried direct.
+/// Shortest time between two dials of one UDP flow whose relay keeps breaking.
+const UDP_REDIAL: Duration = Duration::from_secs(1);
+
+/// Per-flow UDP relay through [`Dialer::dial_udp`]. A failed dial marks the
+/// flow refused (ICMP from then on). A relay that breaks later ends the flow:
+/// kept, it swallowed every datagram of a call for as long as the application
+/// went on sending. The next datagram goes through the rules again, so a
+/// proxied flow is never retried direct.
 async fn udp_flow(
     ctx: Arc<Ctx>,
     key: FlowKey,
@@ -3199,10 +3227,11 @@ async fn udp_flow(
         let _ = out.send(UdpMsg::Refused(key)).await;
         return;
     };
+    let opened = Instant::now();
     let session: Arc<dyn UdpSession> = Arc::from(session);
     let limit = session.max_payload(&dial.target, port);
     let _ = out.send(UdpMsg::Limit(key, limit)).await;
-    let down = tokio::spawn({
+    let mut down = tokio::spawn({
         let (session, out) = (session.clone(), out.clone());
         async move {
             // Sized to the largest reply the TUN can carry (+1 to detect
@@ -3218,19 +3247,26 @@ async fn udp_flow(
             }
         }
     });
-    while let Some(p) = rx.recv().await {
-        if p.len() > limit {
-            continue;
-        }
-        if session.send(&dial.target, port, &p).await.is_err() {
-            let _ = out.send(UdpMsg::Refused(key)).await;
-            break;
-        }
-        if down.is_finished() {
+    loop {
+        let p = tokio::select! {
+            p = rx.recv() => p,
+            _ = &mut down => break,
+        };
+        // Idle: the stack closed the flow.
+        let Some(p) = p else {
+            down.abort();
+            return;
+        };
+        if p.len() <= limit && session.send(&dial.target, port, &p).await.is_err() {
             break;
         }
     }
     down.abort();
+    tokio::time::sleep_until((opened + UDP_REDIAL).into()).await;
+    // Closed meanwhile: the key may belong to a newer flow.
+    if !rx.is_closed() {
+        let _ = out.send(UdpMsg::Broken(key)).await;
+    }
 }
 
 #[cfg(test)]
