@@ -2514,7 +2514,8 @@ pub struct TunStack {
     pub dial_timeout: Duration,
     /// Datagrams queued per UDP flow towards its relay; newest dropped.
     pub udp_flow_queue: usize,
-    /// Hijacked DNS queries answered concurrently; more are dropped.
+    /// Hijacked DNS queries waiting for a resolver or the disk; more are
+    /// dropped. One that needs neither is always answered.
     pub max_dns_in_flight: usize,
 }
 
@@ -2527,7 +2528,7 @@ impl TunStack {
             dns: None,
             dial_timeout: Duration::from_secs(15),
             udp_flow_queue: 8,
-            max_dns_in_flight: 32,
+            max_dns_in_flight: 128,
         }
     }
 
@@ -2667,24 +2668,33 @@ impl TunStack {
             }
             while let Some(d) = stack.pop_udp() {
                 if d.local {
-                    let (Some(dns), Ok(slot)) =
-                        (self.dns.clone(), dns_slots.clone().try_acquire_owned())
-                    else {
+                    let Some(dns) = self.dns.clone() else {
                         continue;
                     };
-                    let out = msg_tx.clone();
                     // A reply must fit one datagram on the TUN (no IP
                     // fragmentation here): the client's EDNS size or this.
                     let cap = stack.max_udp_reply(&d.key);
-                    tokio::spawn(async move {
+                    let key = d.key;
+                    let mut answer = Box::pin(async move {
                         let via = crate::dns::Transport::Udp(cap);
-                        if let Some(payload) = dns.handle(&d.payload, via).await {
-                            let _ = out
-                                .send(UdpMsg::Dns {
-                                    key: d.key,
-                                    payload,
-                                })
-                                .await;
+                        dns.handle(&d.payload, via).await
+                    });
+                    // Known already (cached, or a fake address given before):
+                    // answered here, whatever else waits for a resolver.
+                    if let Some(reply) = ready_now(answer.as_mut()) {
+                        if let Some(p) = reply.and_then(|p| truncate_dns(&p, cap)) {
+                            stack.send_udp(&key, &p);
+                        }
+                        continue;
+                    }
+                    let Ok(slot) = dns_slots.clone().try_acquire_owned() else {
+                        stack.stats.dropped_udp_queue_full += 1;
+                        continue;
+                    };
+                    let out = msg_tx.clone();
+                    tokio::spawn(async move {
+                        if let Some(payload) = answer.await {
+                            let _ = out.send(UdpMsg::Dns { key, payload }).await;
                         }
                         drop(slot);
                     });
